@@ -378,6 +378,37 @@ fn a_nested_project_without_emit_legacy_scripts_takes_rojos_default_not_its_pare
 }
 
 #[test]
+fn custom_script_suffixes_and_exclusions_survive_a_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    write(
+        &dir.path().join("default.project.json"),
+        r#"{"name":"Game","tree":{"$path":"src"},"syncRules":[
+            {"pattern":"*.server.luau","use":"moduleScript","suffix":".luau","exclude":"src/Main.server.luau"}
+        ]}"#,
+    );
+    let module = src.join("Lib.server.luau");
+    let script = src.join("Main.server.luau");
+    write(&module, "return 1");
+    write(&src.join("Lib.server.meta.json"), r#"{"originalName":"Library"}"#);
+    write(&script, "print(1)");
+    let mut tree = open(dir.path());
+    let root = tree.hydrate();
+    let children = root["children"].as_array().unwrap();
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().any(|c| c["name"] == "Library" && c["className"] == "ModuleScript"));
+    assert!(children.iter().any(|c| c["name"] == "Main" && c["className"] == "Script"));
+
+    write(&module, "return 2");
+    write(&script, "print(2)");
+    let patch = tree.refresh(&[module, script]).unwrap();
+    assert_eq!(patch.updated.len(), 2);
+    assert!(patch.added.is_empty() && patch.removed.is_empty());
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+}
+
+#[test]
 fn a_nested_project_does_not_take_its_parents_sync_rules() {
     // As in Rojo: a project's syncRules apply to its own files, not to a nested project's.
     let dir = tempfile::tempdir().unwrap();

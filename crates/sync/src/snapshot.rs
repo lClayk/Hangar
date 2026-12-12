@@ -266,7 +266,8 @@ impl Middleware {
 /// the built-in ones match the file name.
 #[derive(Clone)]
 struct Rule {
-    /// None for an Argon rule with only a `childPattern`.
+    /// Rojo's built-in suffix rules only need a glob to name meta files. An Argon rule
+    /// with only a `childPattern` has no file glob either.
     glob: Option<GlobMatcher>,
     /// Argon's `childPattern`, matched against a file's name: that file in a directory makes the
     /// directory this rule's instance, or for an InstanceData rule is the directory's meta file.
@@ -295,37 +296,37 @@ impl Rule {
     }
 }
 
-pub(crate) const DEFAULT_RULES: &[(&str, Middleware, &str)] = {
+pub(crate) const DEFAULT_RULES: &[(&str, Middleware)] = {
     use Middleware::*;
     use ScriptKind::*;
     &[
-        ("*.server.luau", Script(Server), ".server.luau"),
-        ("*.server.lua", Script(Server), ".server.lua"),
-        ("*.client.luau", Script(Client), ".client.luau"),
-        ("*.client.lua", Script(Client), ".client.lua"),
-        ("*.plugin.luau", Script(Plugin), ".plugin.luau"),
-        ("*.plugin.lua", Script(Plugin), ".plugin.lua"),
-        ("*.local.luau", Script(Local), ".local.luau"),
-        ("*.local.lua", Script(Local), ".local.lua"),
-        ("*.legacy.luau", Script(Legacy), ".legacy.luau"),
-        ("*.legacy.lua", Script(Legacy), ".legacy.lua"),
-        ("*.luau", Script(Module), ".luau"),
-        ("*.lua", Script(Module), ".lua"),
-        ("*.project.json", Project, ".project.json"),
-        ("*.project.jsonc", Project, ".project.jsonc"),
-        ("*.model.json", JsonModel, ".model.json"),
-        ("*.model.jsonc", JsonModel, ".model.jsonc"),
-        ("*.meta.json", InstanceData, ".meta.json"),
-        ("*.meta.jsonc", InstanceData, ".meta.jsonc"),
-        ("*.json", Json, ".json"),
-        ("*.jsonc", Json, ".jsonc"),
-        ("*.toml", Toml, ".toml"),
-        ("*.csv", Csv, ".csv"),
-        ("*.txt", Text, ".txt"),
-        ("*.rbxmx", Rbxmx, ".rbxmx"),
-        ("*.rbxm", Rbxm, ".rbxm"),
-        ("*.yaml", Yaml, ".yaml"),
-        ("*.yml", Yaml, ".yml"),
+        (".server.luau", Script(Server)),
+        (".server.lua", Script(Server)),
+        (".client.luau", Script(Client)),
+        (".client.lua", Script(Client)),
+        (".plugin.luau", Script(Plugin)),
+        (".plugin.lua", Script(Plugin)),
+        (".local.luau", Script(Local)),
+        (".local.lua", Script(Local)),
+        (".legacy.luau", Script(Legacy)),
+        (".legacy.lua", Script(Legacy)),
+        (".luau", Script(Module)),
+        (".lua", Script(Module)),
+        (".project.json", Project),
+        (".project.jsonc", Project),
+        (".model.json", JsonModel),
+        (".model.jsonc", JsonModel),
+        (".meta.json", InstanceData),
+        (".meta.jsonc", InstanceData),
+        (".json", Json),
+        (".jsonc", Json),
+        (".toml", Toml),
+        (".csv", Csv),
+        (".txt", Text),
+        (".rbxmx", Rbxmx),
+        (".rbxm", Rbxm),
+        (".yaml", Yaml),
+        (".yml", Yaml),
     ]
 };
 
@@ -436,8 +437,8 @@ fn built_ins(dialect: Dialect) -> Arc<Vec<Rule>> {
         Arc::new(
             DEFAULT_RULES
                 .iter()
-                .map(|(pattern, middleware, suffix)| Rule {
-                    glob: Some(built_in_glob(pattern)),
+                .map(|(suffix, middleware)| Rule {
+                    glob: (*middleware == Middleware::InstanceData).then(|| built_in_glob(&format!("*{suffix}"))),
                     child: (*middleware == Middleware::InstanceData).then(|| built_in_glob(&format!("init{suffix}"))),
                     exclude: Vec::new(),
                     middleware: *middleware,
@@ -553,8 +554,12 @@ impl Ctx {
     }
 
     fn rule(&self, path: &Path) -> Option<&Rule> {
-        path.file_name()?;
+        let name = path.file_name()?.as_encoded_bytes();
         self.rules.iter().find(|rule| {
+            // Rojo's built-ins are literal suffixes. Project rules still take precedence.
+            if self.dialect == Dialect::Rojo && rule.base.is_none() {
+                return rule.suffix.as_ref().is_some_and(|suffix| name.ends_with(suffix.as_bytes()));
+            }
             rule.glob.as_ref().is_some_and(|glob| glob.is_match(rule.subject(path))) && !rule.excluded(path)
         })
     }
@@ -686,17 +691,19 @@ impl<'a> Builder<'a> {
                     self.error(file, format!("{name}: $path {relative} does not exist"));
                     missing = Some(full);
                 }
-                Some(_) => {
+                Some(kind) => {
                     // Before its files, so a nested project at the same path has the last word.
                     self.legacies.insert(full.clone(), ctx.legacy);
-                    self.class_hint = spec
-                        .class_name
-                        .clone()
-                        .or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
-                    base = self.path(ctx, &full);
-                    self.class_hint = None;
-                    if base.is_none() && !ctx.ignored(&full) {
-                        self.error(file, format!("{name}: $path {relative} is not a file type Rojo syncs"));
+                    if !ctx.ignored(&full) {
+                        self.class_hint = spec
+                            .class_name
+                            .clone()
+                            .or_else(|| inferred_class(name, parent_class).then(|| name.to_string()));
+                        base = self.path(ctx, &full, kind);
+                        self.class_hint = None;
+                        if base.is_none() {
+                            self.error(file, format!("{name}: $path {relative} is not a file type Rojo syncs"));
+                        }
                     }
                 }
             }
@@ -764,17 +771,11 @@ impl<'a> Builder<'a> {
         Some(node)
     }
 
-    fn path(&mut self, ctx: &Ctx, path: &Path) -> Option<Node> {
-        if ctx.ignored(path) {
-            return None;
-        }
-        match self.vfs.kind(path)? {
+    fn path(&mut self, ctx: &Ctx, path: &Path, kind: Kind) -> Option<Node> {
+        match kind {
             Kind::Dir => self.dir(ctx, path),
             Kind::Link => self.linked(ctx, path),
-            Kind::File => {
-                let middleware = ctx.rule(path)?.middleware;
-                self.file(ctx, path, middleware, None)
-            }
+            Kind::File => self.file(ctx, path, None),
         }
     }
 
@@ -813,14 +814,15 @@ impl<'a> Builder<'a> {
             None if !rojo => None,
             None => INIT_FILES
                 .iter()
+                .filter(|f| has(f))
                 .map(|f| dir.join(f))
-                .find(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(has) && !ctx.ignored(f))
+                .find(|f| !ctx.ignored(f))
                 .and_then(|file| ctx.rule(&file).map(|rule| rule.middleware).map(|middleware| (file, middleware))),
         };
         let mut node = init
             .as_ref()
             .and_then(|(file, middleware)| {
-                let mut node = self.file(ctx, file, *middleware, Some(name.as_str()))?;
+                let mut node = self.file(ctx, file, Some((&name, *middleware)))?;
                 node.init = true;
                 // A directory's meta file is its init.meta.json, whatever its init file is named.
                 if let Some(meta) = self.meta_file(ctx, dir, &name, true)
@@ -839,14 +841,14 @@ impl<'a> Builder<'a> {
                 node
             });
         let init_file = init.as_ref().and_then(|(file, _)| file.file_name());
-        for (entry, _) in list.iter() {
+        for (entry, kind) in list.iter() {
             if (rojo && INIT_FILES.contains(&entry.as_str()))
                 || ctx.is_meta_init(entry)
                 || init_file.is_some_and(|file| file == entry.as_str())
             {
                 continue;
             }
-            if let Some(child) = self.child(ctx, &dir.join(entry)) {
+            if let Some(child) = self.child(ctx, &dir.join(entry), *kind) {
                 node.children.push(child);
             }
         }
@@ -857,7 +859,7 @@ impl<'a> Builder<'a> {
     /// as the same subtree (see `Vfs::subtree`), so an edit rebuilds only the file and the
     /// directories that hold it. One that read a project file is never kept: its rules and
     /// `$path`s reach beyond it.
-    fn child(&mut self, ctx: &Ctx, path: &Path) -> Option<Arc<Node>> {
+    fn child(&mut self, ctx: &Ctx, path: &Path, kind: Kind) -> Option<Arc<Node>> {
         if ctx.ignored(path) {
             return None;
         }
@@ -865,9 +867,9 @@ impl<'a> Builder<'a> {
             self.errors.extend(kept.errors.iter().cloned());
             return Some(kept.node.clone());
         }
-        let file = self.vfs.kind(path)? == Kind::File;
+        let file = kind == Kind::File;
         let (errors, roots) = (self.errors.len(), self.roots.len());
-        let node = Arc::new(self.path(ctx, path)?);
+        let node = Arc::new(self.path(ctx, path, kind)?);
         if self.roots.len() == roots {
             let errors = self.errors[errors..].to_vec();
             self.vfs.keep(path, Subtree { stack: self.loading.clone(), node: node.clone(), errors, file });
@@ -875,14 +877,19 @@ impl<'a> Builder<'a> {
         Some(node)
     }
 
-    /// The instance the file `path` makes, named `name` (a directory's, for its init file) or else
-    /// after the file. A meta file's originalName names it over both.
-    fn file(&mut self, ctx: &Ctx, path: &Path, middleware: Middleware, name: Option<&str>) -> Option<Node> {
+    /// An init takes its directory's name and the child rule's middleware, even if the
+    /// file itself has no matching rule. Its own suffix still selects its adjacent meta file.
+    fn file(&mut self, ctx: &Ctx, path: &Path, init: Option<(&str, Middleware)>) -> Option<Node> {
+        let rule = ctx.rule(path);
+        let middleware = match init {
+            Some((_, middleware)) => middleware,
+            None => rule?.middleware,
+        };
         let file_name = path.file_name()?.to_str()?;
-        let rule_suffix = ctx.rule(path).and_then(|r| r.suffix.clone());
-        let stem = match rule_suffix.as_deref().and_then(|s| file_name.strip_suffix(s)) {
-            Some(stem) if !stem.is_empty() => stem.to_string(),
-            _ => Path::new(file_name).file_stem()?.to_str()?.to_string(),
+        let suffix = rule.and_then(|r| r.suffix.as_deref());
+        let stem = match suffix.and_then(|s| file_name.strip_suffix(s)) {
+            Some(stem) if !stem.is_empty() => stem,
+            _ => Path::new(file_name).file_stem()?.to_str()?,
         };
         let mut node = match middleware {
             Middleware::Ignore | Middleware::InstanceData => return None,
@@ -918,11 +925,11 @@ impl<'a> Builder<'a> {
             Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
             Middleware::Rbxmx => self.parsed_bytes(path, |b| from_dom(&read_xml(b)?))?,
         };
-        node.name = name.unwrap_or(&stem).to_string();
+        node.name = init.map_or(stem, |(name, _)| name).to_string();
         node.owner = Some(path.to_path_buf());
         node.paths = vec![path.to_path_buf()];
         if middleware.takes_meta()
-            && let Some(meta) = self.meta_file(ctx, path, &stem, false)
+            && let Some(meta) = self.meta_file(ctx, path, stem, false)
         {
             self.apply_meta(&mut node, &meta, None);
         }

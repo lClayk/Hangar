@@ -2593,7 +2593,7 @@ fn instance_name(file: &Path) -> String {
     let name = file_name(file);
     DEFAULT_RULES
         .iter()
-        .find_map(|(pattern, _, suffix)| name.ends_with(&pattern[1..]).then(|| name.strip_suffix(*suffix)).flatten())
+        .find_map(|(suffix, _)| name.strip_suffix(*suffix))
         .filter(|stem| !stem.is_empty())
         .map_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), str::to_string)
 }
@@ -2602,9 +2602,9 @@ fn instance_name(file: &Path) -> String {
 /// (a ModuleScript named "Door.server" would come back as a Script named "Door").
 fn file_for(name: &str, suffix: &str) -> Result<String, String> {
     let file = format!("{name}{suffix}");
-    let rule = DEFAULT_RULES.iter().find(|(pattern, ..)| file.ends_with(&pattern[1..]));
+    let rule = DEFAULT_RULES.iter().find(|(extension, _)| file.ends_with(*extension));
     match rule {
-        Some((_, _, rule_suffix)) if *rule_suffix == suffix => Ok(file),
+        Some((rule_suffix, _)) if *rule_suffix == suffix => Ok(file),
         _ => Err(format!("a file named {file} would not read back as {name}")),
     }
 }
