@@ -889,7 +889,8 @@ impl<'a> Builder<'a> {
             Middleware::Project => return self.project(ctx, path),
             Middleware::Script(kind) => {
                 // Rojo turns CRLF line endings into LF in scripts (only there).
-                let source = self.text(path)?.replace("\r\n", "\n");
+                let text = self.text(path)?;
+                let source = if text.contains('\r') { text.replace("\r\n", "\n") } else { text.to_string() };
                 script(kind, ctx.legacy, source)
             }
             Middleware::Text => {
@@ -946,8 +947,8 @@ impl<'a> Builder<'a> {
     }
 
     fn text(&mut self, path: &Path) -> Option<Arc<str>> {
-        match &*self.vfs.load(path, |b| Ok(Parsed::Text(crate::vfs::shared_text(text(b)?))))? {
-            Parsed::Text(t) => Some(t.clone()),
+        match &*self.vfs.load(path, |b| Ok(crate::vfs::shared_text(text(b)?)))? {
+            Parsed::Text { text, .. } => Some(text.clone()),
             _ => None,
         }
     }

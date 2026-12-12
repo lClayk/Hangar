@@ -2,6 +2,7 @@
 //! refresh invalidates only the changed paths, so rebuilding the tree reads and parses only those.
 //! A file that fails to parse keeps its last good content and reports the error.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -21,7 +22,10 @@ pub(crate) enum Kind {
 /// A file's parsed content.
 pub(crate) enum Parsed {
     /// A text file, shared with every tree that read the same text (see `shared_text`).
-    Text(Arc<str>),
+    Text {
+        hash: u64,
+        text: Arc<str>,
+    },
     Node(Node),
     Meta(Meta),
     Project(Project),
@@ -107,36 +111,43 @@ impl<'a> Within<'a> {
     }
 }
 
-/// The text files every tree's cache holds. Lanes are working copies of
-/// one game, so most of their files read the same; their trees then keep one copy between them.
-static TEXTS: LazyLock<Mutex<HashSet<Arc<str>>>> = LazyLock::new(Mutex::default);
+/// Lanes share identical source files. Hash the bytes once outside the lock so growing
+/// the table or retiring an old version never rescans whole scripts.
+static TEXTS: LazyLock<Mutex<HashMap<u64, Arc<str>>>> = LazyLock::new(Mutex::default);
 
-/// `text`, as the copy any tree already holds, or else a new one the others will share. Equal
-/// texts share, and only those: a hash finds the candidates, which are compared whole.
-pub(crate) fn shared_text(text: &str) -> Arc<str> {
+pub(crate) fn shared_text(source: &str) -> Parsed {
+    let hash = crate::watch::fingerprint(source.as_bytes());
     let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(found) = texts.get(text) {
-        return found.clone();
+    let text = intern(&mut texts, hash, source);
+    Parsed::Text { hash, text }
+}
+
+fn intern(texts: &mut HashMap<u64, Arc<str>>, hash: u64, source: &str) -> Arc<str> {
+    match texts.entry(hash) {
+        Entry::Vacant(slot) => slot.insert(Arc::from(source)).clone(),
+        Entry::Occupied(slot) if slot.get().as_ref() == source => slot.get().clone(),
+        // A collision only costs sharing. Never substitute another file's contents.
+        Entry::Occupied(_) => Arc::from(source),
     }
-    let text: Arc<str> = Arc::from(text);
-    texts.insert(text.clone());
-    text
 }
 
 /// A rewrite retires at most one text. Only structural changes and closing a tree can retire
 /// many at once, so leave a full sweep for those.
 fn replaced(previous: Arc<Parsed>) {
-    if let Parsed::Text(text) = &*previous {
+    if let Parsed::Text { hash, text } = &*previous {
         let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
-        if Arc::strong_count(text) == 2 {
-            texts.remove(text);
+        if Arc::strong_count(text) == 2
+            && let Entry::Occupied(slot) = texts.entry(*hash)
+            && Arc::ptr_eq(slot.get(), text)
+        {
+            slot.remove();
         }
         drop(previous);
     }
 }
 
 fn forget_unshared_texts() {
-    TEXTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|text| Arc::strong_count(text) > 1);
+    TEXTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, text| Arc::strong_count(text) > 1);
 }
 
 impl Drop for Vfs {
@@ -180,7 +191,7 @@ impl Vfs {
     /// The last successfully loaded bytes of a script or text file, before newline conversion.
     pub fn cached_text(&self, path: &Path) -> Option<&str> {
         match self.files.get(path)?.parsed.as_deref()? {
-            Parsed::Text(text) => Some(text),
+            Parsed::Text { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -361,6 +372,15 @@ impl Vfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_scripts_share_storage_even_after_a_hash_collision() {
+        let mut texts = HashMap::new();
+        let original = intern(&mut texts, 7, "return 1");
+        let other = intern(&mut texts, 7, "return 2");
+        assert_eq!(&*other, "return 2");
+        assert!(Arc::ptr_eq(&original, &intern(&mut texts, 7, "return 1")));
+    }
 
     #[test]
     fn invalidate_hits_paths_under_a_change_and_its_parent_listing_only() {

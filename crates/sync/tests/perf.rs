@@ -154,6 +154,10 @@ fn large_project() {
     let dir = tempfile::tempdir().unwrap();
     let (project, files) = time("generate", || generate(&std::path::absolute(dir.path()).unwrap()));
     println!("{} scripts", files.len());
+    // Repeat disk-heavy cases. Each open starts without the preceding tree's shared text.
+    for _ in 0..2 {
+        drop(time("open", || Tree::open(&project).unwrap()));
+    }
     let mut tree = time("open", || Tree::open(&project).unwrap());
     time("place_file", || tree.place_file(&[("HangarToken", "x")]).unwrap().len());
     let map = time("sourcemap", || tree.sourcemap(false));
@@ -175,11 +179,13 @@ fn large_project() {
     }
     time("refresh nothing relevant", || tree.refresh(&[dir.path().join("elsewhere.txt")]));
 
-    for (i, file) in files.iter().take(500).enumerate() {
-        std::fs::write(file, format!("return {i}")).unwrap();
+    for round in 0..3 {
+        for (i, file) in files.iter().take(500).enumerate() {
+            std::fs::write(file, format!("return {}", round * 500 + i)).unwrap();
+        }
+        let patch = time("refresh 500 files", || tree.refresh(&files[..500]).unwrap());
+        assert_eq!(patch.updated.len(), 500);
     }
-    let patch = time("refresh 500 files", || tree.refresh(&files[..500]).unwrap());
-    assert_eq!(patch.updated.len(), 500);
     time("sourcemap after", || tree.sourcemap(false).to_string().len());
 }
 
