@@ -70,8 +70,7 @@ impl Hangar {
                     .children(elsewhere.map(|group| meta(group).text_color(rgb(c().faint)).truncate())),
             )
         });
-        let body = column_stack()
-            .gap(px(8.))
+        let body = column_with_gap(8.)
             .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(section("Games", Some(format!("{ticked} of {}", form.games.len()))))
             .child(div().id("group-games").max_h(px(320.)).overflow_y_scroll().flex().flex_col().children(rows));

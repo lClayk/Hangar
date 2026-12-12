@@ -210,7 +210,7 @@ fn studio_changes(view: &Hangar, index: usize, now: SystemTime, cx: &mut Context
             .when(actions, |d| d.child(div().flex_shrink_0().min_w(px(64.)).flex().justify_end().child(action)));
         rows.push(head.into_any_element());
         if open {
-            let mut ops = column_stack().gap(px(4.)).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
+            let mut ops = column_with_gap(4.).px(px(16.)).pt(px(2.)).pb(px(10.)).pl(px(40.));
             for op in &change.ops {
                 ops = ops.child(op_line(op));
             }
@@ -515,7 +515,7 @@ fn entry(
 
 /// A property row of the side panel: a 72px muted label, then the value.
 pub fn prop_row(label: &'static str, value: impl IntoElement) -> Div {
-    centered_row().gap(px(8.)).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
+    row_with_gap(8.).min_h(px(30.)).child(meta(label).w(px(72.)).flex_shrink_0()).child(
         div()
             .flex()
             .flex_1()
@@ -547,10 +547,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
     let sync = sync.zip(place.map(|p| &p.mode));
 
     let mut props = column_stack()
-        .child(prop_row(
-            "Status",
-            centered_row().gap(px(6.)).child(view.glyph(index, status, 14.)).child(status_label(status)),
-        ))
+        .child(prop_row("Status", row_with_gap(6.).child(view.glyph(index, status, 14.)).child(status_label(status))))
         .child(prop_row("Agent", div().min_w_0().truncate().child(agent.client.clone())))
         .child(prop_row(
             "Place",
@@ -570,8 +567,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         let label = if sync.state == SyncState::Off { "Sync off".to_string() } else { sync_label(sync, mode) };
         props = props.child(prop_row(
             "Sync",
-            centered_row()
-                .gap(px(4.))
+            row_with_gap(4.)
                 .min_w_0()
                 .child(view.sync_dot(&agent.place, agent.lane, sync.state))
                 .child(div().min_w_0().truncate().child(label)),
@@ -648,8 +644,7 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             .mt(px(16.))
             .child(meta("Allowed for this session").font_weight(FontWeight::MEDIUM).mb(px(4.)))
             .children(agent.session_allows.iter().enumerate().map(|(i, &(action, env))| {
-                centered_row()
-                    .gap(px(8.))
+                row_with_gap(8.)
                     .min_h(px(30.))
                     .child(icon("shield", 14., c().green))
                     .child(flex_cell().child(format!("{} · {}", action.label(), env.label().to_lowercase())))
@@ -685,12 +680,10 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
             this.run(Command::SettleAgent { workspace: this.workspace_id(), agent: id, settled: !settled });
             cx.notify();
         }));
-    div()
+    column_stack()
         .w(px(300.))
         .flex_shrink_0()
         .h_full()
-        .flex()
-        .flex_col()
         .border_l_1()
         .border_color(rgb(c().border))
         .pl(px(24.))
@@ -857,11 +850,8 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         }));
     }
     let (_, hint) = view.output_copy(index);
-    let header = div()
+    let header = row_with_gap(8.)
         .id("output-head")
-        .flex()
-        .items_center()
-        .gap(px(8.))
         .h(px(32.))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
@@ -1176,12 +1166,10 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
         let tabs = div().id("diff-files").flex().flex_wrap().gap(px(4.)).max_h(px(64.)).overflow_y_scroll();
         tabs.px(px(16.)).pb(px(12.)).children(sheet.files.iter().enumerate().map(|(i, name)| {
             let on = i == sheet.selected;
-            let tab = div()
+            let tab = centered_row()
                 .id(eid("diff-file", i))
                 .h(px(24.))
                 .px(px(8.))
-                .flex()
-                .items_center()
                 .rounded(px(6.))
                 .font_family(MONO)
                 .text_size(TEXT_SM)
@@ -1211,8 +1199,7 @@ pub fn diff_sheet(sheet: &DiffSheet, height: f32, cx: &mut Context<Hangar>) -> D
     };
     div()
         .child(
-            centered_row()
-                .gap(px(8.))
+            row_with_gap(8.)
                 .h(px(56.))
                 .pl(px(20.))
                 .pr(px(12.))

@@ -273,7 +273,7 @@ fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
     };
     let head = div().mb(px(4.)).child(h1(title)).child(muted(line).mt(px(4.)));
     let parts = parts.into_iter().enumerate().map(|(i, part)| rise(setup, i + 1, part));
-    column_stack().gap(px(16.)).child(rise(setup, 0, head)).children(parts).into_any_element()
+    column_with_gap(16.).child(rise(setup, 0, head)).children(parts).into_any_element()
 }
 
 fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
@@ -401,10 +401,8 @@ fn footer(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> Div {
         div().w(px(28.)).h(px(3.)).rounded_full().overflow_hidden().bg(rgb(c().border_2)).child(fill)
     });
     div().flex_shrink_0().flex().justify_center().py(px(20.)).child(
-        div()
+        centered_row()
             .w(px(WIDTH))
-            .flex()
-            .items_center()
             .child(div().flex_1().flex().ml(px(-10.)).child(back))
             .child(div().flex().gap(px(6.)).children(bars))
             .child(next.flex_1()),

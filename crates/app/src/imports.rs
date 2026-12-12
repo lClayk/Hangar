@@ -384,8 +384,7 @@ impl Hangar {
             None if ticked == 1 => ("Import 1 skill".into(), Tone::Primary),
             None => (format!("Import {ticked} skills").into(), Tone::Primary),
         };
-        let body = column_stack()
-            .gap(px(8.))
+        let body = column_with_gap(8.)
             .child(form_field(
                 "Link",
                 field(&form.url),
@@ -413,8 +412,7 @@ impl Hangar {
         let height = (f32::from(self.height) - 110. - 220.).clamp(160., 480.);
         let body = column_stack()
             .child(
-                centered_row()
-                    .gap(px(8.))
+                row_with_gap(8.)
                     .h(px(36.))
                     .px(px(20.))
                     .border_b_1()
@@ -460,8 +458,7 @@ impl Hangar {
 
 /// A diff legend entry: its sign in color, then what it stands for.
 fn legend(sign: &'static str, label: &'static str, color: u32) -> Div {
-    centered_row()
-        .gap(px(4.))
+    row_with_gap(4.)
         .text_size(TEXT_SM)
         .child(div().font_family(MONO).text_color(rgb(color)).child(sign))
         .child(div().text_color(rgb(c().faint)).child(label))

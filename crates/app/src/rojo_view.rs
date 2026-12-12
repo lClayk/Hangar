@@ -129,18 +129,14 @@ impl Hangar {
                     (!files.is_empty()).then(|| {
                         let rows = files.iter().map(|file| mono(file.clone()).truncate().text_color(rgb(color)));
                         // In the scrolling list, a group keeps its height instead of being squeezed.
-                        column_stack()
+                        column_with_gap(2.)
                             .flex_shrink_0()
-                            .gap(px(2.))
                             .child(section(label, Some(files.len().to_string())))
                             .children(rows)
                     })
                 };
-                div()
+                column_with_gap(10.)
                     .id("pulled")
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
                     .max_h(px(360.))
                     .overflow_y_scroll()
                     .children(list("Removed", c().red, &pulled.removed))
@@ -173,11 +169,8 @@ impl Hangar {
                     },
                 ))
             });
-            div()
-                .flex()
+            row_with_gap(10.)
                 .flex_shrink_0()
-                .items_center()
-                .gap(px(10.))
                 .min_h(px(34.))
                 .child(time(ago(at, SystemTime::now())).w(px(64.)).flex_shrink_0())
                 .child(
@@ -188,8 +181,7 @@ impl Hangar {
                 )
                 .children(restore)
         });
-        let body =
-            div().id("backups").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(none).children(rows);
+        let body = column_stack().id("backups").max_h(px(360.)).overflow_y_scroll().children(none).children(rows);
         let dialog = Dialog::new(format!("{place} backups"), "")
             .describe("Instances Rojo removed that were only in Studio. Restore puts them back in the open Studio.")
             .width(DEFAULT)

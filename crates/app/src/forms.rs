@@ -1594,8 +1594,7 @@ impl Hangar {
                 |el, t| el.opacity(t),
             )
         });
-        let footer = centered_row()
-            .gap(px(8.))
+        let footer = row_with_gap(8.)
             .px(px(16.))
             .py(px(12.))
             .border_t_1()
@@ -1645,8 +1644,7 @@ impl Hangar {
                     .gap(px(12.))
                     .child(form_field("Live universe ID", field(&form.live), self.note(Field::Live, None)).flex_1())
                     .child(form_field("Test universe ID", field(&form.test), self.note(Field::Test, None)).flex_1());
-                let mut body = column_stack()
-                    .gap(px(8.))
+                let mut body = column_with_gap(8.)
                     .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
                     .child(ids)
                     .child(form_field(
@@ -1787,8 +1785,7 @@ impl Hangar {
             Some(_) => "It reaches none of your games' experiences.",
             None => "No experiences yet. Add universe IDs to a game first.",
         };
-        column_stack()
-            .gap(px(8.))
+        column_with_gap(8.)
             .child(form_field(
                 "Secret",
                 field(&form.secret).suffix(check_icon(&form.check, form.check_seq)),
@@ -1843,8 +1840,7 @@ impl Hangar {
             .gap(px(12.))
             .child(form_field("Live place ID", field(&form.live), self.note(Field::Live, None)).flex_1())
             .child(form_field("Test place ID", field(&form.test), self.note(Field::Test, None)).flex_1());
-        column_stack()
-            .gap(px(8.))
+        column_with_gap(8.)
             .when(form.index.is_none(), |d| {
                 d.child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             })
@@ -2054,10 +2050,9 @@ impl Hangar {
             )),
             _ => None,
         };
-        column_stack()
-            .gap(px(8.))
+        column_with_gap(8.)
             .child(section("Studio", (count > 0).then(|| format!("{count} open"))))
-            .child(column_stack().gap(px(4.)).pb(px(12.)).child(studios).children(problem))
+            .child(column_with_gap(4.).pb(px(12.)).child(studios).children(problem))
             .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(form_field(
                 "Project folder",
@@ -2139,11 +2134,9 @@ impl Hangar {
             }
             None => highlight.top(px(at(palette.selected))).into_any_element(),
         };
-        let mut list = div()
+        let mut list = column_stack()
             .id("palette-hits")
             .relative()
-            .flex()
-            .flex_col()
             .p(px(4.))
             .max_h(px(HIT * 9. + 8.))
             .overflow_y_scroll()
@@ -2183,8 +2176,7 @@ impl Hangar {
         }
         let panel = div()
             .child(
-                centered_row()
-                    .gap(px(10.))
+                row_with_gap(10.)
                     .px(px(16.))
                     .h(px(52.))
                     .border_b_1()
@@ -2258,7 +2250,7 @@ pub fn choice_row(id: impl Into<ElementId>) -> Stateful<Div> {
 /// pushes the dialog's footer out of the window. It is wide enough for the rows' hover fill, which
 /// reaches past the labels.
 pub fn scroll_rows(id: &'static str, rows: f32, children: impl IntoIterator<Item = impl IntoElement>) -> Stateful<Div> {
-    div().id(id).flex().flex_col().max_h(px(36. * rows)).overflow_y_scroll().mx(px(-12.)).px(px(12.)).children(children)
+    column_stack().id(id).max_h(px(36. * rows)).overflow_y_scroll().mx(px(-12.)).px(px(12.)).children(children)
 }
 
 /// A dialog button with its shortcut as keycaps after the label, tinted to sit on `primary`'s
@@ -2317,7 +2309,7 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
             }
             None => div().text_color(rgb(c().faint)).child(empty).into_any_element(),
         });
-    centered_row().gap(px(8.)).min_w_0().child(well).child(
+    row_with_gap(8.).min_w_0().child(well).child(
         tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
             .h(px(32.))
             .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
@@ -2377,8 +2369,7 @@ fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
 
 /// A sheet's title, with a close button.
 pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<Hangar>) -> Div {
-    centered_row()
-        .gap(px(8.))
+    row_with_gap(8.)
         .pl(px(20.))
         .pr(px(12.))
         .pt(px(16.))

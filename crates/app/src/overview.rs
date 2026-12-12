@@ -448,10 +448,9 @@ pub fn approval_card(
             // The agent goes above what it wants, so the sentence wraps across the card's width
             // instead of a column squeezed beside the agent's name.
             .child(
-                column_stack()
+                column_with_gap(2.)
                     .flex_1()
                     .min_w_0()
-                    .gap(px(2.))
                     .children(context.map(|context| {
                         link(eid("approval-agent", key), context)
                             .max_w_full()
@@ -540,10 +539,8 @@ fn upload_row(upload: &Upload, key: usize, changed: bool, blocked: bool) -> AnyE
                 UploadKind::Animation => "figure",
                 UploadKind::Image => "file",
             };
-            div()
-                .flex()
+            centered_row()
                 .flex_shrink_0()
-                .items_center()
                 .justify_center()
                 .size(px(40.))
                 .rounded(px(6.))
@@ -582,10 +579,9 @@ fn upload_row(upload: &Upload, key: usize, changed: bool, blocked: bool) -> AnyE
         .py(px(12.))
         .child(lead)
         .child(
-            column_stack()
+            column_with_gap(3.)
                 .flex_1()
                 .min_w_0()
-                .gap(px(3.))
                 .child(mono(file).text_color(rgb(c().text)).truncate())
                 .child(meta(facts.join(" · ")))
                 .children(upload.to.as_ref().map(|to| meta(format!("Uploads to {to}")).text_color(rgb(c().faint))))
@@ -811,11 +807,8 @@ fn chips(steps: [(Step, bool); 5], cx: &mut Context<Hangar>) -> Div {
     let mut row = div().flex().flex_wrap().gap(px(6.));
     for (index, (step, done)) in steps.into_iter().enumerate() {
         row = row.child(
-            div()
+            row_with_gap(5.)
                 .id(eid("setup-chip", index))
-                .flex()
-                .items_center()
-                .gap(px(5.))
                 .h(px(22.))
                 .px(px(7.))
                 .rounded(px(4.))
@@ -887,8 +880,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
             .child(div().flex_1())
             .child(match (experience, key) {
                 (None, _) => div(),
-                (Some(_), Some(key)) => centered_row()
-                    .gap(px(6.))
+                (Some(_), Some(key)) => row_with_gap(6.)
                     .min_w_0()
                     .child(icon("key", 12., c().muted))
                     .child(meta(key.name.clone()).truncate()),
@@ -1086,11 +1078,8 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
     if !decided.is_empty() {
         let open = view.decided_open;
         list = list.child(
-            div()
+            row_with_gap(6.)
                 .id("inbox-decided")
-                .flex()
-                .items_center()
-                .gap(px(6.))
                 .mt(px(24.))
                 .h(px(28.))
                 .cursor_pointer()
@@ -1118,8 +1107,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                 .child(div().flex_1())
                 .when(items.len() > 1, |d| {
                     d.child(
-                        centered_row()
-                            .gap(px(6.))
+                        row_with_gap(6.)
                             .mr(px(12.))
                             .child(keycaps("J K"))
                             .child(meta("to move").text_color(rgb(c().faint))),
@@ -1163,11 +1151,8 @@ fn activity_row(
         }
         _ => {}
     }
-    let who = div()
+    let who = row_with_gap(6.)
         .id(eid("activity-agent", key))
-        .flex()
-        .items_center()
-        .gap(px(6.))
         .w(px(170.))
         .flex_shrink_0()
         .h(px(30.))
@@ -1349,11 +1334,8 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
                 })),
         )
         .child(
-            div()
+            row_with_gap(8.)
                 .id("activity-errors")
-                .flex()
-                .items_center()
-                .gap(px(8.))
                 .h(px(28.))
                 .px(px(8.))
                 .rounded(px(6.))

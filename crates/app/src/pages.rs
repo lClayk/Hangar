@@ -80,16 +80,7 @@ fn no_game(cx: &mut Context<Hangar>) -> AnyElement {
 /// The 48px bar across the panel's top, empty; `top_bar` fills it the usual way: lead and title on
 /// the left, then a spacer, then the page's actions on the right.
 pub fn bar() -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(8.))
-        .h(px(48.))
-        .pl(px(20.))
-        .pr(px(12.))
-        .border_b_1()
-        .border_color(rgb(c().border))
+    row_with_gap(8.).flex_shrink_0().h(px(48.)).pl(px(20.)).pr(px(12.)).border_b_1().border_color(rgb(c().border))
 }
 
 /// The top bar's title: 14/600.
@@ -281,11 +272,9 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
         icon_button(eid("recheck-key", index), "refresh", "Re-check with Roblox")
             .on_click(cx.listener(move |this, _, _, cx| this.recheck_key(index, cx)))
     };
-    let actions = div()
+    let actions = centered_row()
         .w(px(KEY_ACTIONS))
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_end()
         .gap(px(2.))
         .when(expiring, |d| {
@@ -305,15 +294,11 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             icon_button(eid("remove-key", index), "trash", "Remove")
                 .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx))),
         );
-    let line = centered_row()
-        .gap(px(10.))
+    let line = row_with_gap(10.)
         .child(
-            div()
+            row_with_gap(10.)
                 .w(px(KEY_NAME))
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(10.))
                 .child(icon("key", 14., c().muted))
                 .child(row_title(key.name.clone()).min_w_0().truncate()),
         )
@@ -323,11 +308,8 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().text_color(rgb(expiry_color)).child(expires),
         )
         .child(actions);
-    div()
+    column_with_gap(6.)
         .id(eid("key-row", index))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
         .px(px(16.))
         .py(px(12.))
         .on_mouse_down(
@@ -493,10 +475,8 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 let link = link(set, "Not set").on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
                 div().child(link.tip(tip("Set it on the Game page")))
             });
-            div()
+            column_stack()
                 .w(px(RULE_CELL))
-                .flex()
-                .flex_col()
                 .items_center()
                 .child(div().text_color(rgb(c().muted)).child(env.label()))
                 .child(
@@ -533,8 +513,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 rule_key(&view.account.keys, e.universe_id, action, rule_now, now, id)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
             });
-            row = row
-                .child(div().w(px(RULE_CELL)).flex().flex_col().items_center().gap(px(3.)).child(track).children(used));
+            row = row.child(column_stack().w(px(RULE_CELL)).items_center().gap(px(3.)).child(track).children(used));
         }
         rows.push(row.into_any_element());
     }
@@ -676,8 +655,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
             let index = skills.len() - 1;
             this.go(Page::Skill(index), cx);
         })));
-    let head = centered_row()
-        .gap(px(10.))
+    let head = row_with_gap(10.)
         .mb(px(12.))
         .child(h2_count(heading, rows.len()).my_0())
         .child(mono(place).text_color(rgb(c().faint)))
@@ -730,8 +708,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         })
         .collect();
     if !found.is_empty() {
-        let head = centered_row()
-            .gap(px(10.))
+        let head = row_with_gap(10.)
             .mt(px(32.))
             .mb(px(12.))
             .child(h2_count("Found on this computer", found.len()).my_0())
@@ -791,12 +768,10 @@ pub fn document_bar(
 }
 
 pub fn document_panel() -> Div {
-    div()
+    column_stack()
         .w(px(300.))
         .flex_shrink_0()
         .h_full()
-        .flex()
-        .flex_col()
         .border_l_1()
         .border_color(rgb(c().border))
         .pl(px(24.))
@@ -1063,7 +1038,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         let problem = fields.and_then(|f| f.problem.clone()).filter(|(at, _)| *at == env);
         let problem = problem.map(|(_, text)| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(text));
         let key = problem.map(IntoElement::into_any_element).or(key);
-        let control = centered_row().gap(px(14.)).children(key).children(id);
+        let control = row_with_gap(14.).children(key).children(id);
         setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
     let rows =
@@ -1080,7 +1055,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 let at = under("game-group-pick", Anchor::TopRight, e.position());
                 this.open_menu(MenuKind::GameGroup, at, Anchor::TopRight, cx);
             }));
-        let control = centered_row().gap(px(4.)).child(div().w(px(200.)).child(field(&fields.group)));
+        let control = row_with_gap(4.).child(div().w(px(200.)).child(field(&fields.group)));
         setting("Workspace", Some("Its games show together. Type a name to start a new one."), control.child(pick))
             .into_any_element()
     });
@@ -1166,11 +1141,7 @@ fn icon_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         button_sm("game-icon-remove", "Remove", Tone::Ghost)
             .on_click(cx.listener(move |this, _, _, cx| this.set_icon(id, None, cx)))
     });
-    centered_row()
-        .gap(px(10.))
-        .child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.))
-        .child(choose)
-        .children(remove)
+    row_with_gap(10.).child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.)).child(choose).children(remove)
 }
 
 /// A segmented control for a settings choice; picking an option saves it through `set`, and the
@@ -1213,11 +1184,7 @@ fn toggle(
 /// A setting's state beside its control, set apart from its description: a status icon and a
 /// line of small text. `glyph` None draws the text alone.
 fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>) -> Div {
-    centered_row()
-        .gap(px(6.))
-        .min_w_0()
-        .children(glyph.map(|(name, color)| icon(name, 14., color)))
-        .child(meta(text).truncate())
+    row_with_gap(6.).min_w_0().children(glyph.map(|(name, color)| icon(name, 14., color))).child(meta(text).truncate())
 }
 
 /// Connect an agent: per client, whether Hangar MCP is in its config and pointing at this Hangar,
@@ -1246,17 +1213,13 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .tip(tip(error.clone()))
                 .child(status_line(Some(("status-x", c().red)), error.clone())),
             (None, None) => div().id(eid("hookup", index)).child(status_line(None, "Checking")),
-            (None, Some(Hookup::Missing)) => div()
-                .id(eid("hookup", index))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(status_line(None, "Not installed"))
-                .child(
+            (None, Some(Hookup::Missing)) => {
+                row_with_gap(6.).id(eid("hookup", index)).child(status_line(None, "Not installed")).child(
                     link(eid("hookup-get", index), format!("Get {}", client.label()))
                         .text_size(TEXT_SM)
                         .on_click(move |_, _, cx| cx.open_url(client.home())),
-                ),
+                )
+            }
             (None, Some(Hookup::NotAdded)) => div().id(eid("hookup", index)).child(status_line(None, "Not added")),
             (None, Some(Hookup::Added)) => {
                 div().id(eid("hookup", index)).child(status_line(Some(("status-check", c().green)), "Added"))
@@ -1894,8 +1857,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),
-                    centered_row()
-                        .gap(px(12.))
+                    row_with_gap(12.)
                         .min_w_0()
                         .child(mono(data).min_w_0().truncate().text_color(rgb(c().muted)))
                         .child(button("open-data", "Open", Tone::Secondary, None).on_click(|_, _, cx| {

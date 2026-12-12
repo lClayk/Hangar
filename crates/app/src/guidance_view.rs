@@ -113,8 +113,7 @@ fn block_view(view: &Hangar, index: usize, block: Block, cx: &mut Context<Hangar
         button_sm(eid("guidance-reset", index), "Reset", Tone::Ghost)
             .on_click(cx.listener(move |this, _, window, cx| this.reset_guidance(block, window, cx)))
     });
-    let head = centered_row()
-        .gap(px(10.))
+    let head = row_with_gap(10.)
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(block.label()))
         .child(meta(block.when()).flex_1().min_w_0().truncate())
         .children(custom.map(|_| tag("Edited")))
@@ -127,8 +126,7 @@ fn block_view(view: &Hangar, index: usize, block: Block, cx: &mut Context<Hangar
             .border_1()
             .border_color(rgb(c().divider))
             .child(
-                centered_row()
-                    .gap(px(8.))
+                row_with_gap(8.)
                     .px(px(12.))
                     .py(px(8.))
                     .child(icon("status-alert", 14., c().yellow))
