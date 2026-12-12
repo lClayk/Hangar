@@ -1852,7 +1852,7 @@ impl Run<'_> {
                             Some(hash) => fingerprint(bytes) == *hash,
                             None => bytes.as_slice() == text.as_bytes(),
                         },
-                        Err(error) => return Err(failed(&path)(error)),
+                        Err(error) => return Err((path, error.to_string())),
                     };
                     if !same {
                         return Err((

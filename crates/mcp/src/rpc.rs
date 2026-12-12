@@ -44,7 +44,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
     let write = |response: &Value| {
         let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
         // When stdout is gone there is no one left to tell.
-        let _ = write_response(&mut *output, response);
+        let _ = write_response(&mut output, response);
     };
     let write = &write;
     let reply = |message: Map<String, Value>| {
