@@ -4453,33 +4453,22 @@ fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
     status.map(|s| s.sync).unwrap_or_default()
 }
 
-/// A target's sync as an agent reads it.
+/// The app also serves external sync tools. Report their errors as warnings here, while
+/// Hangar sync reports its problems on the individual Studios.
 fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
-    let studios =
-        status.sync.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
-    // Only Hangar's own sync writes Studio's edits back and syncs into playtests.
-    let hangar = status.mode == SyncMode::Hangar;
-    TargetSync {
-        target,
-        folder: status.folder,
-        mode: status.mode,
-        state: status.sync.state,
-        port: status.sync.port,
-        revision: status.sync.revision,
-        studios: studios.collect(),
-        errors: status.sync.errors,
-        log: status.sync.log,
-        writeback: hangar && status.writeback,
-        protected: status.protected,
-        playtest_sync: hangar && status.playtest_sync,
-        one_way: status.sync.one_way,
-        diverged: status.sync.diverged,
-        journal: status.sync.journal,
-        locked_by: status.sync.locked_by,
-        // Hangar sync's problems are its Studios'.
-        warning: status.sync.problem.filter(|_| !hangar).or(status.sync.warning),
-        rojo: status.sync.rojo,
+    let mut sync = status.sync;
+    if status.mode != SyncMode::Hangar {
+        sync.warning = sync.problem.take().or(sync.warning);
     }
+    TargetSync::from_status(
+        target,
+        status.folder,
+        status.mode,
+        sync,
+        status.writeback,
+        status.protected,
+        status.playtest_sync,
+    )
 }
 
 /// How the window and agents name an engine target ("1:Lobby", "1:Lobby/a1b2c3d4"): the place's

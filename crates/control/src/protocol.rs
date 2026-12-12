@@ -889,93 +889,70 @@ pub struct StudioCall {
     pub context: LuauContext,
 }
 
-/// The bridge's Studio tools.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudioTool {
-    Tree,
-    Search,
-    Inspect,
-    Source,
-    Selection,
-    Set,
-    Create,
-    Delete,
-    Clone,
-    Move,
-    Insert,
-    Write,
+// Serialization and activity must use the same tool name, including for older bridges.
+macro_rules! studio_tools {
+    ($($(#[$doc:meta])* $tool:ident => $name:literal,)*) => {
+        /// The bridge's Studio tools.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+        pub enum StudioTool {
+            $($(#[$doc])* #[serde(rename = $name)] $tool,)*
+        }
+
+        impl StudioTool {
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$tool => $name,)* }
+            }
+        }
+    };
+}
+
+studio_tools! {
+    Tree => "tree",
+    Search => "search",
+    Inspect => "inspect",
+    Source => "source",
+    Selection => "selection",
+    Set => "set",
+    Create => "create",
+    Delete => "delete",
+    Clone => "clone",
+    Move => "move",
+    Insert => "insert",
+    Write => "write",
     /// Several changes in one undo step: `{ "ops": [{ "action": "set", ... }] }`.
-    Batch,
+    Batch => "batch",
     // Bridge 18:
     /// Look inside a Creator Store asset without inserting it.
-    Preview,
+    Preview => "preview",
     /// Save instances as a binary model, posted to /upload: `{ "paths" }`.
-    Save,
+    Save => "save",
     /// Put a binary model's instances under a parent: `{ "parent", "data" }` (base64).
-    Load,
+    Load => "load",
     /// Find and replace in texts with Lua's gsub; changes nothing in Studio.
-    Gsub,
+    Gsub => "gsub",
     /// A playtest's players; with `count`, waits until that many are ready.
-    Players,
-    AddPlayers,
+    Players => "players",
+    AddPlayers => "add_players",
     /// A client leaves the playtest.
-    Leave,
+    Leave => "leave",
     /// Test args for the next playtest, its end value, or the last one's result.
-    Test,
+    Test => "test",
     /// Keyboard, mouse and character input in a client.
-    Input,
+    Input => "input",
     /// Device and network simulation.
-    Simulate,
+    Simulate => "simulate",
     /// The script profiler.
-    Profile,
-    Memory,
+    Profile => "profile",
+    Memory => "memory",
     /// SceneAnalysisService.
-    Scene,
-    Breakpoint,
+    Scene => "scene",
+    Breakpoint => "breakpoint",
     /// A model from a prompt, through GenerationService.
-    Generate,
+    Generate => "generate",
     // Bridge 21:
     /// A MicroProfiler capture (or a dump, `data`) summed up; Edit mode and a server also post the
     /// capture to /upload.
-    Microprofiler,
-}
-
-impl StudioTool {
-    /// Its name on the wire, as activity shows it.
-    pub fn name(self) -> &'static str {
-        match self {
-            StudioTool::Tree => "tree",
-            StudioTool::Search => "search",
-            StudioTool::Inspect => "inspect",
-            StudioTool::Source => "source",
-            StudioTool::Selection => "selection",
-            StudioTool::Set => "set",
-            StudioTool::Create => "create",
-            StudioTool::Delete => "delete",
-            StudioTool::Clone => "clone",
-            StudioTool::Move => "move",
-            StudioTool::Insert => "insert",
-            StudioTool::Write => "write",
-            StudioTool::Batch => "batch",
-            StudioTool::Preview => "preview",
-            StudioTool::Save => "save",
-            StudioTool::Load => "load",
-            StudioTool::Gsub => "gsub",
-            StudioTool::Players => "players",
-            StudioTool::AddPlayers => "add_players",
-            StudioTool::Leave => "leave",
-            StudioTool::Test => "test",
-            StudioTool::Input => "input",
-            StudioTool::Simulate => "simulate",
-            StudioTool::Profile => "profile",
-            StudioTool::Memory => "memory",
-            StudioTool::Scene => "scene",
-            StudioTool::Breakpoint => "breakpoint",
-            StudioTool::Generate => "generate",
-            StudioTool::Microprofiler => "microprofiler",
-        }
-    }
+    Microprofiler => "microprofiler",
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -1425,6 +1402,42 @@ pub struct TargetSync {
     pub warning: Option<String>,
     /// A lane or place that syncs with Rojo: where Rojo stands, and its backups.
     pub rojo: Option<RojoSync>,
+}
+
+impl TargetSync {
+    /// The agent-facing subset of a host's status. Process IDs, selection and plugin details
+    /// stay with the host. Only Hangar sync writes back or syncs into playtests.
+    pub fn from_status(
+        target: String,
+        folder: PathBuf,
+        mode: SyncMode,
+        sync: hangar_core::SyncStatus,
+        writeback: bool,
+        protected: bool,
+        playtest_sync: bool,
+    ) -> Self {
+        let hangar = mode == SyncMode::Hangar;
+        Self {
+            target,
+            folder,
+            mode,
+            state: sync.state,
+            port: sync.port,
+            revision: sync.revision,
+            studios: sync.studios.into_iter().map(|s| StudioSync { applied: s.applied, problem: s.problem }).collect(),
+            errors: sync.errors,
+            log: sync.log,
+            writeback: hangar && writeback,
+            protected,
+            playtest_sync: hangar && playtest_sync,
+            one_way: sync.one_way,
+            diverged: sync.diverged,
+            journal: sync.journal,
+            locked_by: sync.locked_by,
+            warning: sync.warning,
+            rojo: sync.rojo,
+        }
+    }
 }
 
 /// Starts (`on`) or stops one of the game's places' own sync, as the tray's Sync menu does: `place`,
