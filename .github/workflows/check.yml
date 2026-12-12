@@ -10,6 +10,11 @@ on:
   pull_request:
     paths-ignore: ['**.md', LICENSE]
   workflow_dispatch:
+    inputs:
+      benchmark_base:
+        description: Optional trusted baseline commit SHA for a same-runner performance comparison
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -22,9 +27,11 @@ jobs:
   windows:
     runs-on: windows-latest
     # A cold cache takes about 25 minutes; anything past this is stuck, and Windows minutes bill double.
-    timeout-minutes: 40
+    timeout-minutes: ${{ inputs.benchmark_base && 70 || 40 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Optimized dependencies are for using dev builds; here they only cost time, and the cache holds
       # them unoptimized.
@@ -36,6 +43,38 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+
+      # Explicit dispatch only. Run the same generated fixtures, on this runner, with the
+      # same dependencies and test profile. The normal PR checks never run the benchmarks.
+      - name: Benchmark candidate
+        if: inputs.benchmark_base
+        env:
+          BASELINE: ${{ inputs.benchmark_base }}
+        run: |
+          if ($env:BASELINE -notmatch '^[a-f0-9]{40}$') { throw 'Use a full trusted commit SHA' }
+          ./tests/performance.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p hangar-mcp response_writes -- --nocapture
+      - name: Check out benchmark baseline
+        if: inputs.benchmark_base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.benchmark_base }}
+          path: benchmark-base
+          persist-credentials: false
+      - name: Benchmark baseline
+        if: inputs.benchmark_base
+        working-directory: benchmark-base
+        run: |
+          Copy-Item ../crates/sync/tests/perf.rs crates/sync/tests/perf.rs
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE target
+          # Keep dependencies, force recompilation of the workspace even with equal versions.
+          $packages = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $flags = foreach ($package in $packages) { '-p'; $package.name }
+          cargo clean --locked @flags
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ../tests/performance.ps1
 
   # The bridge's Luau never runs in CI otherwise. Its edit bookkeeping, which closing a lane trusts,
   # runs here under Lune with Roblox stubbed (tests/bridge_sync.luau).

@@ -5,7 +5,7 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::{Input, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
@@ -80,16 +80,7 @@ fn no_game(cx: &mut Context<Hangar>) -> AnyElement {
 /// The 48px bar across the panel's top, empty; `top_bar` fills it the usual way: lead and title on
 /// the left, then a spacer, then the page's actions on the right.
 pub fn bar() -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .gap(px(8.))
-        .h(px(48.))
-        .pl(px(20.))
-        .pr(px(12.))
-        .border_b_1()
-        .border_color(rgb(c().border))
+    row_with_gap(8.).flex_shrink_0().h(px(48.)).pl(px(20.)).pr(px(12.)).border_b_1().border_color(rgb(c().border))
 }
 
 /// The top bar's title: 14/600.
@@ -131,7 +122,7 @@ pub fn crumb_sep() -> Svg {
 
 /// A page: its top bar over its body.
 pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
-    div().flex().flex_col().size_full().child(top).child(body).into_any_element()
+    column_stack().size_full().child(top).child(body).into_any_element()
 }
 
 /// The info mark beside a page's title, explaining the page on hover instead of a paragraph on it.
@@ -146,7 +137,7 @@ pub fn body(id: &'static str) -> Stateful<Div> {
 }
 
 pub fn column() -> Div {
-    div().flex().flex_col().w_full().max_w(px(760.)).mx_auto()
+    column_stack().w_full().max_w(px(760.)).mx_auto()
 }
 
 /// The wider column of table pages, such as Keys.
@@ -173,7 +164,7 @@ pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
         .border_color(rgb(c().border_2))
         .bg(rgb(c().pop))
         .child(icon("status-alert", 14., c().red))
-        .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(notice))
+        .child(flex_cell().py(px(8.)).text_color(rgb(c().text)).child(notice))
         .child(
             icon_button("dismiss-notice", "x", "Dismiss").on_click(cx.listener(|this, _, _, cx| this.clear_notice(cx))),
         );
@@ -281,11 +272,9 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
         icon_button(eid("recheck-key", index), "refresh", "Re-check with Roblox")
             .on_click(cx.listener(move |this, _, _, cx| this.recheck_key(index, cx)))
     };
-    let actions = div()
+    let actions = centered_row()
         .w(px(KEY_ACTIONS))
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_end()
         .gap(px(2.))
         .when(expiring, |d| {
@@ -305,17 +294,11 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             icon_button(eid("remove-key", index), "trash", "Remove")
                 .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx))),
         );
-    let line = div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
+    let line = row_with_gap(10.)
         .child(
-            div()
+            row_with_gap(10.)
                 .w(px(KEY_NAME))
                 .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(10.))
                 .child(icon("key", 14., c().muted))
                 .child(row_title(key.name.clone()).min_w_0().truncate()),
         )
@@ -325,11 +308,8 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             div().w(px(KEY_EXPIRES)).flex_shrink_0().flex().justify_end().text_color(rgb(expiry_color)).child(expires),
         )
         .child(actions);
-    div()
+    column_with_gap(6.)
         .id(eid("key-row", index))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
         .px(px(16.))
         .py(px(12.))
         .on_mouse_down(
@@ -495,10 +475,8 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 let link = link(set, "Not set").on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
                 div().child(link.tip(tip("Set it on the Game page")))
             });
-            div()
+            column_stack()
                 .w(px(RULE_CELL))
-                .flex()
-                .flex_col()
                 .items_center()
                 .child(div().text_color(rgb(c().muted)).child(env.label()))
                 .child(
@@ -535,8 +513,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 rule_key(&view.account.keys, e.universe_id, action, rule_now, now, id)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
             });
-            row = row
-                .child(div().w(px(RULE_CELL)).flex().flex_col().items_center().gap(px(3.)).child(track).children(used));
+            row = row.child(column_stack().w(px(RULE_CELL)).items_center().gap(px(3.)).child(track).children(used));
         }
         rows.push(row.into_any_element());
     }
@@ -678,10 +655,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
             let index = skills.len() - 1;
             this.go(Page::Skill(index), cx);
         })));
-    let head = div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
+    let head = row_with_gap(10.)
         .mb(px(12.))
         .child(h2_count(heading, rows.len()).my_0())
         .child(mono(place).text_color(rgb(c().faint)))
@@ -734,10 +708,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         })
         .collect();
     if !found.is_empty() {
-        let head = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
+        let head = row_with_gap(10.)
             .mt(px(32.))
             .mb(px(12.))
             .child(h2_count("Found on this computer", found.len()).my_0())
@@ -779,6 +750,63 @@ fn shown_path(folder: Option<&std::path::Path>, path: &std::path::Path) -> Strin
     }
 }
 
+/// Skills and instruction files share the same reading and editing layout.
+pub fn document_bar(
+    list: Page,
+    title: impl Into<SharedString>,
+    open: impl IntoElement,
+    cx: &mut Context<Hangar>,
+) -> Div {
+    let crumb_label = if list == Page::GlobalSkills { "Global skills" } else { "Skills" };
+    bar()
+        .child(icon("book", 16., c().muted))
+        .child(crumb("crumb-skills", crumb_label).on_click(cx.listener(move |this, _, _, cx| this.go(list, cx))))
+        .child(crumb_sep())
+        .child(bar_title(title))
+        .child(div().flex_1())
+        .child(open)
+}
+
+pub fn document_panel() -> Div {
+    column_stack()
+        .w(px(300.))
+        .flex_shrink_0()
+        .h_full()
+        .border_l_1()
+        .border_color(rgb(c().border))
+        .pl(px(24.))
+        .pr(px(16.))
+        .pt(px(24.))
+        .pb(px(16.))
+}
+
+pub fn document_header() -> Div {
+    flex_cell().h_full().flex().flex_col().pr(px(48.)).pt(px(28.)).pb(px(24.))
+}
+
+pub fn document_page(top: Div, header: Div, body: &Entity<TextareaState>, panel: Div) -> AnyElement {
+    let doc = header.child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider))).child(
+        div().flex_1().min_h_0().mx(px(-10.)).child(
+            Textarea::new(body)
+                .appearance(false)
+                .h(relative(1.))
+                .text_size(px(14.))
+                .line_height(px(24.))
+                .text_color(rgb(c().text)),
+        ),
+    );
+    page(
+        top,
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .pl(px(48.))
+            .child(div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(panel)),
+    )
+}
+
 /// One skill as a document beside its properties, like the agent page: the name as its title, the
 /// summary under it, and the instructions filling the page, every edit saved as it is typed. The
 /// panel says where it came from, its file and who has it.
@@ -787,31 +815,16 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let skill = &workspace.skills[index];
     // The crumb goes back to the list the skill sits on.
     let list = skills_page(skill.scope);
-    let crumb_label = if list == Page::GlobalSkills { "Global skills" } else { "Skills" };
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match skills::path(workspace.folder.as_deref(), skill) {
         Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
         None => open(Tone::Off).tip(tip("The file is written once the skill has a name")),
     };
-    let top = bar()
-        .child(icon("book", 16., c().muted))
-        .child(crumb("crumb-skills", crumb_label).on_click(cx.listener(move |this, _, _, cx| this.go(list, cx))))
-        .child(crumb_sep())
-        .child(bar_title(skill_name(skill)))
-        .child(div().flex_1())
-        .child(open);
+    let top = document_bar(list, skill_name(skill), open, cx);
     let Some(editor) = &view.skill_editor else {
         return page(top, div());
     };
-    let doc = div()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .flex()
-        .flex_col()
-        .pr(px(48.))
-        .pt(px(28.))
-        .pb(px(24.))
+    let doc = document_header()
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(
             Input::new(&editor.name).appearance(false).px_0().py_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
         ))
@@ -825,27 +838,8 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                     .text_size(px(14.))
                     .line_height(px(22.)),
             ),
-        )
-        .child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider)))
-        .child(
-            div().flex_1().min_h_0().mx(px(-10.)).child(
-                Textarea::new(&editor.body)
-                    .appearance(false)
-                    .h(relative(1.))
-                    .text_size(px(14.))
-                    .line_height(px(24.))
-                    .text_color(rgb(c().text)),
-            ),
         );
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .child(top)
-        .child(div().flex().flex_1().min_h_0().justify_center().pl(px(48.)).child(
-            div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(skill_panel(view, index, cx)),
-        ))
-        .into_any_element()
+    document_page(top, doc, &editor.body, skill_panel(view, index, cx))
 }
 
 /// The skill page's properties: its GitHub source and update state, its file, size,
@@ -895,9 +889,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         }));
     let saved = save_state(view, skill.file.is_empty());
 
-    let props = div()
-        .flex()
-        .flex_col()
+    let props = column_stack()
         .children(
             source_props(view, skill, index, cx)
                 .map(|source| source.child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))),
@@ -914,28 +906,16 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .gap(px(8.))
                 .py(px(6.))
                 .child(meta("Used by").w(px(72.)).flex_shrink_0().mt(px(1.)))
-                .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).child(users)),
+                .child(flex_cell().font_weight(FontWeight::MEDIUM).child(users)),
         )
         .child(prop_row("Changes", saved));
-    div()
-        .w(px(300.))
-        .flex_shrink_0()
-        .h_full()
-        .flex()
-        .flex_col()
-        .border_l_1()
-        .border_color(rgb(c().border))
-        .pl(px(24.))
-        .pr(px(16.))
-        .pt(px(24.))
-        .pb(px(16.))
-        .child(props)
-        .child(div().flex_1())
-        .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(
+    document_panel().child(props).child(div().flex_1()).child(
+        div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(
             button("delete-skill", "Delete skill", Tone::Danger, Some("trash")).on_click(
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
             ),
-        ))
+        ),
+    )
 }
 
 /// Where writing the open skill's or instruction file's edits stands, for its panel's Changes row;
@@ -1017,9 +997,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
                 .on_click(cx.listener(move |this, _, _, cx| this.unlink_source(index, cx))),
         );
     Some(
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))
             .child(prop_row("Source", from))
             .child(prop_row("Updates", status))
@@ -1060,7 +1038,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         let problem = fields.and_then(|f| f.problem.clone()).filter(|(at, _)| *at == env);
         let problem = problem.map(|(_, text)| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(text));
         let key = problem.map(IntoElement::into_any_element).or(key);
-        let control = div().flex().items_center().gap(px(14.)).children(key).children(id);
+        let control = row_with_gap(14.).children(key).children(id);
         setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
     let rows =
@@ -1077,7 +1055,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 let at = under("game-group-pick", Anchor::TopRight, e.position());
                 this.open_menu(MenuKind::GameGroup, at, Anchor::TopRight, cx);
             }));
-        let control = div().flex().items_center().gap(px(4.)).child(div().w(px(200.)).child(field(&fields.group)));
+        let control = row_with_gap(4.).child(div().w(px(200.)).child(field(&fields.group)));
         setting("Workspace", Some("Its games show together. Type a name to start a new one."), control.child(pick))
             .into_any_element()
     });
@@ -1163,13 +1141,7 @@ fn icon_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         button_sm("game-icon-remove", "Remove", Tone::Ghost)
             .on_click(cx.listener(move |this, _, _, cx| this.set_icon(id, None, cx)))
     });
-    div()
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.))
-        .child(choose)
-        .children(remove)
+    row_with_gap(10.).child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.)).child(choose).children(remove)
 }
 
 /// A segmented control for a settings choice; picking an option saves it through `set`, and the
@@ -1212,13 +1184,7 @@ fn toggle(
 /// A setting's state beside its control, set apart from its description: a status icon and a
 /// line of small text. `glyph` None draws the text alone.
 fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .min_w_0()
-        .children(glyph.map(|(name, color)| icon(name, 14., color)))
-        .child(meta(text).truncate())
+    row_with_gap(6.).min_w_0().children(glyph.map(|(name, color)| icon(name, 14., color))).child(meta(text).truncate())
 }
 
 /// Connect an agent: per client, whether Hangar MCP is in its config and pointing at this Hangar,
@@ -1247,17 +1213,13 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .tip(tip(error.clone()))
                 .child(status_line(Some(("status-x", c().red)), error.clone())),
             (None, None) => div().id(eid("hookup", index)).child(status_line(None, "Checking")),
-            (None, Some(Hookup::Missing)) => div()
-                .id(eid("hookup", index))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(status_line(None, "Not installed"))
-                .child(
+            (None, Some(Hookup::Missing)) => {
+                row_with_gap(6.).id(eid("hookup", index)).child(status_line(None, "Not installed")).child(
                     link(eid("hookup-get", index), format!("Get {}", client.label()))
                         .text_size(TEXT_SM)
                         .on_click(move |_, _, cx| cx.open_url(client.home())),
-                ),
+                )
+            }
             (None, Some(Hookup::NotAdded)) => div().id(eid("hookup", index)).child(status_line(None, "Not added")),
             (None, Some(Hookup::Added)) => {
                 div().id(eid("hookup", index)).child(status_line(Some(("status-check", c().green)), "Added"))
@@ -1296,7 +1258,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         setting(
             client.label(),
             None,
-            div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).children(action).child(copy),
+            centered_row().justify_end().gap(px(10.)).min_w_0().child(status).children(action).child(copy),
         )
         .into_any_element()
     });
@@ -1561,7 +1523,7 @@ fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         this.read_gh(cx);
         cx.notify();
     }));
-    let row = div().flex().items_center().justify_end().gap(px(10.)).min_w_0();
+    let row = centered_row().justify_end().gap(px(10.)).min_w_0();
     match &view.gh {
         None => row.child(status_line(None, "Checking")),
         Some(GhState::SignedIn(login)) => {
@@ -1612,7 +1574,7 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     setting(
         "Open files in",
         Some("Where script links in Studio Output open."),
-        div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).child(picker),
+        centered_row().justify_end().gap(px(10.)).min_w_0().child(status).child(picker),
     )
 }
 
@@ -1711,24 +1673,34 @@ pub fn sharing(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
 
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
+    // Bind both the displayed value and the setter to the same field. Inverted switches
+    // use toggle directly so the sign change stays visible.
+    macro_rules! row {
+        ($control:ident, $id:literal, $($field:ident).+, $label:literal, $hint:expr $(,)?) => {
+            setting($label, $hint, $control(view, $id, s.$($field).+, |s, value| s.$($field).+ = value, cx))
+                .into_any_element()
+        };
+    }
     // The top bar names the section, so each starts at its first group.
     let mut page = column();
     match section {
         Section::Appearance => {
             // The sidebar's settings come first; the themes follow, a long run of tiles.
             page = page.child(h2("Sidebar").mt_0()).child(card([
-                setting(
+                row!(
+                    choice,
+                    "switcher",
+                    switcher,
                     "Switch between",
                     Some("Games shows one game at a time. Workspaces shows a group of games together."),
-                    choice(view, "switcher", s.switcher, |s, v| s.switcher = v, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "hide-finished",
+                    hide_finished,
                     "Hide finished agents",
                     Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
-                    toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
-                )
-                .into_any_element(),
+                ),
             ]));
             page = page.children(appearance::themes(view, cx));
         }
@@ -1742,34 +1714,24 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(h2("Studio"))
                 .child(card(
                     [
-                        setting(
-                            "New Studio windows",
+                        row!(
+                            choice, "new-studios", new_studios, "New Studio windows",
                             Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
-                            choice(view, "new-studios", s.new_studios, |s, v| s.new_studios = v, cx),
-                        )
-                        .into_any_element(),
-                        setting(
-                            "Close an idle Studio after",
+                        ),
+                        row!(
+                            choice, "idle-close", idle_close, "Close an idle Studio after",
                             Some("Once no agent has used it for this long."),
-                            choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
-                        )
-                        .into_any_element(),
-                        setting(
-                            "Keep your cursor",
-                            Some(
-                                "Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
-                             one too, and with Agent turn it off.",
-                            ),
-                            choice(view, "keep-cursor", s.keep_cursor, |s, v| s.keep_cursor = v, cx),
-                        )
-                        .into_any_element(),
+                        ),
+                        row!(
+                            choice, "keep-cursor", keep_cursor, "Keep your cursor",
+                            Some("Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
+                                  one too, and with Agent turn it off."),
+                        ),
                         editor_row(view, cx).into_any_element(),
-                        setting(
-                            "Open synced scripts in your editor",
+                        row!(
+                            toggle, "open-scripts", open_scripts, "Open synced scripts in your editor",
                             Some("A script Hangar syncs from a file opens there when you open it in Studio."),
-                            toggle(view, "open-scripts", s.open_scripts, |s, on| s.open_scripts = on, cx),
-                        )
-                        .into_any_element(),
+                        ),
                     ]
                     .into_iter()
                     // Muting is Windows only.
@@ -1784,24 +1746,14 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 ))
                 .child(h2("Approvals"))
                 .child(card([
-                    setting(
-                        "When nobody answers",
+                    row!(
+                        choice, "unanswered", unanswered, "When nobody answers",
                         Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
-                        choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "Refuse changed uploads",
+                    ),
+                    row!(
+                        toggle, "refuse-changed-uploads", refuse_changed_uploads, "Refuse changed uploads",
                         Some("Allow is off for a file changed after the agent asked to upload it. Off: the Inbox says so."),
-                        toggle(
-                            view,
-                            "refuse-changed-uploads",
-                            s.refuse_changed_uploads,
-                            |s, on| s.refuse_changed_uploads = on,
-                            cx,
-                        ),
-                    )
-                    .into_any_element(),
+                    ),
                     setting(
                         "Approve place changes",
                         Some("An agent adding a place or linking its IDs waits in the Inbox. Off: it applies at once."),
@@ -1824,64 +1776,52 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .into_any_element()]));
         }
         Section::Places => {
-            let new = &s.new_places;
             page = page.child(h2("New places").mt_0()).child(card([
-                setting(
+                row!(
+                    choice,
+                    "new-sync",
+                    new_places.sync,
                     "Sync with",
                     Some("Add place suggests the tool a folder's toolchain file lists."),
-                    choice(view, "new-sync", new.sync, |s, v| s.new_places.sync = v, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "new-two-way",
+                    new_places.two_way,
                     "Two-way sync",
                     Some("Edits made in Studio are written back to the files."),
-                    toggle(view, "new-two-way", new.two_way, |s, on| s.new_places.two_way = on, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "new-protected",
+                    new_places.protected,
                     "Protect live places",
                     Some("Files never reach a live place's Studio until you turn Protected off in its menu."),
-                    toggle(view, "new-protected", new.protected, |s, on| s.new_places.protected = on, cx),
-                )
-                .into_any_element(),
+                ),
             ]));
-            page = page.child(h2("Advanced")).child(card([setting(
+            page = page.child(h2("Advanced")).child(card([row!(
+                toggle,
+                "playtest-sync",
+                playtest_sync,
                 "Playtest sync",
                 Some(
                     "Adds Playtest sync to each place's menu: file edits reach a running playtest's server. Scripts \
-                     already running keep their old code until you restart.",
+                      already running keep their old code until you restart."
                 ),
-                toggle(view, "playtest-sync", s.playtest_sync, |s, on| s.playtest_sync = on, cx),
-            )
-            .into_any_element()]));
+            )]));
         }
         Section::Notifications => {
-            let n = &s.notify;
             page = page.child(h2("Notify me when").mt_0()).child(card([
-                setting(
+                row!(
+                    toggle,
+                    "notify-approvals",
+                    notify.approvals,
                     "An agent asks for approval",
                     Some("System notifications, shown while Hangar is not in front."),
-                    toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "An agent finishes",
-                    None,
-                    toggle(view, "notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "An agent fails",
-                    None,
-                    toggle(view, "notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "A key is about to expire",
-                    None,
-                    toggle(view, "notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
-                )
-                .into_any_element(),
+                ),
+                row!(toggle, "notify-finished", notify.finished, "An agent finishes", None),
+                row!(toggle, "notify-failed", notify.failed, "An agent fails", None),
+                row!(toggle, "notify-expiring", notify.expiring, "A key is about to expire", None),
             ]));
         }
         Section::Privacy => {
@@ -1917,10 +1857,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
+                    row_with_gap(12.)
                         .min_w_0()
                         .child(mono(data).min_w_0().truncate().text_color(rgb(c().muted)))
                         .child(button("open-data", "Open", Tone::Secondary, None).on_click(|_, _, cx| {
@@ -1934,9 +1871,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             ]));
         }
     }
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top_bar(icon(section.icon(), 16., c().muted), "Settings", Some(section.label().into())))
         .child(body("settings").child(page))

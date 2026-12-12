@@ -264,10 +264,8 @@ fn serve(args: Args) -> Result<(), String> {
         println!("Studio edits are written to the files; earlier versions go to {}", journal.display());
     }
     // Sleeps until a Studio is due to time out or something changes.
-    loop {
-        let next = server.prune();
-        server.wait_change(next);
-    }
+    while server.prune_and_wait() {}
+    Ok(())
 }
 
 fn build(args: Args) -> Result<(), String> {

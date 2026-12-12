@@ -71,16 +71,17 @@ impl Os {
     /// the roots that came back (missing before, watched now) and the first path it could not
     /// watch, which the next call tries again.
     fn watch(&mut self, roots: Vec<PathBuf>, again: bool) -> (Vec<PathBuf>, Result<(), String>) {
-        let roots: Vec<PathBuf> = roots.iter().map(|root| normalize(root)).collect();
         let (wanted, mut missing) = plan(&roots);
+        let desired: HashMap<_, _> = wanted.iter().map(|(p, mode)| (p.as_path(), *mode)).collect();
         for (path, mode) in &self.watched {
-            if again || !wanted.contains(&(path.clone(), *mode)) {
+            if again || desired.get(path.as_path()) != Some(mode) {
                 let _ = self.watcher.unwatch(path);
             }
         }
+        let current: HashMap<_, _> = self.watched.iter().map(|(p, mode)| (p.as_path(), *mode)).collect();
         let (mut watched, mut result) = (Vec::new(), Ok(()));
         for (path, mode) in wanted {
-            if (again || !self.watched.contains(&(path.clone(), mode)))
+            if (again || current.get(path.as_path()) != Some(&mode))
                 && let Err(e) = self.watcher.watch(&path, mode)
             {
                 if result.is_ok() {
@@ -91,8 +92,13 @@ impl Os {
             }
             watched.push((path, mode));
         }
-        let back: Vec<PathBuf> =
-            self.missing.iter().filter(|root| roots.contains(root) && !missing.contains(root)).cloned().collect();
+        let back = if self.missing.is_empty() {
+            Vec::new()
+        } else {
+            let present: HashSet<_> = roots.iter().collect();
+            let absent: HashSet<_> = missing.iter().collect();
+            self.missing.iter().filter(|root| present.contains(*root) && !absent.contains(*root)).cloned().collect()
+        };
         (self.watched, self.roots, self.missing) = (watched, roots, missing);
         // macOS reports changes by real path (a temp folder's /var is /private/var), so changes
         // under a symlinked folder are mapped back to the path it is watched by.
@@ -162,11 +168,9 @@ impl Watcher {
                                lost: &mut Option<Lost>| {
                     pending.retain(|path| moved.contains(path) || !path.is_dir());
                     moved.clear();
-                    if let Some(lost) = lost.take() {
-                        pending.extend(rescan_roots(&rescan, &lost, &say));
-                    }
+                    let rescan_all = lost.take().map(|lost| rescan_roots(&rescan, &lost, &say));
+                    pending.extend(rescan_all.iter().flatten().cloned());
                     let back = rewatch(&rescan, pending);
-                    pending.extend(back);
                     let mut skip = skip.lock().unwrap_or_else(|e| e.into_inner());
                     skip.retain(|_, at| at.elapsed() < IGNORE_FOR);
                     let ignored: Vec<PathBuf> = pending.iter().filter(|p| skip.remove(*p).is_some()).cloned().collect();
@@ -174,6 +178,10 @@ impl Watcher {
                     for path in ignored.iter().filter(|path| as_written(path)) {
                         pending.remove(path);
                     }
+                    // A watch gap takes precedence over an echo we expected: other edits under
+                    // the very same root may have gone unreported.
+                    pending.extend(back);
+                    pending.extend(rescan_all.into_iter().flatten());
                     if !pending.is_empty() {
                         let batch = std::mem::take(pending).into_iter().collect();
                         // A panic handling one batch must not end this thread, or sync stops for good.
@@ -238,6 +246,12 @@ impl Watcher {
     /// Changes what is watched, for when a project's `$path`s change.
     pub fn set_roots(&self, roots: Vec<PathBuf>) -> Result<(), String> {
         let mut os = self.os.lock().unwrap_or_else(|e| e.into_inner());
+        // The watcher already handled root replacements before delivering this batch. Most
+        // refreshes hand us exactly the same normalized roots.
+        if os.roots == roots && os.missing.is_empty() {
+            return Ok(());
+        }
+        let roots = roots.iter().map(|root| normalize(root)).collect();
         let (back, result) = os.watch(roots, false);
         if !back.is_empty() {
             let _ = self.tx.send(Message::Changed(back, false, false));
@@ -296,10 +310,9 @@ impl Noted {
     }
 }
 
-/// Notes what writeback leaves at `path` (`bytes`, or None when it deletes it), as it writes there.
-pub(crate) fn wrote(path: &Path, bytes: Option<&[u8]>) {
+/// Notes what writeback leaves at `path` (its fingerprint, or None when it deletes it).
+pub(crate) fn wrote(path: &Path, hash: Option<u64>) {
     let path = normalize(path);
-    let hash = bytes.map(fingerprint);
     WROTE.lock().unwrap_or_else(|e| e.into_inner()).record(path, hash, Instant::now());
 }
 
@@ -307,10 +320,14 @@ pub(crate) fn wrote(path: &Path, bytes: Option<&[u8]>) {
 /// (see `WROTE`), or writeback noted nothing (the sourcemap, a folder made or moved).
 fn as_written(path: &Path) -> bool {
     let noted = WROTE.lock().unwrap_or_else(|e| e.into_inner()).take(path, Instant::now());
-    noted.is_none_or(|expected| std::fs::read(path).ok().map(|bytes| fingerprint(&bytes)) == expected)
+    match noted {
+        None => true,
+        Some(None) => matches!(path.try_exists(), Ok(false)),
+        Some(Some(expected)) => std::fs::read(path).is_ok_and(|bytes| fingerprint(&bytes) == expected),
+    }
 }
 
-fn fingerprint(bytes: &[u8]) -> u64 {
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
@@ -348,9 +365,14 @@ fn rescan_roots(os: &Weak<Mutex<Os>>, lost: &Lost, log: &Log) -> Vec<PathBuf> {
 fn rewatch(os: &Weak<Mutex<Os>>, changed: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let Some(os) = os.upgrade() else { return Vec::new() };
     let mut os = os.lock().unwrap_or_else(|e| e.into_inner());
+    // A flush without events or a save below a healthy watch changes no subscriptions.
+    // Always retry missing watches, even on an empty flush.
+    if os.missing.is_empty() && !affects_roots(&os.roots, changed) {
+        return Vec::new();
+    }
     let Os { watcher, watched, .. } = &mut *os;
     watched.retain(|(path, _)| {
-        let stale = changed.contains(path);
+        let stale = path.ancestors().any(|parent| changed.contains(parent));
         if stale {
             let _ = watcher.unwatch(path);
         }
@@ -358,6 +380,10 @@ fn rewatch(os: &Weak<Mutex<Os>>, changed: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     });
     let roots = os.roots.clone();
     os.watch(roots, false).0
+}
+
+fn affects_roots(roots: &[PathBuf], changed: &BTreeSet<PathBuf>) -> bool {
+    !changed.is_empty() && roots.iter().any(|root| root.ancestors().any(|p| changed.contains(p)))
 }
 
 /// `path` as reported, under the watched folder it belongs to when it came by a real path (see
@@ -376,27 +402,29 @@ fn plan(roots: &[PathBuf]) -> (Vec<(PathBuf, RecursiveMode)>, Vec<PathBuf>) {
     let mut flat: Vec<PathBuf> = Vec::new();
     let mut missing: Vec<PathBuf> = Vec::new();
     for root in roots {
-        let root = normalize(root);
-        if root.is_dir() {
-            recursive.push(root);
+        let meta = std::fs::metadata(root);
+        if meta.as_ref().is_ok_and(|m| m.is_dir()) {
+            recursive.push(root.clone());
             continue;
         }
         if let Some(folder) = root.ancestors().skip(1).find(|folder| folder.is_dir()) {
             flat.push(folder.to_path_buf());
         }
-        if !root.exists() {
-            missing.push(root);
+        if meta.is_err() {
+            missing.push(root.clone());
         }
     }
     recursive.sort();
     recursive.dedup();
-    let covered = |p: &Path, list: &[PathBuf]| list.iter().any(|r| p.starts_with(r) && r != p);
-    let recursive: Vec<PathBuf> = recursive.iter().filter(|p| !covered(p, &recursive)).cloned().collect();
+    let directories: HashSet<&Path> = recursive.iter().map(PathBuf::as_path).collect();
+    let covered = |p: &Path| p.ancestors().any(|a| directories.contains(a));
     flat.sort();
     flat.dedup();
-    flat.retain(|p| !recursive.iter().any(|r| p.starts_with(r)));
+    flat.retain(|p| !covered(p));
     let watches = recursive
-        .into_iter()
+        .iter()
+        .filter(|p| p.parent().is_none_or(|parent| !covered(parent)))
+        .cloned()
         .map(|p| (p, RecursiveMode::Recursive))
         .chain(flat.into_iter().map(|p| (p, RecursiveMode::NonRecursive)))
         .collect();
@@ -416,6 +444,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_root_or_ancestor_change_needs_a_new_watch_plan() {
+        let root = normalize(Path::new("game"));
+        let roots: Vec<_> = (0..256).map(|i| root.join(format!("dir{i}"))).collect();
+        assert!(!affects_roots(&roots, &BTreeSet::new()));
+        assert!(!affects_roots(&roots, &BTreeSet::from([roots[0].join("edit.luau")])));
+        assert!(affects_roots(&roots, &BTreeSet::from([roots[255].clone()])));
+        assert!(affects_roots(&roots, &BTreeSet::from([root])));
+    }
+
+    #[test]
     fn lost_reports_refresh_every_root_and_a_failed_watch_is_made_again() {
         let dir = tempfile::tempdir().unwrap();
         let root = normalize(dir.path());
@@ -428,6 +466,7 @@ mod tests {
         watcher.log_to(move |line| {
             let _ = said.send(line);
         });
+        watcher.ignore_next_write(&root);
         watcher.tx.send(Message::Lost(Lost::Failed("boom".into()))).unwrap();
         let batch = rx.recv_timeout(Duration::from_secs(5)).expect("the rescan arrives");
         assert!(batch.contains(&root), "{batch:?}");

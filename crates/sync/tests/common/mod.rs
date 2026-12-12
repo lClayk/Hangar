@@ -4,8 +4,39 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use hangar_sync::Tree;
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::{Ref, Variant};
+
+pub const UTIL: &str = "ReplicatedStorage/Shared/Util";
+
+pub fn open(dir: &Path) -> Tree {
+    Tree::open(&dir.join("default.project.json")).unwrap()
+}
+
+pub fn open_fixture(name: &str) -> (tempfile::TempDir, Tree) {
+    let dir = scratch(name);
+    let tree = open(dir.path());
+    (dir, tree)
+}
+
+fn find<'a>(mut node: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    for name in path.split('/') {
+        node = node["children"].as_array().unwrap().iter().find(|child| child["name"] == name)?;
+    }
+    Some(node)
+}
+
+/// The id of the node at `path` ("ReplicatedStorage/Shared/Util"), from the hydrate tree.
+pub fn id(tree: &Tree, path: &str) -> String {
+    let root = tree.hydrate();
+    let node = find(&root, path).unwrap_or_else(|| panic!("no node at {path}"));
+    node["id"].as_str().unwrap().to_string()
+}
+
+pub fn has(tree: &Tree, path: &str) -> bool {
+    find(&tree.hydrate(), path).is_some()
+}
 
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)

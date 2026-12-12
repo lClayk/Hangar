@@ -1107,7 +1107,7 @@ mod tests {
         plain.props.insert("PivotOffset".into(), Variant::CFrame(pivot));
         let mut facade = Node::new("Facade", "Model");
         facade.props.insert("WorldPivotData".into(), Variant::OptionalCFrame(Some(pivot)));
-        facade.children = vec![Arc::new(part), Arc::new(plain)];
+        facade.children = [Arc::new(part), Arc::new(plain)].into_iter().collect();
         let stamped = |dom: &WeakDom, referent: Ref| {
             let attributes = dom.get_by_ref(referent)?.properties.get(&"Attributes".into())?;
             match attributes {

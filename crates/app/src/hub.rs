@@ -409,7 +409,6 @@ pub struct KeyCheck {
     /// it. None when Roblox said neither.
     pub owner: Option<String>,
     /// The group that owns it, for a group's key.
-    #[serde(default)]
     pub group: Option<u64>,
     /// The names of the experiences it reaches that Roblox named.
     pub experience_names: BTreeMap<u64, String>,
@@ -623,13 +622,14 @@ impl Hub {
     pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> String {
         let mut state = self.lock();
         let state = &mut *state;
+        let connected: HashSet<_> = state.sessions.values().flat_map(|s| s.agents.iter().copied()).collect();
         for workspace in &mut state.account.workspaces {
             let id = workspace.id;
             for place in &mut workspace.places {
                 place.sync = sync_status(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
             for agent in &mut workspace.agents {
-                agent.connected = state.sessions.values().any(|s| s.agents.contains(&agent.id));
+                agent.connected = connected.contains(&agent.id);
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
@@ -1004,9 +1004,13 @@ impl Hub {
         {
             let mut state = self.lock();
             if let Some((w, a)) = find(&state.account, workspace, agent) {
-                for event in &mut state.account.workspaces[w].agents[a].events {
-                    if let EventKind::StudioTool { change: Some(change), .. } = &mut event.kind
-                        && ids.contains(&change.id)
+                let events = &mut state.account.workspaces[w].agents[a].events;
+                let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+                for index in 0..events.len() {
+                    if let EventKind::StudioTool { change: Some(change), .. } = &events[index].kind
+                        && ids.contains(change.id.as_str())
+                        && let Some(Event { kind: EventKind::StudioTool { change: Some(change), .. }, .. }) =
+                            events.get_mut(index)
                     {
                         change.reverted = true;
                         untracked |= change
@@ -2392,15 +2396,14 @@ impl Hub {
             return;
         }
         let event = Event { at: SystemTime::now(), kind: changed };
-        match events.last_mut() {
-            Some(previous) if matches!(previous.kind, EventKind::Changed { .. }) => {
-                *previous = event;
-                self.save_agent(&state, workspace, agent);
-            }
-            _ => {
-                events.push(event);
-                self.append_last(&state, workspace, agent);
-            }
+        if events.last().is_some_and(|e| matches!(e.kind, EventKind::Changed { .. }))
+            && let Some(previous) = events.get_mut(events.len() - 1)
+        {
+            *previous = event;
+            self.save_agent(&state, workspace, agent);
+        } else {
+            events.push(event);
+            self.append_last(&state, workspace, agent);
         }
         drop(state);
         (self.changed)();
@@ -4450,33 +4453,22 @@ fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
     status.map(|s| s.sync).unwrap_or_default()
 }
 
-/// A target's sync as an agent reads it.
+/// The app also serves external sync tools. Report their errors as warnings here, while
+/// Hangar sync reports its problems on the individual Studios.
 fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
-    let studios =
-        status.sync.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
-    // Only Hangar's own sync writes Studio's edits back and syncs into playtests.
-    let hangar = status.mode == SyncMode::Hangar;
-    TargetSync {
-        target,
-        folder: status.folder,
-        mode: status.mode,
-        state: status.sync.state,
-        port: status.sync.port,
-        revision: status.sync.revision,
-        studios: studios.collect(),
-        errors: status.sync.errors,
-        log: status.sync.log,
-        writeback: hangar && status.writeback,
-        protected: status.protected,
-        playtest_sync: hangar && status.playtest_sync,
-        one_way: status.sync.one_way,
-        diverged: status.sync.diverged,
-        journal: status.sync.journal,
-        locked_by: status.sync.locked_by,
-        // Hangar sync's problems are its Studios'.
-        warning: status.sync.problem.filter(|_| !hangar).or(status.sync.warning),
-        rojo: status.sync.rojo,
+    let mut sync = status.sync;
+    if status.mode != SyncMode::Hangar {
+        sync.warning = sync.problem.take().or(sync.warning);
     }
+    TargetSync::from_status(
+        target,
+        status.folder,
+        status.mode,
+        sync,
+        status.writeback,
+        status.protected,
+        status.playtest_sync,
+    )
 }
 
 /// How the window and agents name an engine target ("1:Lobby", "1:Lobby/a1b2c3d4"): the place's

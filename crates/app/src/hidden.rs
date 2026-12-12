@@ -117,11 +117,8 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
         if hidden > 0 {
             label.push_str(&format!(", {hidden} hidden"));
         }
-        div()
+        row_with_gap(4.)
             .id("hidden-studios")
-            .flex()
-            .items_center()
-            .gap(px(4.))
             .h(px(28.))
             .px(px(7.))
             .rounded(px(6.))
@@ -135,7 +132,7 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
             .child(count.to_string())
             .children((hidden > 0).then(|| {
                 let eye = icon("eye-off", 14., c().muted);
-                div().flex().items_center().gap(px(4.)).pl(px(2.)).child(eye).child(hidden.to_string())
+                row_with_gap(4.).pl(px(2.)).child(eye).child(hidden.to_string())
             }))
     })
 }
@@ -180,10 +177,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         let shown = studio.studio == Studio::Shown;
         let (toggle, to) = if shown { ("Hide", Studio::Hidden) } else { ("Show", Studio::Shown) };
         Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
+            row_with_gap(10.)
                 .h(px(40.))
                 .px(px(20.))
                 .child(icon(if shown { "window" } else { "eye-off" }, 14., c().muted))
@@ -229,10 +223,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
             )
         });
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
+        row_with_gap(10.)
             .h(px(40.))
             .px(px(20.))
             .child(icon(if hidden { "eye-off" } else { "monitor" }, 14., c().muted))

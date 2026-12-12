@@ -90,7 +90,6 @@ pub enum Command {
         name: String,
         ids: PlaceIds,
         folder: PathBuf,
-        #[serde(default)]
         project: Option<String>,
         mode: SyncMode,
         two_way: bool,
@@ -103,7 +102,6 @@ pub enum Command {
         ids: PlaceIds,
         folder: PathBuf,
         /// The project file it syncs from (see `Place::project`); None lets discovery pick.
-        #[serde(default)]
         project: Option<String>,
         mode: SyncMode,
     },
