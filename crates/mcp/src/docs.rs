@@ -6,17 +6,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+
+use crate::download::Resource;
 
 const BASE: &str = "https://create.roblox.com/docs/reference/engine";
 /// The page kinds, in the order a bare name is looked for (`Font` is a datatype before an enum).
 const KINDS: [&str; 5] = ["classes", "datatypes", "enums", "libraries", "globals"];
 /// The pages that hold the global functions, such as `print` and `typeof`.
 const GLOBALS: [&str; 2] = ["LuaGlobals", "RobloxGlobals"];
-/// How old a kept page may get before it is fetched again.
-const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Longer pages are cut here, with their sections listed so a section can be asked for.
 const MAX_CHARS: usize = 30_000;
 
@@ -122,7 +119,7 @@ fn missing(name: &str, index: Option<&[Page]>) -> String {
 /// The index of every page, from the reference's front page; None when it cannot be had.
 fn index(dir: &Path) -> Option<Vec<Page>> {
     let path = dir.join("index.html");
-    fetch(BASE, &path).ok().filter(|found| *found)?;
+    Resource::Page.fetch(BASE, &path).ok().filter(|found| *found)?;
     let html = std::fs::read_to_string(&path).ok()?;
     let pages = parse_index(&html);
     (!pages.is_empty()).then_some(pages)
@@ -147,47 +144,9 @@ fn parse_index(html: &str) -> Vec<Page> {
 /// A page's Markdown, fetched when missing or a week old; None when Roblox has no such page.
 fn read(dir: &Path, page: &Page) -> Result<Option<String>, String> {
     let path: PathBuf = dir.join(&page.kind).join(format!("{}.md", page.name));
-    match fetch(&format!("{BASE}/{}/{}.md", page.kind, page.name), &path)? {
+    match Resource::Page.fetch(&format!("{BASE}/{}/{}.md", page.kind, page.name), &path)? {
         true => std::fs::read_to_string(&path).map(Some).map_err(|e| e.to_string()),
         false => Ok(None),
-    }
-}
-
-/// Keeps `url` at `path`, fetched when missing or a week old. False when Roblox has nothing there.
-/// A failed fetch keeps the copy there is.
-fn fetch(url: &str, path: &Path) -> Result<bool, String> {
-    let age = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|at| SystemTime::now().duration_since(at).ok());
-    if age.is_some_and(|age| age < MAX_AGE) {
-        return Ok(true);
-    }
-    std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-    // Tool calls run side by side, and other sessions share the folder: each fetch writes its own
-    // partial file, and the last rename wins.
-    static FETCHES: AtomicU64 = AtomicU64::new(0);
-    let fetch = FETCHES.fetch_add(1, Ordering::Relaxed);
-    let partial = path.with_extension(format!("{}-{fetch}.partial", std::process::id()));
-    let fetched = Command::new("curl")
-        .args(["--silent", "--show-error", "--location", "--max-time", "30", "--write-out", "%{http_code}", "--output"])
-        .arg(&partial)
-        .arg(url)
-        .stdin(Stdio::null())
-        .output();
-    let result = match fetched {
-        Ok(output) => match String::from_utf8_lossy(&output.stdout).trim() {
-            "200" => std::fs::rename(&partial, path).map(|()| true).map_err(|e| e.to_string()),
-            "404" => Ok(false),
-            code => Err(format!("HTTP {code} {}", String::from_utf8_lossy(&output.stderr).trim())),
-        },
-        Err(error) => Err(error.to_string()),
-    };
-    let _ = std::fs::remove_file(&partial);
-    match result {
-        Err(_) if age.is_some() => Ok(true),
-        Err(error) => Err(format!("Could not reach Roblox's docs: {error}")),
-        found => found,
     }
 }
 

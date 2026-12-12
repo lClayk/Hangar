@@ -111,8 +111,10 @@ place fail in a lane's playtests.
 - Keep your work in files. Closing a lane saves instances no file holds to .hangar/unsaved, and a lane will not close \
 while an edit lives only in Studio.
 - Subagents sharing your connection share your lane, unless each passes its own owner on every lane and Studio call.
-- places open shows a place to the user, or opens a temporary baseplate or place file to try something in. setup \
-checks the install when Studio cannot reach Hangar.
+- For repeated edits, reuse a synced lane. places open with file or baseplate opens a snapshot. Keep one preview \
+per task. Select its number with lane open, then use lane close with the same owner before replacing it or finishing. \
+Wait for the reply to confirm the window closed. Disconnect and detach leave it open.
+- places open can also show the user a published place. setup checks the install when Studio cannot reach Hangar.
 - cloud runs Open Cloud actions under the rules below; docs cloud explains each. Hangar holds the keys: never ask \
 for one.
 - skill reads the game's skills; read the ones that fit your work.";
@@ -125,7 +127,9 @@ game at a time; switching needs your lanes closed.
 takes its number, place its name or place ID. Your changes live in that place: lane save saves it.
 - Working in a Studio of a game in Hangar joins you to that game, so the user sees your work there and can revert it.
 - Subagents sharing your connection work where you do; each passes its own owner on lane and Studio calls.
-- places open opens a published place, a temporary baseplate or a place file in your folder.";
+- places open opens a published place, a temporary baseplate or a place file in your folder. Reuse one file or \
+baseplate preview per task. Select its number with lane open, then use lane close with the same owner before \
+replacing it or finishing. Wait for the reply to confirm the window closed. Disconnect and detach leave it open.";
 
 const STUDIO: &str = "Studio tools:
 - tree, search and inspect look; instance and script change; run_luau does anything else. Batch changes with \

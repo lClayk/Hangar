@@ -167,6 +167,7 @@ impl Handler for Fake {
                 syncs: true,
                 instead: None,
                 picked: false,
+                preview: None,
                 shared: 0,
                 held: false,
                 saved: None,

@@ -61,7 +61,7 @@ const BASEPLATE: &str = include_str!("baseplate.rbxlx");
 const STUDIO_KEY: &str = "studio:";
 
 /// How an agent works in a Studio `places open` opened that syncs nothing, once it loads.
-const WORK_IN_IT: &str = "Once it loads, sync status numbers it, and lane open with that studio number works in it.";
+const WORK_IN_IT: &str = "Once it connects, use lane open with its number from sync status. Closing this lane only detaches. The window stays open.";
 
 pub struct Hub {
     state: Mutex<State>,
@@ -243,6 +243,12 @@ impl Session {
         self.lanes.get(owner) == Some(lane)
     }
 
+    /// Only the original caller and bridge can ask to close a standalone window.
+    fn preview_bridge(&self, owner: &Caller, lane: &SessionLane) -> Option<u64> {
+        let Preview::Open(file) = self.previews.get(owner)? else { return None };
+        lane.bridge.filter(|&bridge| lane.target.place.starts_with(STUDIO_KEY) && file.bridge() == bridge)
+    }
+
     /// Whether any of its lanes is on `target`.
     fn works_in(&self, target: &TargetId) -> bool {
         self.lanes.values().any(|lane| &lane.target == target)
@@ -265,9 +271,9 @@ impl Preview {
     fn pending(&self) -> Option<String> {
         match self {
             Self::Open(file) if file.is_open() => Some(format!(
-                "Your file preview is still open. If sync status still lists Studio {0}, use lane open with \
-                 studio {0}, then lane close before reopening a rebuild. If the bridge reloaded and the number \
-                 changed, close the original preview in Studio. Hangar cannot verify a replacement window.",
+                "Your preview is still open. Reuse Studio {0} with lane open studio={0}. Before replacing it, \
+                 use lane close with the same owner and wait for confirmation that the window closed. \
+                 Disconnect leaves it open. If sync status no longer lists {0}, close the original in Studio.",
                 file.bridge()
             )),
             Self::Open(_) => None,
@@ -403,7 +409,6 @@ pub struct KeyCheck {
     /// it. None when Roblox said neither.
     pub owner: Option<String>,
     /// The group that owns it, for a group's key.
-    #[serde(default)]
     pub group: Option<u64>,
     /// The names of the experiences it reaches that Roblox named.
     pub experience_names: BTreeMap<u64, String>,
@@ -617,13 +622,14 @@ impl Hub {
     pub fn snapshot(&self, sent: &mut hangar_core::Sent) -> String {
         let mut state = self.lock();
         let state = &mut *state;
+        let connected: HashSet<_> = state.sessions.values().flat_map(|s| s.agents.iter().copied()).collect();
         for workspace in &mut state.account.workspaces {
             let id = workspace.id;
             for place in &mut workspace.places {
                 place.sync = sync_status(self.engine.status(&TargetId::place(&place_key(id, &place.name))));
             }
             for agent in &mut workspace.agents {
-                agent.connected = state.sessions.values().any(|s| s.agents.contains(&agent.id));
+                agent.connected = connected.contains(&agent.id);
             }
         }
         let mut studios: Vec<LaneStudio> = Vec::new();
@@ -998,9 +1004,13 @@ impl Hub {
         {
             let mut state = self.lock();
             if let Some((w, a)) = find(&state.account, workspace, agent) {
-                for event in &mut state.account.workspaces[w].agents[a].events {
-                    if let EventKind::StudioTool { change: Some(change), .. } = &mut event.kind
-                        && ids.contains(&change.id)
+                let events = &mut state.account.workspaces[w].agents[a].events;
+                let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+                for index in 0..events.len() {
+                    if let EventKind::StudioTool { change: Some(change), .. } = &events[index].kind
+                        && ids.contains(change.id.as_str())
+                        && let Some(Event { kind: EventKind::StudioTool { change: Some(change), .. }, .. }) =
+                            events.get_mut(index)
                     {
                         change.reverted = true;
                         untracked |= change
@@ -2386,15 +2396,14 @@ impl Hub {
             return;
         }
         let event = Event { at: SystemTime::now(), kind: changed };
-        match events.last_mut() {
-            Some(previous) if matches!(previous.kind, EventKind::Changed { .. }) => {
-                *previous = event;
-                self.save_agent(&state, workspace, agent);
-            }
-            _ => {
-                events.push(event);
-                self.append_last(&state, workspace, agent);
-            }
+        if events.last().is_some_and(|e| matches!(e.kind, EventKind::Changed { .. }))
+            && let Some(previous) = events.get_mut(events.len() - 1)
+        {
+            *previous = event;
+            self.save_agent(&state, workspace, agent);
+        } else {
+            events.push(event);
+            self.append_last(&state, workspace, agent);
         }
         drop(state);
         (self.changed)();
@@ -3430,7 +3439,20 @@ impl Handler for Hub {
         let shared = self.sharing(session, &lane.target);
         let (place, number, folder, studio) = (lane.place, lane.number, lane.folder, studio(opened));
         let (picked, saved) = (false, None);
-        Ok(Some(Lane { place, lane: number, folder, studio, syncs, instead, picked, shared, held, saved, errors }))
+        Ok(Some(Lane {
+            place,
+            lane: number,
+            folder,
+            studio,
+            syncs,
+            instead,
+            picked,
+            preview: None,
+            shared,
+            held,
+            saved,
+            errors,
+        }))
     }
 
     fn log(&self, session: SessionId, call: SyncLog) -> Result<Vec<String>, ControlError> {
@@ -3944,12 +3966,7 @@ impl Hub {
             };
             let last = !state.sessions.values().any(|s| s.works_in(&lane.target));
             let s = state.sessions.get_mut(&session).expect("checked above");
-            let preview = if last
-                && lane.target.place.starts_with(STUDIO_KEY)
-                && let Some(bridge) = lane.bridge
-                && let Some(Preview::Open(file)) = s.previews.get(owner)
-                && file.bridge() == bridge
-            {
+            let preview = if last && let Some(bridge) = s.preview_bridge(owner, &lane) {
                 s.previews.insert(owner.clone(), Preview::Closing(bridge))
             } else {
                 None
@@ -3975,7 +3992,7 @@ impl Hub {
                     return Err(ControlError::bad(error));
                 }
             },
-            _ if !last => Some("Detached. Another agent still uses this Studio, so the window stays open.".into()),
+            _ if !last => Some("Window stays open. Another agent still uses this Studio. You detached.".into()),
             (_, Some(Preview::Open(preview))) => {
                 let result = self.engine.close_preview(&preview, &lane.target);
                 if let Some(s) = self.lock().sessions.get_mut(&session) {
@@ -3989,26 +4006,34 @@ impl Hub {
                 Some(result.map_err(ControlError::bad)?)
             }
             _ if lane.target.place.starts_with(STUDIO_KEY) => {
-                Some("Detached. This window is not your file preview, so it stays open.".into())
+                Some("Window stays open. You detached from a Studio you do not own. Leave it open.".into())
             }
-            _ if lane.target.lane.is_none() => Some("Detached. The place's own Studio stays open.".into()),
+            _ if lane.target.lane.is_none() => Some("The place's own Studio stays open. You detached.".into()),
             _ => None,
         };
         let (place, number) = (lane.place.clone(), lane.number);
         self.record(session, EventKind::Lane { place: place.clone(), lane: number, open: false, saved: saved.clone() });
         self.close_lanes(vec![lane.target]);
         self.settle_game(session);
-        Ok(saved.map(|saved| Lane {
+        // A clean project close has no save note. Reserve an empty reply for no active lane.
+        let report = match (closes, saved) {
+            (true, Some(note)) => format!("Your project lane is closed. {note}"),
+            (true, None) => "Your project lane is closed.".into(),
+            (false, Some(message)) => message,
+            (false, None) => "You detached from the lane. Hangar could not confirm the window closed.".into(),
+        };
+        Ok(Some(Lane {
             place,
             lane: number,
             folder: lane.folder,
             studio: Studio::Closed,
             syncs: false,
             instead: None,
-            picked: false,
+            picked: lane.bridge.is_some(),
+            preview: None,
             shared: 0,
             held: false,
-            saved: Some(saved),
+            saved: Some(report),
             errors: Vec::new(),
         }))
     }
@@ -4095,7 +4120,7 @@ impl Hub {
         keep_cursor: Option<bool>,
     ) -> Result<Option<Lane>, ControlError> {
         let owner = caller();
-        let (before, held) = {
+        let (before, held, preview) = {
             let mut state = self.lock();
             if state
                 .sessions
@@ -4130,6 +4155,7 @@ impl Hub {
             // Its own lane on the same target is not shared, as when lane open runs again after the
             // session registered anew (see `told`).
             let held = s.lanes.iter().any(|(held, l)| *held != owner && l.target == lane.target);
+            let preview = s.preview_bridge(&owner, &lane);
             let before = s.set_lane(&owner, Some(lane.clone()));
             if let Some((workspace, agent)) = s.game().zip(s.agent())
                 && let Some((w, a)) = find(&state.account, workspace, agent)
@@ -4138,7 +4164,7 @@ impl Hub {
                 (entry.place, entry.lane) = (lane.place.clone(), lane.number);
                 self.save_agent(&state, workspace, agent);
             }
-            (before, held)
+            (before, held, preview)
         };
         if let Some(before) = before.filter(|old| old.target != lane.target) {
             self.close_lanes(vec![before.target]);
@@ -4165,7 +4191,20 @@ impl Hub {
         let shared = self.sharing(session, &lane.target);
         let (place, number, folder, errors) = (lane.place, lane.number, lane.folder, Vec::new());
         let (instead, picked, saved) = (None, true, None);
-        Ok(Some(Lane { place, lane: number, folder, studio, syncs, instead, picked, shared, held, saved, errors }))
+        Ok(Some(Lane {
+            place,
+            lane: number,
+            folder,
+            studio,
+            syncs,
+            instead,
+            picked,
+            preview,
+            shared,
+            held,
+            saved,
+            errors,
+        }))
     }
 
     /// Why an Edit-mode call, which waits on the sync barrier, cannot tell whether Studio had the
@@ -4187,54 +4226,61 @@ impl Hub {
                     let ext = path.extension().unwrap_or_default();
                     (ext.eq_ignore_ascii_case("rbxl") || ext.eq_ignore_ascii_case("rbxlx")) && path.is_file()
                 };
-                let path = inside(&cwd, file).filter(place).ok_or_else(|| {
+                inside(&cwd, file).filter(place).ok_or_else(|| {
                     ControlError::bad("file must be an .rbxl or .rbxlx file inside your working directory.")
-                })?;
-                let owner = caller();
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                {
-                    let mut state = self.lock();
-                    let s = Self::session(&state, session)?;
-                    if let Some(message) = s.previews.get(&owner).and_then(Preview::pending) {
-                        return Err(ControlError::bad(message));
-                    }
-                    if state
-                        .sessions
-                        .values()
-                        .flat_map(|s| s.previews.values())
-                        .any(|p| matches!(p, Preview::Opening(other) if other.eq_ignore_ascii_case(&name)))
-                    {
-                        return Err(ControlError::bad("A preview with that file name is already opening."));
-                    }
-                    let s = state.sessions.get_mut(&session).expect("checked above");
-                    s.previews.insert(owner.clone(), Preview::Opening(name.into_owned()));
-                }
-                let opened = self.engine.open_preview(&path);
-                let mut state = self.lock();
-                let s = state.sessions.get_mut(&session).ok_or_else(|| ControlError::bad("The session ended."))?;
-                s.previews.remove(&owner);
-                let file = opened.map_err(ControlError::bad)?;
-                let bridge = file.bridge();
-                s.previews.insert(owner, Preview::Open(file));
-                return Ok(format!(
-                    "Opened {} in Studio {bridge}. Use lane open with studio {bridge}. This is a snapshot. \
-                     After rebuilding, use lane close, then places open file again. Studio can ask to save edits.",
-                    path.display()
-                ));
+                })?
             }
             None => {
+                // Studio reports only the file name. Give each baseplate a distinct one so two
+                // agents working in different folders can still identify their own windows.
                 let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
-                let folder = std::env::temp_dir().join("Hangar").join(format!("baseplate-{stamp}"));
-                let path = folder.join("Baseplate.rbxlx");
-                std::fs::create_dir_all(&folder)
-                    .and_then(|()| std::fs::write(&path, BASEPLATE))
-                    .map_err(|e| ControlError::bad(format!("Could not write the baseplate: {e}")))?;
-                path
+                std::env::temp_dir()
+                    .join("Hangar")
+                    .join(format!("baseplate-{stamp}"))
+                    .join(format!("Baseplate-{stamp}.rbxlx"))
             }
         };
-        crate::platform::open_link(&path.to_string_lossy())
-            .map_err(|error| ControlError::bad(format!("Could not open Studio: {error}")))?;
-        Ok(format!("Opening {} in Studio; nothing syncs it. {WORK_IN_IT}", path.display()))
+        let owner = caller();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        {
+            let mut state = self.lock();
+            let s = Self::session(&state, session)?;
+            if let Some(message) = s.previews.get(&owner).and_then(Preview::pending) {
+                return Err(ControlError::bad(message));
+            }
+            if state
+                .sessions
+                .values()
+                .flat_map(|s| s.previews.values())
+                .any(|p| matches!(p, Preview::Opening(other) if other.eq_ignore_ascii_case(&name)))
+            {
+                return Err(ControlError::bad("A preview with that file name is already opening."));
+            }
+            let s = state.sessions.get_mut(&session).expect("checked above");
+            s.previews.insert(owner.clone(), Preview::Opening(name.into_owned()));
+        }
+        let opened = (|| {
+            if file.is_none() {
+                let folder = path.parent().expect("temporary baseplate folder");
+                std::fs::create_dir_all(folder.parent().expect("Hangar temp folder"))
+                    .and_then(|()| std::fs::create_dir(folder))
+                    .and_then(|()| std::fs::write(&path, BASEPLATE))
+                    .map_err(|error| format!("Could not write the baseplate: {error}"))?;
+            }
+            self.engine.open_preview(&path)
+        })();
+        let mut state = self.lock();
+        let s = state.sessions.get_mut(&session).ok_or_else(|| ControlError::bad("The session ended."))?;
+        s.previews.remove(&owner);
+        let preview = opened.map_err(ControlError::bad)?;
+        let bridge = preview.bridge();
+        s.previews.insert(owner, Preview::Open(preview));
+        Ok(format!(
+            "Opened {} in Studio {bridge}. Select it with lane open studio={bridge}. This preview does not sync. \
+             Reuse it for this task. Before opening a rebuild, use lane close with the same owner and wait for \
+             confirmation that the window closed. Disconnect leaves the window open.",
+            path.display()
+        ))
     }
 
     /// Adds `kind` to the session's current entry's activity, and tells the window.
@@ -4407,33 +4453,22 @@ fn sync_status(status: Option<hangar_places::Status>) -> SyncStatus {
     status.map(|s| s.sync).unwrap_or_default()
 }
 
-/// A target's sync as an agent reads it.
+/// The app also serves external sync tools. Report their errors as warnings here, while
+/// Hangar sync reports its problems on the individual Studios.
 fn target_sync(target: String, status: hangar_places::Status) -> TargetSync {
-    let studios =
-        status.sync.studios.into_iter().map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem });
-    // Only Hangar's own sync writes Studio's edits back and syncs into playtests.
-    let hangar = status.mode == SyncMode::Hangar;
-    TargetSync {
-        target,
-        folder: status.folder,
-        mode: status.mode,
-        state: status.sync.state,
-        port: status.sync.port,
-        revision: status.sync.revision,
-        studios: studios.collect(),
-        errors: status.sync.errors,
-        log: status.sync.log,
-        writeback: hangar && status.writeback,
-        protected: status.protected,
-        playtest_sync: hangar && status.playtest_sync,
-        one_way: status.sync.one_way,
-        diverged: status.sync.diverged,
-        journal: status.sync.journal,
-        locked_by: status.sync.locked_by,
-        // Hangar sync's problems are its Studios'.
-        warning: status.sync.problem.filter(|_| !hangar).or(status.sync.warning),
-        rojo: status.sync.rojo,
+    let mut sync = status.sync;
+    if status.mode != SyncMode::Hangar {
+        sync.warning = sync.problem.take().or(sync.warning);
     }
+    TargetSync::from_status(
+        target,
+        status.folder,
+        status.mode,
+        sync,
+        status.writeback,
+        status.protected,
+        status.playtest_sync,
+    )
 }
 
 /// How the window and agents name an engine target ("1:Lobby", "1:Lobby/a1b2c3d4"): the place's
@@ -6718,6 +6753,7 @@ mod tests {
         let close = |owner| hub.close_lane(session, owner, true).unwrap().unwrap().saved.unwrap();
         assert!(close(&None).contains("Another agent"));
         assert!(close(&other).contains("stays open"));
+        assert!(hub.close_lane(session, &other, false).unwrap().is_none());
     }
 
     #[test]

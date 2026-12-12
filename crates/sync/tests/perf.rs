@@ -123,17 +123,54 @@ fn time<T>(what: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Run unchanged on both revisions. A watcher can report an editor's save after Studio
+/// submits a different Source. Count actual lost saves, independent of OS watch timing.
+#[test]
+#[ignore]
+fn saves_before_watch_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    let file = dir.path().join("Code.luau");
+    std::fs::write(&project, r#"{"name":"Example","tree":{"$className":"Folder","Code":{"$path":"Code.luau"}}}"#)
+        .unwrap();
+    std::fs::write(&file, "return false").unwrap();
+    let mut tree = Tree::open(&project).unwrap();
+    let id = tree.made_from(&file).pop().unwrap();
+    let mut lost = 0;
+    for i in 1..=100 {
+        let saved = format!("return {i}\r\n");
+        std::fs::write(&file, &saved).unwrap();
+        let edit = hangar_sync::Change::Source { id: id.clone(), source: format!("return -{i}") };
+        tree.write_back(&[edit], None, &|_| {});
+        lost += usize::from(std::fs::read_to_string(&file).unwrap() != saved);
+        tree.refresh(std::slice::from_ref(&file));
+    }
+    println!("overwritten editor saves before watch delivery: {lost}/100");
+}
+
 #[test]
 #[ignore]
 fn large_project() {
     let dir = tempfile::tempdir().unwrap();
     let (project, files) = time("generate", || generate(&std::path::absolute(dir.path()).unwrap()));
     println!("{} scripts", files.len());
+    // Repeat disk-heavy cases. Each open starts without the preceding tree's shared text.
+    for _ in 0..2 {
+        drop(time("open", || Tree::open(&project).unwrap()));
+    }
     let mut tree = time("open", || Tree::open(&project).unwrap());
     time("place_file", || tree.place_file(&[("HangarToken", "x")]).unwrap().len());
     let map = time("sourcemap", || tree.sourcemap(false));
     time("sourcemap to_string", || map.to_string().len());
     time("hydrate", || tree.hydrate().to_string().len());
+    let paths: Vec<_> = (0..1000).map(|i| ["Workspace".to_string(), "Map".to_string(), format!("Part{i}")]).collect();
+    for pass in ["cold", "warm"] {
+        time(&format!("1000 Studio paths in Map ({pass})"), || {
+            for path in &paths {
+                assert!(tree.owner_of_names(path).unwrap().ends_with("Map.rbxm"));
+            }
+        });
+    }
 
     for n in 0..5 {
         std::fs::write(&files[0], format!("return {n}")).unwrap();
@@ -142,11 +179,13 @@ fn large_project() {
     }
     time("refresh nothing relevant", || tree.refresh(&[dir.path().join("elsewhere.txt")]));
 
-    for (i, file) in files.iter().take(500).enumerate() {
-        std::fs::write(file, format!("return {i}")).unwrap();
+    for round in 0..3 {
+        for (i, file) in files.iter().take(500).enumerate() {
+            std::fs::write(file, format!("return {}", round * 500 + i)).unwrap();
+        }
+        let patch = time("refresh 500 files", || tree.refresh(&files[..500]).unwrap());
+        assert_eq!(patch.updated.len(), 500);
     }
-    let patch = time("refresh 500 files", || tree.refresh(&files[..500]).unwrap());
-    assert_eq!(patch.updated.len(), 500);
     time("sourcemap after", || tree.sourcemap(false).to_string().len());
 }
 

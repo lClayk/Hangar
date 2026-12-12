@@ -185,7 +185,8 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
                 },
             },
             Event { at: mins(now, 3), kind: EventKind::Playtest { players: 2, result: "purchase succeeded".into() } },
-        ],
+        ]
+        .into(),
         session_allows: vec![],
         settled: false,
         started: true,
@@ -193,7 +194,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         connected: true,
         cwd: None,
         printed: 0,
-        output: vec![
+        output: VecDeque::from([
             line(mins(now, 3), Level::Output, "Shop loaded 12 products"),
             line(mins(now, 3), Level::Output, "Player1 joined"),
             line(
@@ -206,7 +207,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             line(mins(now, 1), Level::Output, "Player2 joined"),
             line(mins(now, 1), Level::Warning, "Shop: product 7 has no icon"),
             line(mins(now, 1), Level::Info, "Purchase granted: CoinBundle"),
-        ],
+        ]),
     };
 
     let lobby_ui = Agent {
@@ -225,7 +226,8 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
                 at: mins(now, 6),
                 kind: EventKind::Changed { files: vec!["client/Hud.luau".into()], added: 41, removed: 18 },
             },
-        ],
+        ]
+        .into(),
         session_allows: vec![],
         settled: false,
         started: true,
@@ -233,7 +235,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         connected: true,
         cwd: None,
         printed: 0,
-        output: vec![],
+        output: VecDeque::new(),
     };
 
     let migration = Agent {
@@ -253,7 +255,8 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
                 at: mins(now, 70),
                 kind: EventKind::Playtest { players: 1, result: "migration kept all 214 items".into() },
             },
-        ],
+        ]
+        .into(),
         session_allows: vec![],
         settled: false,
         started: true,
@@ -261,7 +264,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         connected: false,
         cwd: None,
         printed: 0,
-        output: vec![],
+        output: VecDeque::new(),
     };
 
     let mut rules = Rules::default();
@@ -320,7 +323,8 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
                 at: mins(now, 2),
                 kind: EventKind::Changed { files: vec!["server/Droppers.luau".into()], added: 12, removed: 7 },
             },
-        ],
+        ]
+        .into(),
         session_allows: vec![],
         settled: false,
         started: true,
@@ -328,7 +332,7 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
         connected: true,
         cwd: None,
         printed: 0,
-        output: vec![],
+        output: VecDeque::new(),
     };
     Workspace {
         id: WorkspaceId(6),

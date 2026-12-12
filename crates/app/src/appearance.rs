@@ -159,11 +159,8 @@ fn picture_tile(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyEle
 
 /// Asks for pictures to add.
 fn add_tile(cx: &mut Context<Hangar>) -> AnyElement {
-    let plus = div()
+    let plus = column_with_gap(6.)
         .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
         .items_center()
         .justify_center()
         .bg(rgb(c().card))

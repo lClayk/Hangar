@@ -147,7 +147,6 @@ pub enum ToWindow {
         /// The diff, None when the folder has no git history, or why it could not be read.
         result: Result<Option<String>, String>,
         /// The file itself, for Open in editor.
-        #[serde(default)]
         path: Option<PathBuf>,
     },
     SyncLog {
