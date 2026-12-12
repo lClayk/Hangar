@@ -562,6 +562,27 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
 }
 
 #[test]
+fn a_stale_studio_cannot_overwrite_an_edit_after_its_patch_was_evicted() {
+    let (dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    let main = main_id(&server, &lane);
+    edit(&server, &lane, "print('saved')");
+    edit(&server, &lane, "print('current')");
+    {
+        // Only a later, unrelated patch remains in the queue.
+        let mut state = server.lock();
+        let patches = &mut state.targets.get_mut(&lane).unwrap().patches;
+        patches.pop_front();
+        patches.back_mut().unwrap().touched.clear();
+    }
+    let reply = server.studio_changes(1, source_change(&main, "print('stale')", Some(0)));
+    assert!(reply["skipped"][0].as_str().unwrap().contains("patch history"));
+    assert_eq!(reply["unwritten"], json!([1]));
+    let script = dir.path().join("game/src/main.server.luau");
+    assert_eq!(std::fs::read_to_string(script).unwrap(), "print('current')");
+}
+
+#[test]
 fn two_way_sync_can_be_off_and_lanes_follow_their_place() {
     let (dir, server, _host, lane) = hangar_lane();
     let folder = dir.path().join("game");
@@ -1762,6 +1783,24 @@ fn an_upload_belongs_to_the_command_its_bridge_runs() {
     server.link.poll(1, result, Duration::ZERO);
     assert_eq!(first.join().unwrap(), Ok(json!({ "rgba": "a" })));
     assert_eq!(second.join().unwrap(), Ok(json!({ "rgba": "b" })));
+}
+
+#[test]
+fn idle_pruning_sleeps_until_a_real_change_even_for_unassigned_studios() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().into(), Arc::new(TestHost::default()));
+    let generation = || *server.changes.0.lock().unwrap();
+    let start = generation();
+    assert_eq!(server.prune(), None);
+    assert_eq!(start, generation(), "a no-op prune must not wake itself");
+    server.report_bridge(1, synced(None), None);
+    assert_ne!(start, generation(), "the first Studio needs a deadline even without a target");
+    let seen = generation();
+    server.shutdown();
+    assert_ne!(seen, generation());
+    // The shutdown already happened between checking the deadline and going to sleep.
+    server.wait_after(seen, Some(Duration::from_secs(1)));
+    assert!(!server.prune_and_wait());
 }
 
 #[test]
