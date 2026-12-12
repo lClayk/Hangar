@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use notify::event::ModifyKind;
@@ -207,8 +207,14 @@ impl Watcher {
                             }
                             None => {}
                         }
+                        // recv_timeout(0) still returns the next queued message. A continuous
+                        // backlog must not postpone delivery until the queue runs dry.
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            deliver(&mut pending, &mut moved, &mut lost);
+                            break;
+                        };
                         let quiet = if rewrites && lost.is_none() { QUIET_REWRITE } else { QUIET };
-                        match rx.recv_timeout(quiet.min(deadline.saturating_duration_since(Instant::now()))) {
+                        match rx.recv_timeout(quiet.min(left)) {
                             Ok(next) => message = Some(next),
                             Err(RecvTimeoutError::Timeout) => {
                                 deliver(&mut pending, &mut moved, &mut lost);
@@ -265,26 +271,42 @@ impl Watcher {
 /// What writeback left at each path it just wrote: a hash of the bytes, or None for nothing there.
 /// A change to a path writeback asked to ignore still goes out when the path holds something else,
 /// so an edit saved right after Hangar's write is not dropped with it. One entry per path, each
-/// replaced by the next write there, and forgotten with its ignore (`IGNORE_FOR`): a write whose
-/// change never arrives must not stay noted for good.
-static WROTE: Mutex<Option<Noted>> = Mutex::new(None);
+/// replaced by the next write there. Expired entries are swept on writes, with no idle timer.
+static WROTE: LazyLock<Mutex<Noted>> = LazyLock::new(|| Mutex::new(Noted::default()));
 
-/// Each path's hash, and when it was noted.
-type Noted = HashMap<PathBuf, (Option<u64>, Instant)>;
+#[derive(Default)]
+struct Noted {
+    paths: HashMap<PathBuf, (Option<u64>, Instant)>,
+    last_sweep: Option<Instant>,
+}
+
+impl Noted {
+    fn record(&mut self, path: PathBuf, hash: Option<u64>, now: Instant) {
+        // Sweep at most once per expiry interval. A paste may write thousands of files.
+        if self.last_sweep.is_none_or(|last| now.duration_since(last) >= IGNORE_FOR) {
+            self.paths.retain(|_, (_, at)| now.duration_since(*at) < IGNORE_FOR);
+            self.last_sweep = Some(now);
+        }
+        self.paths.insert(path, (hash, now));
+    }
+
+    fn take(&mut self, path: &Path, now: Instant) -> Option<Option<u64>> {
+        let (expected, at) = self.paths.remove(path)?;
+        (now.duration_since(at) < IGNORE_FOR).then_some(expected)
+    }
+}
 
 /// Notes what writeback leaves at `path` (`bytes`, or None when it deletes it), as it writes there.
 pub(crate) fn wrote(path: &Path, bytes: Option<&[u8]>) {
-    let mut wrote = WROTE.lock().unwrap_or_else(|e| e.into_inner());
-    let wrote = wrote.get_or_insert_default();
-    wrote.retain(|_, (_, at)| at.elapsed() < IGNORE_FOR);
-    wrote.insert(normalize(path), (bytes.map(fingerprint), Instant::now()));
+    let path = normalize(path);
+    let hash = bytes.map(fingerprint);
+    WROTE.lock().unwrap_or_else(|e| e.into_inner()).record(path, hash, Instant::now());
 }
 
 /// Whether an ignored change at `path` was Hangar's own: the path holds what writeback noted for it
 /// (see `WROTE`), or writeback noted nothing (the sourcemap, a folder made or moved).
 fn as_written(path: &Path) -> bool {
-    let noted = WROTE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|wrote| wrote.remove(path));
-    let noted = noted.filter(|(_, at)| at.elapsed() < IGNORE_FOR).map(|(expected, _)| expected);
+    let noted = WROTE.lock().unwrap_or_else(|e| e.into_inner()).take(path, Instant::now());
     noted.is_none_or(|expected| std::fs::read(path).ok().map(|bytes| fingerprint(&bytes)) == expected)
 }
 
@@ -452,17 +474,16 @@ mod tests {
     fn a_write_whose_change_never_arrives_is_forgotten() {
         // The OS folded its change into another, it came after the ignore ran out, or nothing
         // watches the file: what writeback noted must not stay for good.
-        let dir = tempfile::tempdir().unwrap();
-        let (old, new) = (normalize(&dir.path().join("Old.luau")), normalize(&dir.path().join("New.luau")));
-        wrote(&old, Some(b"return 1"));
-        std::thread::sleep(IGNORE_FOR + Duration::from_millis(100));
-        wrote(&new, Some(b"return 2"));
-        let noted = |path: &Path| WROTE.lock().unwrap().as_ref().is_some_and(|wrote| wrote.contains_key(path));
-        assert!(!noted(&old) && noted(&new));
-        // Ignored again later without a write (a folder moved there), the change is Hangar's own.
-        std::fs::write(&new, "return 3").unwrap();
-        assert!(!as_written(&new));
-        assert!(as_written(&old));
+        let mut noted = Noted::default();
+        let (old, new) = (Path::new("Old.luau"), Path::new("New.luau"));
+        let start = Instant::now();
+        noted.record(old.into(), Some(1), start);
+        noted.record(new.into(), None, start + IGNORE_FOR / 2);
+        noted.record("Other.luau".into(), Some(2), start + IGNORE_FOR);
+        assert!(!noted.paths.contains_key(old));
+        // The deletion expires between sweeps, even if the change arrives before the next write.
+        assert_eq!(noted.take(new, start + IGNORE_FOR + IGNORE_FOR / 2), None);
+        assert_eq!(noted.take(Path::new("Other.luau"), start + IGNORE_FOR + IGNORE_FOR / 2), Some(Some(2)));
     }
 
     #[test]

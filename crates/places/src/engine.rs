@@ -76,6 +76,33 @@ pub enum StudioPlace {
     Local { file: String },
 }
 
+/// Proof that a standalone file opened in a new Edit Studio for this caller. A file name
+/// alone cannot identify its window. Never persist or transfer ownership across restarts.
+#[derive(Debug)]
+pub struct FilePreview {
+    path: PathBuf,
+    bridge: u64,
+    pid: u32,
+}
+
+impl FilePreview {
+    pub fn bridge(&self) -> u64 {
+        self.bridge
+    }
+
+    pub fn is_open(&self) -> bool {
+        procs::is_studio(self.pid)
+    }
+
+    fn matches(&self, studio: &OpenStudio, pid: Option<u32>) -> bool {
+        studio.bridge == self.bridge && pid == Some(self.pid) && is_file_studio(studio, &self.path)
+    }
+}
+
+fn is_file_studio(studio: &OpenStudio, path: &Path) -> bool {
+    studio.place_id == 0 && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(studio.name.as_str()))
+}
+
 impl StudioPlace {
     /// Whether this is the place a bridge reports: its PlaceId, and its file name when that is 0.
     fn matches(&self, place_id: u64, place_name: Option<&str>) -> bool {
@@ -1246,7 +1273,10 @@ impl Engine {
             self.show_kept(id);
             self.save_studios();
         }
-        if let StudioPlace::Local { file } = &target.place {
+        // A picked Studio also reports a file name, but we never built or owned that file.
+        if !target.project_file.is_empty()
+            && let StudioPlace::Local { file } = &target.place
+        {
             let path = self.data_dir.join("places").join(file);
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
             let _ = std::fs::remove_file(path);
@@ -2524,6 +2554,74 @@ impl Engine {
         self.server.studios()
     }
 
+    /// Only claim the Studio if a fresh bridge connects from the process we launched, or its child.
+    pub fn open_preview(&self, path: &Path) -> Result<FilePreview, String> {
+        let before = self.studios();
+        if let Some(open) = before.iter().find(|s| is_file_studio(s, path)) {
+            return Err(format!(
+                "Studio {} already has a file called {} open. Hangar cannot distinguish paths with the same file \
+                 name. Pick that Studio by number if it is yours, or use a different file name.",
+                open.bridge, open.name
+            ));
+        }
+        let running = procs::studio_pids();
+        let unverified = || {
+            format!(
+                "Asked Studio to open {} but could not verify a new window. Check sync status before opening another. \
+                 Closing a lane only detaches from an unverified window.",
+                path.display()
+            )
+        };
+        let Some(launched) = studio_process::open(&path.to_string_lossy(), false)
+            .map_err(|error| format!("Could not open Studio: {error}"))?
+        else {
+            return Err(unverified());
+        };
+        let connected = || {
+            self.studios().into_iter().find_map(|s| {
+                if !is_file_studio(&s, path) || before.iter().any(|old| old.bridge == s.bridge) {
+                    return None;
+                }
+                let pid = self.lock().bridges.get(&s.bridge)?.pid?;
+                let ours = pid == launched || procs::parent_process(pid) == Some(launched);
+                (ours && !running.contains(&pid) && procs::is_studio(pid)).then(|| FilePreview {
+                    path: path.into(),
+                    bridge: s.bridge,
+                    pid,
+                })
+            })
+        };
+        self.server.wait_until(REPORT_TIMEOUT, || connected().is_some());
+        connected().ok_or_else(unverified)
+    }
+
+    /// Only the launching caller can supply this preview, after its last lane has detached.
+    /// A preview contains the original file. Never force it closed, even on discard.
+    pub fn close_preview(&self, preview: &FilePreview, target: &TargetId) -> Result<String, String> {
+        let pid = preview.pid;
+        if !procs::is_studio(pid) {
+            return Ok("The preview has already closed.".into());
+        }
+        let studios = self.studios();
+        let expected = target.to_string();
+        let process = |s: &OpenStudio| self.lock().bridges.get(&s.bridge).and_then(|b| b.pid);
+        if !studios.iter().any(|s| preview.matches(s, process(s)) && s.syncs.as_ref() == Some(&expected))
+            || studios.iter().any(|s| s.bridge != preview.bridge && process(s) == Some(pid))
+        {
+            return Err("The original preview window could not be verified. It stays open. Check sync status.".into());
+        }
+        if hangar_server::aimed(Some(preview.bridge), || self.playtest(target))?.is_some() {
+            return Err("The preview is running a playtest. Stop it before closing this lane.".into());
+        }
+        if self.server.busy(preview.bridge) || !studio_process::request_close(pid) {
+            return Err("The preview is busy or has no window to close. It stays open. Try lane close again.".into());
+        }
+        if !self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid)) {
+            return Err("Studio has not closed the preview. Check for a save prompt before reopening the file.".into());
+        }
+        Ok("The standalone preview window closed.".into())
+    }
+
     /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through
     /// Roblox's Studio MCP, as File > Save does: a new version of a published place, never published,
     /// or the place file it came from. Refused for a place file Hangar builds (a lane's, or a place's
@@ -3111,6 +3209,42 @@ mod tests {
             // Hangar hears nothing from a tool, so its barrier never claims a synced revision.
             let barrier = engine.barrier(&id).unwrap();
             assert_eq!(matches!(barrier, Barrier::Unverified(_)), tool, "{barrier:?}");
+        }
+    }
+
+    #[test]
+    fn a_preview_requires_the_original_file_bridge_and_process() {
+        let preview = FilePreview { path: "build/Lobby.rbxlx".into(), bridge: 7, pid: 42 };
+        let mut studio = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxlx".into(), syncs: None };
+        assert!(preview.matches(&studio, Some(42)));
+        assert!(!preview.matches(&studio, None));
+        assert!(!preview.matches(&studio, Some(43)));
+        studio.bridge = 8;
+        assert!(!preview.matches(&studio, Some(42)));
+        studio.bridge = 7;
+        studio.place_id = 123456;
+        assert!(!preview.matches(&studio, Some(42)));
+        studio.place_id = 0;
+        studio.name = "Other.rbxlx".into();
+        assert!(!preview.matches(&studio, Some(42)));
+    }
+
+    #[test]
+    fn picking_a_studio_does_not_own_a_built_file_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let engine = Engine::new(data.clone(), |_| {});
+        let folder = data.join("places");
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = [folder.join("Lobby.rbxl"), folder.join("Lobby.rbxl.lock")];
+        for path in &paths {
+            std::fs::write(path, "keep").unwrap();
+        }
+        let place = StudioPlace::Local { file: "Lobby.rbxl".into() };
+        engine.add_studio("studio:Lobby.rbxl", place, dir.path()).unwrap();
+        engine.remove_place("studio:Lobby.rbxl").unwrap();
+        for path in paths {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
         }
     }
 

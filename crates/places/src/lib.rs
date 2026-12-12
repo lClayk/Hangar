@@ -115,7 +115,7 @@ mod unsaved;
 #[cfg(windows)]
 mod video;
 
-pub use engine::{Barrier, BridgeUpdate, Engine, LANE_GRACE, Status, StudioPlace, StudioState};
+pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState};
 pub use hangar_core::data_dir;
 pub use hangar_server::{
     BRIDGE_PORT, Context, Divergence, Event, Keep, OutputPage, Playtest, StudioWrite, TargetId, place_file,

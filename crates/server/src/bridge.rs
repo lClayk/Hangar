@@ -130,6 +130,8 @@ pub struct Diverged {
     #[serde(default)]
     pub differs: Vec<String>,
     #[serde(default)]
+    pub details: Vec<Difference>,
+    #[serde(default)]
     pub missing: Vec<String>,
     #[serde(default)]
     pub extra: Vec<Extra>,
@@ -137,6 +139,14 @@ pub struct Diverged {
     /// the Studio again once the listed ones are resolved.
     #[serde(default)]
     pub capped: bool,
+}
+
+/// One example per differing instance. Studio omits text, source and attribute values.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Difference {
+    pub id: String,
+    pub property: String,
+    pub studio: Option<String>,
 }
 
 /// A Studio-only instance, by the key the bridge gave it until its next hydrate.

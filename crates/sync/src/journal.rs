@@ -33,13 +33,17 @@ impl Journal {
     fn entry(&mut self) -> std::io::Result<&Path> {
         if self.entry.is_none() {
             let stamp = stamp(SystemTime::now());
+            std::fs::create_dir_all(&self.root)?;
             let mut entry = self.root.join(&stamp);
             let mut n = 1;
-            while entry.exists() {
+            // Studio writeback and a keep operation can start in the same millisecond.
+            while let Err(error) = std::fs::create_dir(&entry) {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
                 n += 1;
                 entry = self.root.join(format!("{stamp}-{n}"));
             }
-            std::fs::create_dir_all(&entry)?;
             self.entry = Some(entry);
         }
         Ok(self.entry.as_deref().expect("just made"))
@@ -138,7 +142,9 @@ fn size(path: &Path) -> u64 {
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     if from.is_dir() {
         std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)?.flatten() {
+        // A missing entry in the backup must stop the deletion it was meant to cover.
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
             copy(&entry.path(), &to.join(entry.file_name()))?;
         }
         return Ok(());

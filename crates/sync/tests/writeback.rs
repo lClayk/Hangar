@@ -73,6 +73,25 @@ fn journal_entries(dir: &Path) -> Vec<std::path::PathBuf> {
 
 const UTIL: &str = "ReplicatedStorage/Shared/Util";
 
+#[cfg(windows)]
+#[test]
+fn a_file_that_allows_writes_but_denies_reads_is_left_alone() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let path = dir.path().join("src/shared/Util.luau");
+    let original = std::fs::read(&path).unwrap();
+    // Let another writer in while refusing the read needed to back up the original.
+    let lock = std::fs::OpenOptions::new().write(true).share_mode(2).open(&path).unwrap();
+    let done = write_back(dir.path(), &mut tree, |tree| {
+        vec![Change::Source { id: id(tree, UTIL), source: "return 42".into() }]
+    });
+    drop(lock);
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(done.unwritten, [0]);
+    assert!(done.files.is_empty());
+}
+
 #[test]
 fn a_script_edit_rewrites_its_file_and_journals_the_old_one() {
     let dir = common::scratch("place");
@@ -414,6 +433,7 @@ fn declared_and_generated_instances_are_not_written() {
     assert_eq!(done.files.len(), 1, "only Util is written: {:?}", done.files);
     // Studio keeps the edits not written until the files write those instances.
     assert_eq!(done.unwritten, [0, 1, 2]);
+    assert_eq!(done.studio_only, [0, 1, 2]);
     let skipped: Vec<(&str, &str)> = done.skipped.iter().map(|s| (s.instance.as_str(), s.reason.as_str())).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert_eq!(skipped[0].0, "Workspace/Wall");
@@ -422,6 +442,44 @@ fn declared_and_generated_instances_are_not_written() {
     let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
     assert_eq!(declared.instance, "Workspace/Baseplate");
     assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
+}
+
+#[test]
+fn a_project_override_does_not_block_another_property_in_the_same_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name":"MyGame","tree":{"$className":"DataModel","Workspace":{
+        "Block":{"$path":"Block.model.json","$properties":{"Anchored":true}}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::write(dir.path().join("Block.model.json"), r#"{"className":"Part"}"#).unwrap();
+    let mut tree = open(dir.path());
+    let copy = InstanceBuilder::new("Part")
+        .with_name("Block")
+        .with_property("Anchored", false)
+        .with_property("Transparency", 0.5f32);
+    let done = write_back(dir.path(), &mut tree, |tree| {
+        vec![Change::Properties { id: id(tree, "Workspace/Block"), model: Some(model(copy)) }]
+    });
+    assert_eq!(done.studio_only, [0]);
+    assert_eq!(done.unwritten, [0]);
+    assert_eq!(text(dir.path(), "default.project.json"), project);
+    assert_eq!(json(dir.path(), "Block.model.json")["properties"], json!({"Transparency": 0.5}));
+}
+
+#[test]
+fn a_failed_file_write_keeps_the_whole_batch_retryable() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let before = text(dir.path(), "src/shared/Util.luau");
+    std::fs::write(dir.path().join("journal"), "not a directory").unwrap();
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Source { id: id(t, "ReplicatedStorage/Shared/Data"), source: "return 1".into() },
+            Change::Source { id: id(t, UTIL), source: "return 2".into() },
+        ]
+    });
+    assert_eq!(done.unwritten, [0, 1]);
+    assert!(done.studio_only.is_empty());
+    assert_eq!(text(dir.path(), "src/shared/Util.luau"), before);
 }
 
 #[test]
@@ -526,13 +584,18 @@ fn roblox_ts_output_is_never_written() {
     let mut tree = open(dir.path());
     let done = write_back(dir.path(), &mut tree, |t| {
         let util = id(t, "ReplicatedStorage/TS/util");
-        vec![Change::Source { id: util.clone(), source: "return 1".into() }, Change::Removed { id: util }]
+        vec![
+            Change::Source { id: util.clone(), source: "return 1".into() },
+            Change::Removed { id: util },
+            added(id(t, "ReplicatedStorage/TS"), model(InstanceBuilder::new("ModuleScript").with_name("Old"))),
+        ]
     });
     assert_eq!(text(dir.path(), "out/shared/util.luau"), "return nil\n");
     assert!(done.files.is_empty() && done.skipped.is_empty(), "{:?}", done.skipped);
     // Refused with every edit there, so the host tells an agent each time: named as the folder.
     let lines: Vec<String> = done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(done.studio_only, [0, 1, 2]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines.iter().all(|line| line.starts_with("out: roblox-ts compiles this folder")), "{lines:?}");
 }
 
@@ -546,6 +609,7 @@ fn unsynced_refs_and_instances_leaving_sync_are_reported_as_not_written() {
         vec![Change::from_json(&refs).unwrap(), Change::from_json(&left).unwrap()]
     });
     assert!(done.files.is_empty() && done.patch.is_none());
+    assert_eq!(done.studio_only, [0, 1]);
     let skipped: Vec<String> = done.skipped.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect();
     assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert!(skipped[0].starts_with(&format!("{UTIL}: Value points at an instance that is not synced")), "{skipped:?}");
@@ -561,6 +625,24 @@ fn children(tree: &Tree, path: &str) -> Vec<(String, String)> {
     }
     let list = node["children"].as_array().unwrap();
     list.iter().map(|c| (c["name"].as_str().unwrap().to_string(), c["id"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn pasting_same_named_siblings_assigns_each_its_own_id_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name":"Game","tree":{"$className":"DataModel","Workspace":{"$path":"src"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let map = json!({"className":"Model","children":[{"name":"Block","className":"Folder"}]});
+    std::fs::write(dir.path().join("src/Map.model.json"), map.to_string()).unwrap();
+    let mut tree = open(dir.path());
+    let parent = id(&tree, "Workspace/Map");
+    let block = model(InstanceBuilder::new("Folder").with_name("Block"));
+    let done = write_back(dir.path(), &mut tree, |_| vec![added(parent.clone(), block.clone()), added(parent, block)]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let now = children(&tree, "Workspace/Map");
+    assert_eq!(now.len(), 3);
+    assert_eq!(done.adopted, [(0, vec![Some(now[1].1.clone())]), (1, vec![Some(now[2].1.clone())])]);
 }
 
 #[test]
@@ -593,6 +675,67 @@ fn renaming_or_removing_one_of_same_named_siblings_renumbers_the_rest() {
     let done = write_back(dir.path(), &mut tree, |_| vec![Change::Removed { id: a.clone() }]);
     assert_eq!(done.remap, vec![(b, a)]);
     assert_eq!(json(dir.path(), "gui/Shop.model.json")["children"][1]["properties"]["Text"], "c");
+}
+
+#[test]
+fn keeping_studios_migrated_model_defaults_preserves_the_file_and_real_edits_still_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let project = r#"{"name":"MyGame","tree":{"$className":"DataModel","ServerStorage":{"$path":"assets"}}}"#;
+    std::fs::write(dir.join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.join("assets")).unwrap();
+    let part =
+        |token| InstanceBuilder::new("Part").with_name("Body").with_property("FormFactor", Enum::from_u32(token));
+    let stroke = |position, mode| {
+        InstanceBuilder::new("UIStroke")
+            .with_name("Outline")
+            .with_property("BorderStrokePosition", Enum::from_u32(position))
+            .with_property("StrokeSizingMode", Enum::from_u32(mode))
+    };
+    let bytes = model(
+        InstanceBuilder::new("Folder").with_name("Display").with_child(part(0)).with_child(stroke(u32::MAX, u32::MAX)),
+    );
+    let path = dir.join("assets/Display.rbxm");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut tree = open(dir);
+    let hydrate = tree.hydrate();
+    let children = &hydrate["children"][0]["children"][0]["children"];
+    let body = &children[0];
+    let outline = &children[1];
+    let hash = hangar_sync::source_hash;
+    assert_eq!(
+        tree.difference(outline["id"].as_str().unwrap(), "StrokeSizingMode", Some("e1")).as_deref(),
+        Some("StrokeSizingMode (file -1, Studio 1)")
+    );
+    assert_eq!(body["also"], json!({ "FormFactor": hash("pFormFactor=e1") }));
+    assert_eq!(
+        outline["also"],
+        json!({
+            "BorderStrokePosition": hash("pBorderStrokePosition=e0"),
+            "StrokeSizingMode": hash("pStrokeSizingMode=e0")
+        })
+    );
+    let change = |node: &Value, instance| Change::Properties {
+        id: node["id"].as_str().unwrap().into(),
+        model: Some(model(instance)),
+    };
+    let copy = stroke(0, 0).with_property("SerializedOverrides", Variant::BinaryString(Vec::new().into()));
+    let done = write_back(dir, &mut tree, |_| vec![change(body, part(1)), change(outline, copy)]);
+    assert!(done.skipped.is_empty() && done.files.is_empty() && done.patch.is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(journal_entries(dir).is_empty());
+
+    let done = write_back(dir, &mut tree, |_| vec![change(body, part(2)), change(outline, stroke(0, 1))]);
+    assert!(done.skipped.is_empty() && done.patch.is_some());
+    let written = rbx_binary::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    let token = |name: &str, key: &str| {
+        let instance = written.descendants().find(|i| i.name == name).unwrap();
+        let Variant::Enum(e) = &instance.properties[&key.into()] else { panic!("expected an enum") };
+        e.to_u32()
+    };
+    assert_eq!(token("Body", "FormFactor"), 2);
+    assert_eq!(token("Outline", "StrokeSizingMode"), 1);
+    assert_eq!(token("Outline", "BorderStrokePosition"), u32::MAX);
 }
 
 #[test]
@@ -817,6 +960,7 @@ fn moving_same_named_instances_into_one_folder_never_overwrites_one() {
     assert_eq!(text(dir.path(), "src/C/Script.server.luau"), "print('a')");
     assert_eq!(text(dir.path(), "src/B/Script.server.luau"), "print('b')", "the second move is refused");
     assert_eq!(done.unwritten, [1, 2], "{:?}", done.skipped);
+    assert!(done.studio_only.is_empty(), "a duplicate name can be fixed");
     assert!(done.skipped.iter().all(|s| s.reason.contains("already exists")), "{:?}", done.skipped);
 }
 

@@ -1148,7 +1148,8 @@ pub struct OpenPlace {
     pub version: Option<u64>,
     #[serde(default)]
     pub baseplate: bool,
-    /// An .rbxl or .rbxlx, relative to the agent's working directory.
+    /// An .rbxl or .rbxlx preview, relative to the agent's working directory. When picked
+    /// as a lane, only its opener can ask its unshared window to close.
     #[serde(default)]
     pub file: Option<PathBuf>,
 }
@@ -1238,8 +1239,7 @@ pub struct Lane {
     /// sharing the agent's MCP connection (subagents) share it unless each passes its own owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
-    /// Where closing it saved what the session changed only in its Studio, and where its journal
-    /// keeps files two-way sync deleted, in a sentence or two.
+    /// What closing the lane did, including where it saved changes or why a window stayed open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<String>,
     /// Files the lane's project could not load, such as a gitignored folder a fresh working copy lacks.

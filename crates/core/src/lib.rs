@@ -764,12 +764,15 @@ pub struct Divergence {
     pub instance: String,
     /// The file behind it, relative to the project folder; none for a Studio-only instance.
     pub file: Option<String>,
+    /// One mismatched property, with the two readings where safe to display (bridge 22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DivergenceKind {
-    /// A script whose Source in Studio is not its file's.
+    /// Source, properties, attributes, tags or references differ.
     Differs,
     /// In the files, missing from Studio.
     FilesOnly,

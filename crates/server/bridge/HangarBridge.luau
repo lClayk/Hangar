@@ -105,7 +105,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 21
+local VERSION = 22
 -- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
 -- counts another build of this VERSION as the one before it.
 local BUILD = ""
@@ -2128,6 +2128,7 @@ local function runWithin(handlers, command)
 					),
 			}
 			pcall(task.cancel, worker)
+			pcall(Sync.cancelBatch, worker)
 			pcall(Tools.cancel)
 			task.spawn(caller)
 		end
@@ -2156,9 +2157,12 @@ local function sendChanges(changes: { any }): any?
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, { synced = synced, changes = changes })
 	if not encoded or #json > MAX_CHANGES_BYTES then
 		if #changes == 1 then
-			return { remap = {}, adopted = {}, skipped = { "an edit: it is too large to send" }, unwritten = { 1 } }
+			if not encoded then
+				return nil
+			end
+			return { skipped = { "an edit: it is too large to send" }, unwritten = { 1 }, studioOnly = { 1 } }
 		end
-		local merged = { remap = {}, adopted = {}, skipped = {}, unwritten = {} }
+		local merged = { remap = {}, adopted = {}, skipped = {}, unwritten = {}, studioOnly = {} }
 		for index, change in changes do
 			local reply = sendChanges({ change })
 			if type(reply) ~= "table" then
@@ -2176,6 +2180,9 @@ local function sendChanges(changes: { any }): any?
 			-- Its one change is this batch's `index`th.
 			if type(reply.unwritten) == "table" and next(reply.unwritten) ~= nil then
 				table.insert(merged.unwritten, index)
+			end
+			if type(reply.studioOnly) == "table" and next(reply.studioOnly) ~= nil then
+				table.insert(merged.studioOnly, index)
 			end
 		end
 		return merged
@@ -2214,6 +2221,7 @@ local function trimmed(diverged: Sync.Diverged): Sync.Diverged?
 	end
 	return {
 		differs = first(diverged.differs),
+		details = if diverged.details then first(diverged.details) else nil,
 		missing = first(diverged.missing),
 		extra = first(diverged.extra),
 		capped = true,
