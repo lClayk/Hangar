@@ -1146,6 +1146,7 @@ pub struct OpenPlace {
     /// A saved version, as numbered in the place's version history.
     #[serde(default)]
     pub version: Option<u64>,
+    /// A temporary file preview with the same ownership and close rules as `file`.
     #[serde(default)]
     pub baseplate: bool,
     /// An .rbxl or .rbxlx preview, relative to the agent's working directory. When picked
@@ -1183,8 +1184,8 @@ pub struct SetupInfo {
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
 /// into a Studio of its own), or closes it; the owner's lane when the call has one (see `owner`).
-/// Replies with the lane, None once closed, or the closed lane (studio `Closed`) with `saved` when
-/// closing said what it did with work that lived only in its Studio.
+/// Replies with the opened lane or the closed lane (studio `Closed`) with the outcome in `saved`.
+/// None means the caller had no active lane to close.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
@@ -1232,6 +1233,9 @@ pub struct Lane {
     /// An open Studio picked by number (`LaneCall::Open::studio`), not a place's own or a lane's.
     #[serde(default)]
     pub picked: bool,
+    /// The Studio number when this caller picked its own standalone preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<u64>,
     /// How many other sessions work in the same Studio.
     #[serde(default)]
     pub shared: usize,

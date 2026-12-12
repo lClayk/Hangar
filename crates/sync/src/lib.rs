@@ -43,7 +43,7 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use rbx_dom_weak::InstanceBuilder;
-use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::types::{Enum, Variant};
 use serde_json::{Value, json};
 
 use snapshot::{Builder, Node};
@@ -481,17 +481,18 @@ impl Tree {
         let root = builder.dom.root_ref();
         builder.overlay(root, &self.root, diff::ROOT_ID);
         let mut dom = builder.resolve_refs();
+        // Studio reads a missing Technology as Compatibility and prompts on every fresh
+        // launch. Use Voxel only for generated Studios. Preserve the project's explicit
+        // lighting and never change the defaults of a published base or a plain build.
+        if base.is_none() {
+            let lighting = dom::service(&mut dom, "Lighting");
+            let properties = &mut dom.get_by_ref_mut(lighting).expect("just found").properties;
+            properties.entry("Technology".into()).or_insert(Variant::Enum(Enum::from_u32(1)));
+        }
         if server_storage_attributes.is_empty() {
             return dom::write(&dom, dom.root().children());
         }
-        let existing = dom
-            .root()
-            .children()
-            .iter()
-            .copied()
-            .find(|r| dom.get_by_ref(*r).is_some_and(|i| i.class == "ServerStorage"));
-        let storage = existing
-            .unwrap_or_else(|| dom.insert(root, InstanceBuilder::new("ServerStorage").with_name("ServerStorage")));
+        let storage = dom::service(&mut dom, "ServerStorage");
         let instance = dom.get_by_ref_mut(storage).expect("just found");
         let mut attributes = match instance.properties.get(&"Attributes".into()) {
             Some(Variant::Attributes(a)) => a.clone(),

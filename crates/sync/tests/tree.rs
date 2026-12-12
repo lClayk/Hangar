@@ -644,6 +644,34 @@ fn place_files_carry_ids_and_server_storage_attributes() {
 }
 
 #[test]
+fn fresh_studios_default_to_voxel_without_overriding_project_lighting() {
+    use rbx_dom_weak::types::Enum;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("default.project.json");
+    for (lighting, expected) in [
+        (None, 1),
+        (Some(serde_json::json!({"Brightness": 3})), 1),
+        (Some(serde_json::json!({"Technology": "Future"})), 4),
+    ] {
+        let mut tree = serde_json::json!({"$className":"DataModel"});
+        if let Some(properties) = &lighting {
+            tree["Lighting"] = serde_json::json!({"$className":"Lighting", "$properties":properties});
+        }
+        write(&project, &serde_json::json!({"name":"MyGame","tree":tree}).to_string());
+        let tree = open(dir.path());
+        let dom = common::read(&tree.place_file(&[]).unwrap());
+        let mut services = dom.descendants().filter(|i| i.class == "Lighting");
+        let service = services.next().unwrap();
+        assert!(services.next().is_none());
+        assert_eq!(service.properties.get(&"Technology".into()), Some(&Variant::Enum(Enum::from_u32(expected))));
+        if lighting.is_none() {
+            let exported = common::read(&tree.build(Format::Rbxl).unwrap());
+            assert!(!exported.descendants().any(|i| i.class == "Lighting"));
+        }
+    }
+}
+
+#[test]
 fn place_files_build_over_a_base_place_as_rojo_serves() {
     use rbx_dom_weak::InstanceBuilder;
     use rbx_dom_weak::types::{Attributes, Ref, Tags};
@@ -750,6 +778,7 @@ fn place_files_build_over_a_base_place_as_rojo_serves() {
 
     // The rest of the place is as it was, with this Studio's token.
     assert_eq!(property(child(root, "Lighting").unwrap(), "Brightness"), Some(Variant::Float32(3.0)));
+    assert_eq!(property(child(root, "Lighting").unwrap(), "Technology"), None);
     let server = child(root, "ServerStorage").unwrap();
     assert_eq!(attribute(&dom, server, "HangarToken"), Some(Variant::String("abc".into())));
 }

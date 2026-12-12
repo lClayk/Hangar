@@ -2560,15 +2560,16 @@ impl Engine {
         if let Some(open) = before.iter().find(|s| is_file_studio(s, path)) {
             return Err(format!(
                 "Studio {} already has a file called {} open. Hangar cannot distinguish paths with the same file \
-                 name. Pick that Studio by number if it is yours, or use a different file name.",
+                 name. Reuse that Studio by number only if it is yours. Leave other windows alone.",
                 open.bridge, open.name
             ));
         }
         let running = procs::studio_pids();
         let unverified = || {
             format!(
-                "Asked Studio to open {} but could not verify a new window. Check sync status before opening another. \
-                 Closing a lane only detaches from an unverified window.",
+                "Studio may have opened {}. Hangar could not verify the window. Do not retry the launch yet. \
+                 Check sync status and look for a Studio dialog. Only use a window you can identify as yours. \
+                 On an unverified window lane close only detaches.",
                 path.display()
             )
         };
@@ -2600,7 +2601,7 @@ impl Engine {
     pub fn close_preview(&self, preview: &FilePreview, target: &TargetId) -> Result<String, String> {
         let pid = preview.pid;
         if !procs::is_studio(pid) {
-            return Ok("The preview has already closed.".into());
+            return Ok(format!("Preview window closed. Studio {} already exited.", preview.bridge));
         }
         let studios = self.studios();
         let expected = target.to_string();
@@ -2608,18 +2609,28 @@ impl Engine {
         if !studios.iter().any(|s| preview.matches(s, process(s)) && s.syncs.as_ref() == Some(&expected))
             || studios.iter().any(|s| s.bridge != preview.bridge && process(s) == Some(pid))
         {
-            return Err("The original preview window could not be verified. It stays open. Check sync status.".into());
+            return Err(format!(
+                "Window still open. Hangar cannot verify the original Studio {}. Disconnect leaves the window open. \
+                 Check sync status and close only the original preview in Studio before replacing it.",
+                preview.bridge
+            ));
         }
         if hangar_server::aimed(Some(preview.bridge), || self.playtest(target))?.is_some() {
             return Err("The preview is running a playtest. Stop it before closing this lane.".into());
         }
         if self.server.busy(preview.bridge) || !studio_process::request_close(pid) {
-            return Err("The preview is busy or has no window to close. It stays open. Try lane close again.".into());
+            return Err("Window still open. Studio is busy or blocked. Check for a save or lighting migration dialog \
+                        before retrying lane close. Do not start another preview."
+                .into());
         }
         if !self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid)) {
-            return Err("Studio has not closed the preview. Check for a save prompt before reopening the file.".into());
+            return Err(format!(
+                "Window still open. Check Studio {} for a save or lighting migration dialog. Ask the user about \
+                 unsaved edits. Retry lane close and confirm the window closed before opening another preview.",
+                preview.bridge
+            ));
         }
-        Ok("The standalone preview window closed.".into())
+        Ok(format!("Preview window closed. Studio {} exited.", preview.bridge))
     }
 
     /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through

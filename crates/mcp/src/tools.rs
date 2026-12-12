@@ -106,10 +106,10 @@ fn all() -> Vec<(Offered, Value)> {
                 "name": "places",
                 "description": "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
                     games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
-                    game's by name, any place_id, or a saved version), or open a temporary baseplate or a place \
-                    file. A file preview is a snapshot. Pick its Studio with lane open, then lane close before \
-                    reopening a rebuild. Use the same owner for all three calls. For live sync use lane open on a \
-                    project. add: add a \
+                    game's by name, any place_id, or a saved version). For repeated edits, use lane open on a \
+                    project for live sync. file and baseplate open standalone snapshots. Reuse one per task. \
+                    Pick the returned Studio number with lane open. Before replacing it, use lane close and \
+                    verify the window closed. Disconnect leaves it open. Use the same owner throughout. add: add a \
                     place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
                     approve.",
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {
@@ -137,8 +137,9 @@ fn all() -> Vec<(Offered, Value)> {
                 "description": "Get a Studio to work in. open: your lane for place, a Studio synced from your \
                     folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
                     names. studio picks another open Studio by its number instead. Call open again to change \
-                    hidden or keep_cursor. close: close your own lane or file preview when unshared. Picking a \
-                    user's Studio only attaches to it, so close leaves its window open. A project lane saves instances no file holds to \
+                    hidden or keep_cursor. close: close your own unshared lane or preview. Check the reply. \
+                    Detaching leaves the window open. Never close another caller's or the user's Studio. \
+                    A project lane saves instances no file holds to \
                     .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
                     in the files (a service's property or attribute goes in the project file). save: File > Save \
                     for the place in your Studio; never publishes. A lane is rebuilt from the files on every open, \
@@ -155,8 +156,8 @@ fn all() -> Vec<(Offered, Value)> {
                         overrule it"},
                     "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
                         mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
-                    "discard": {"type": "boolean", "description": "For close: close anyway, losing what lives only \
-                        in Studio. Only on purpose, after instance save kept what matters"},
+                    "discard": {"type": "boolean", "description": "For project lanes only: discard unsaved Studio \
+                        edits on purpose. Cannot bypass a preview's save prompt."},
                     "notes": {"type": "string", "description": "For save: a version title, only when the user asked \
                         for one"}}},
             }),
@@ -897,7 +898,13 @@ fn run_whole(session: &Session, name: &str, args: &Args) -> Result<Reply, String
     let mut args = args.clone();
     let owner = match args.remove("owner") {
         // Subagents pass theirs on every call; a tool that works in no lane has no use for it.
-        _ if !OWNED.contains(&name) || (name == "places" && !args.contains_key("file")) => None,
+        _ if !OWNED.contains(&name)
+            || (name == "places"
+                && !args.contains_key("file")
+                && args.get("baseplate") != Some(&Value::Bool(true))) =>
+        {
+            None
+        }
         None => None,
         Some(Value::String(owner)) if hangar_control::valid_owner(&owner) => Some(owner),
         Some(_) => return Err(format!("owner takes 1 to {} letters, digits, - and _.", hangar_control::MAX_OWNER)),
@@ -1001,7 +1008,9 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         },
         "lane" => match args.get("action").and_then(Value::as_str) {
             Some("save") => session.call(&parse::<hangar_control::SaveStudio>(args)?),
-            Some("status") => Err("lane has no status: sync status lists the open Studios and lanes.".into()),
+            Some("status") => {
+                Err("Use sync status for connected Studios and lanes. Disconnected windows can still be open.".into())
+            }
             _ => Ok(lane(cwd, session.call(&parse::<LaneCall>(args)?)?)),
         },
         "run_luau" => {
@@ -1130,21 +1139,32 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
 /// The `lane` tool's text: where the session works now, who else works there, and what its files
 /// could not load.
 fn lane(cwd: &Path, lane: Option<Lane>) -> String {
-    let closed = "Your lane is closed. lane open opens it again.";
-    let Some(lane) = lane else { return closed.into() };
+    let Some(lane) = lane else {
+        return "No active lane. This does not confirm that a Studio window closed.".into();
+    };
     if lane.studio == Studio::Closed
-        && let Some(saved) = &lane.saved
+        && let Some(saved) = lane.saved
     {
-        return format!("Your lane is closed. {saved}");
+        return saved;
     }
     let folder = studio::shown(cwd, &lane.folder.to_string_lossy());
-    let mut text = if lane.picked {
+    let mut text = if let Some(number) = lane.preview {
+        let close = if lane.shared > 0 || lane.held {
+            "This preview is shared. While others use it, lane close will only detach you."
+        } else {
+            "Use lane close before replacing it or finishing. Wait for confirmation that the window closed."
+        };
+        format!(
+            "Studio {number} is your preview of {}. Reuse it for this task. File edits do not sync. {close}",
+            lane.place
+        )
+    } else if lane.picked {
         match lane.syncs {
             true => format!("You work in the open Studio of {}; file edits sync into it as before.", lane.place),
             false => {
                 format!(
-                    "You work in the open Studio of {}. File edits do not sync here. Use the Studio tools. \
-                    Before reopening a rebuilt file, use lane close and check that the preview window closed.",
+                    "Attached to {}. File edits do not sync here. Use the Studio tools. \
+                     Hangar cannot verify you own this window. Here lane close only detaches. Leave it open.",
                     lane.place
                 )
             }
@@ -1179,7 +1199,7 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
         (n, false) => format!(" Shared with {n} other session(s); separate true gives you a Studio of your own."),
     };
     text.push_str(&shared);
-    if lane.held {
+    if lane.held && !lane.picked {
         text.push_str(
             " Your session already worked in this lane, so agents sharing your connection (subagents) share it: give \
              each its own owner, with separate true for a Studio each.",
@@ -1241,7 +1261,7 @@ fn studios(studios: &[hangar_control::StudioChoice]) -> String {
     let head = "Without a game, you work in a Studio connected to Hangar.";
     let lines = studio_lines(studios);
     match studios {
-        [] => format!("{head} No Studio is connected to Hangar; the user opens one, or places open does."),
+        [] => format!("{head} No Studio is connected. A disconnected window may still be open."),
         [_] => format!("{head} The Studio tools work in the one Studio connected to Hangar:\n{lines}"),
         _ => format!(
             "{head} lane open picks one by studio (its number) or place (its name or place ID), and you stay in it \
@@ -1385,7 +1405,7 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
         }
     }
     if !studios.is_empty() {
-        lines.push("Open Studios (import and lane open studio take the number):".into());
+        lines.push("Connected Studios (import and lane open studio take the number):".into());
         for s in studios {
             // Hangar connects every Studio; one of a place whose sync is off belongs to it unsynced.
             let syncing = |name: &String| targets.iter().any(|t| &t.target == name && t.state != SyncState::Off);
@@ -1398,7 +1418,7 @@ fn sync_status(cwd: &Path, targets: &[TargetSync], studios: &[OpenStudio]) -> St
         }
     }
     match lines.is_empty() {
-        true => "Nothing syncs and no Studio is connected.".into(),
+        true => "Nothing syncs and no Studio is connected. Disconnected windows may still be open.".into(),
         false => lines.join("\n"),
     }
 }
@@ -1518,6 +1538,41 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn preview_guidance_tracks_ownership_sharing_and_actual_window_exit() {
+        let cwd = Path::new("/work");
+        let mut picked = Lane {
+            place: "Lobby.rbxl".into(),
+            lane: 0,
+            folder: cwd.into(),
+            studio: Studio::Shown,
+            syncs: false,
+            instead: None,
+            picked: true,
+            preview: None,
+            shared: 0,
+            held: false,
+            saved: None,
+            errors: Vec::new(),
+        };
+        let describe = |picked: &Lane| lane(cwd, Some(picked.clone()));
+        assert!(describe(&picked).contains("only detaches"));
+        picked.preview = Some(7);
+        assert!(describe(&picked).contains("Studio 7 is your preview"));
+        picked.held = true;
+        assert!(describe(&picked).contains("only detach"));
+        picked.studio = Studio::Closed;
+        picked.saved = Some("Window stays open. Another agent still uses this Studio.".into());
+        assert!(describe(&picked).starts_with("Window stays open"));
+        picked.saved = Some("Preview window closed. Studio 7 exited.".into());
+        assert!(describe(&picked).starts_with("Preview window closed"));
+        picked.picked = false;
+        picked.preview = None;
+        picked.saved = Some("Your project lane is closed.".into());
+        assert_eq!(describe(&picked), "Your project lane is closed.");
+        assert!(lane(cwd, None).starts_with("No active lane"));
+    }
+
     fn target(revision: u64, applied: &[Option<u64>]) -> TargetSync {
         TargetSync {
             target: "Lobby lane 1".into(),
@@ -1623,7 +1678,7 @@ mod tests {
              Differs from Studio, edits there held until resolved (key, kind, instance, file):\n    \
              3:x1 studioOnly ReplicatedStorage/Spare\n  \
              Last log: Revision 7: 0 removed, 1 added, 0 updated\n\
-             Open Studios (import and lane open studio take the number):\n  \
+             Connected Studios (import and lane open studio take the number):\n  \
              3 Lobby.rbxl\n  \
              4 Arena, for Arena, sync off"
         );

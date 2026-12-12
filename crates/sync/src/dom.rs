@@ -312,6 +312,17 @@ fn children_of(dom: &WeakDom, of: Ref) -> Vec<Ref> {
     dom.get_by_ref(of).map(|i| i.children().to_vec()).unwrap_or_default()
 }
 
+/// Find a service on the DataModel or add it to the generated place.
+pub(crate) fn service(dom: &mut WeakDom, class: &str) -> Ref {
+    let existing = dom
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .find(|r| dom.get_by_ref(*r).is_some_and(|instance| instance.class == class));
+    existing.unwrap_or_else(|| dom.insert(dom.root_ref(), InstanceBuilder::new(class).with_name(class)))
+}
+
 pub(crate) fn write(dom: &WeakDom, roots: &[Ref]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     rbx_binary::to_writer(&mut out, dom, roots).map_err(|e| format!("could not write the model: {e}"))?;
