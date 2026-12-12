@@ -5,7 +5,7 @@ use std::collections::hash_map::{Entry, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::{Input, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::{
@@ -773,6 +773,65 @@ fn shown_path(folder: Option<&std::path::Path>, path: &std::path::Path) -> Strin
     }
 }
 
+/// Skills and instruction files share the same reading and editing layout.
+pub fn document_bar(
+    list: Page,
+    title: impl Into<SharedString>,
+    open: impl IntoElement,
+    cx: &mut Context<Hangar>,
+) -> Div {
+    let crumb_label = if list == Page::GlobalSkills { "Global skills" } else { "Skills" };
+    bar()
+        .child(icon("book", 16., c().muted))
+        .child(crumb("crumb-skills", crumb_label).on_click(cx.listener(move |this, _, _, cx| this.go(list, cx))))
+        .child(crumb_sep())
+        .child(bar_title(title))
+        .child(div().flex_1())
+        .child(open)
+}
+
+pub fn document_panel() -> Div {
+    div()
+        .w(px(300.))
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .border_l_1()
+        .border_color(rgb(c().border))
+        .pl(px(24.))
+        .pr(px(16.))
+        .pt(px(24.))
+        .pb(px(16.))
+}
+
+pub fn document_header() -> Div {
+    flex_cell().h_full().flex().flex_col().pr(px(48.)).pt(px(28.)).pb(px(24.))
+}
+
+pub fn document_page(top: Div, header: Div, body: &Entity<TextareaState>, panel: Div) -> AnyElement {
+    let doc = header.child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider))).child(
+        div().flex_1().min_h_0().mx(px(-10.)).child(
+            Textarea::new(body)
+                .appearance(false)
+                .h(relative(1.))
+                .text_size(px(14.))
+                .line_height(px(24.))
+                .text_color(rgb(c().text)),
+        ),
+    );
+    page(
+        top,
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .pl(px(48.))
+            .child(div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(panel)),
+    )
+}
+
 /// One skill as a document beside its properties, like the agent page: the name as its title, the
 /// summary under it, and the instructions filling the page, every edit saved as it is typed. The
 /// panel says where it came from, its file and who has it.
@@ -781,29 +840,16 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let skill = &workspace.skills[index];
     // The crumb goes back to the list the skill sits on.
     let list = skills_page(skill.scope);
-    let crumb_label = if list == Page::GlobalSkills { "Global skills" } else { "Skills" };
     let open = |kind| button("open-skill", "Open file", kind, Some("file"));
     let open = match skills::path(workspace.folder.as_deref(), skill) {
         Some(path) => open(Tone::Secondary).on_click(move |_, _, cx| cx.open_with_system(&path)),
         None => open(Tone::Off).tip(tip("The file is written once the skill has a name")),
     };
-    let top = bar()
-        .child(icon("book", 16., c().muted))
-        .child(crumb("crumb-skills", crumb_label).on_click(cx.listener(move |this, _, _, cx| this.go(list, cx))))
-        .child(crumb_sep())
-        .child(bar_title(skill_name(skill)))
-        .child(div().flex_1())
-        .child(open);
+    let top = document_bar(list, skill_name(skill), open, cx);
     let Some(editor) = &view.skill_editor else {
         return page(top, div());
     };
-    let doc = flex_cell()
-        .h_full()
-        .flex()
-        .flex_col()
-        .pr(px(48.))
-        .pt(px(28.))
-        .pb(px(24.))
+    let doc = document_header()
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(
             Input::new(&editor.name).appearance(false).px_0().py_0().h(px(36.)).text_size(px(24.)).line_height(px(32.)),
         ))
@@ -817,25 +863,8 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                     .text_size(px(14.))
                     .line_height(px(22.)),
             ),
-        )
-        .child(div().h(px(1.)).my(px(16.)).bg(rgb(c().divider)))
-        .child(
-            div().flex_1().min_h_0().mx(px(-10.)).child(
-                Textarea::new(&editor.body)
-                    .appearance(false)
-                    .h(relative(1.))
-                    .text_size(px(14.))
-                    .line_height(px(24.))
-                    .text_color(rgb(c().text)),
-            ),
         );
-    column_stack()
-        .size_full()
-        .child(top)
-        .child(div().flex().flex_1().min_h_0().justify_center().pl(px(48.)).child(
-            div().flex().w_full().max_w(px(720. + 48. + 300.)).h_full().child(doc).child(skill_panel(view, index, cx)),
-        ))
-        .into_any_element()
+    document_page(top, doc, &editor.body, skill_panel(view, index, cx))
 }
 
 /// The skill page's properties: its GitHub source and update state, its file, size,
@@ -905,25 +934,13 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .child(flex_cell().font_weight(FontWeight::MEDIUM).child(users)),
         )
         .child(prop_row("Changes", saved));
-    div()
-        .w(px(300.))
-        .flex_shrink_0()
-        .h_full()
-        .flex()
-        .flex_col()
-        .border_l_1()
-        .border_color(rgb(c().border))
-        .pl(px(24.))
-        .pr(px(16.))
-        .pt(px(24.))
-        .pb(px(16.))
-        .child(props)
-        .child(div().flex_1())
-        .child(div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(
+    document_panel().child(props).child(div().flex_1()).child(
+        div().flex().mt(px(12.)).pt(px(16.)).border_t_1().border_color(rgb(c().divider)).child(
             button("delete-skill", "Delete skill", Tone::Danger, Some("trash")).on_click(
                 cx.listener(move |this, _, window, cx| this.confirm(Confirm::DeleteSkill(index), window, cx)),
             ),
-        ))
+        ),
+    )
 }
 
 /// Where writing the open skill's or instruction file's edits stands, for its panel's Changes row;

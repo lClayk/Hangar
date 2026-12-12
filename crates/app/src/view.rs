@@ -379,17 +379,9 @@ impl Hangar {
         Hangar {
             account,
             no_game: Workspace {
-                id: WorkspaceId(0),
-                name: "No game".into(),
-                experiences: Vec::new(),
-                folder: None,
-                icon: None,
-                group: None,
-                rules: Default::default(),
-                places: Vec::new(),
                 // The global skills, for their page while there is no game.
                 skills: hangar_core::skills::load(None),
-                agents: Vec::new(),
+                ..Workspace::new(WorkspaceId(0), "No game".into(), None, None)
             },
             link,
             studios: snapshot.studios,
