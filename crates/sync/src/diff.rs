@@ -473,7 +473,8 @@ fn diff_node<'a>(
     // A project can mount an rbxm directly. Its root is rebuilt even when its parsed children
     // are shared. Avoid indexing both copies of the entire model for an edit elsewhere.
     let same = |(a, b): (&Arc<Node>, &Arc<Node>)| Arc::ptr_eq(a, b);
-    let same_children = old.children.len() == new.children.len() && old.children.iter().zip(&new.children).all(same);
+    let same_children = old.children.shared_with(&new.children)
+        || (old.children.len() == new.children.len() && old.children.iter().zip(new.children.iter()).all(same));
     if same_children
         && new.file_index == Some(0)
         && old.file_index == Some(0)
@@ -524,7 +525,7 @@ fn diff_node<'a>(
         && old
             .children
             .iter()
-            .zip(&new.children)
+            .zip(new.children.iter())
             .all(|(a, b)| same((a, b)) || (a.name == b.name && a.class == b.class));
     let rebuilt = || (0..new.children.len()).filter(|&i| !same((&old.children[i], &new.children[i])));
     if aligned && rebuilt().nth(FEW).is_none() {
@@ -538,10 +539,10 @@ fn diff_node<'a>(
     }
     let old_ids = child_ids(id, &old.children);
     let new_ids = child_ids(id, &new.children);
-    let old_by_id: HashMap<&str, &Arc<Node>> = old_ids.iter().map(String::as_str).zip(&old.children).collect();
+    let old_by_id: HashMap<&str, &Arc<Node>> = old_ids.iter().map(String::as_str).zip(old.children.iter()).collect();
     let kept: HashSet<&str> = new_ids.iter().map(String::as_str).collect();
     patch.removed.extend(old_ids.iter().filter(|i| !kept.contains(i.as_str())).cloned());
-    for (child_id, child) in new_ids.iter().zip(&new.children) {
+    for (child_id, child) in new_ids.iter().zip(new.children.iter()) {
         match old_by_id.get(child_id.as_str()) {
             Some(before) if Arc::ptr_eq(before, child) => {}
             Some(before) => diff_node(before, child, child_id, patch, errors, refs),

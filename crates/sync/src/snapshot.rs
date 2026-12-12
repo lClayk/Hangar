@@ -47,7 +47,49 @@ pub(crate) struct Node {
     /// Made by its directory's init file (`owner`), so its meta file and children are that
     /// directory's.
     pub init: bool,
-    pub children: Vec<Arc<Node>>,
+    pub children: ChildList,
+}
+
+/// A project mounting a model directly rebuilds the model's root on every script save.
+/// Share its child list as well as the children themselves. Leaves need no allocation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChildList(Option<Arc<Vec<Arc<Node>>>>);
+
+impl std::ops::Deref for ChildList {
+    type Target = [Arc<Node>];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl FromIterator<Arc<Node>> for ChildList {
+    fn from_iter<I: IntoIterator<Item = Arc<Node>>>(iter: I) -> Self {
+        let children: Vec<_> = iter.into_iter().collect();
+        Self((!children.is_empty()).then(|| Arc::new(children)))
+    }
+}
+
+impl ChildList {
+    pub fn shared_with(&self, other: &Self) -> bool {
+        std::ptr::eq(&**self, &**other)
+    }
+
+    pub fn edit(&mut self) -> &mut Vec<Arc<Node>> {
+        Arc::make_mut(self.0.get_or_insert_default())
+    }
+
+    pub fn push(&mut self, child: Arc<Node>) {
+        self.edit().push(child);
+    }
+
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Arc<Node>> {
+        self.0.as_mut().map(|v| Arc::make_mut(v).iter_mut()).unwrap_or_default()
+    }
+
+    pub fn take(&mut self) -> Vec<Arc<Node>> {
+        self.0.take().map(Arc::unwrap_or_clone).unwrap_or_default()
+    }
 }
 
 impl Node {
@@ -117,8 +159,13 @@ impl Node {
             && self.owner == other.owner
             && self.init == other.init
             && self.reference_id() == other.reference_id()
-            && self.children.len() == other.children.len()
-            && self.children.iter().zip(&other.children).all(|(a, b)| Arc::ptr_eq(a, b) || a.same_layout(b))
+            && (self.children.shared_with(&other.children)
+                || (self.children.len() == other.children.len()
+                    && self
+                        .children
+                        .iter()
+                        .zip(other.children.iter())
+                        .all(|(a, b)| Arc::ptr_eq(a, b) || a.same_layout(b))))
     }
 
     /// Sets the owner of a freshly parsed subtree (its children are not shared yet).

@@ -57,6 +57,31 @@ fn open(dir: &Path) -> Tree {
 const UTIL: &str = "ReplicatedStorage/Shared/Util";
 
 #[test]
+fn wide_name_lookups_reject_duplicates_and_follow_layout_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Map.model.json");
+    write(
+        &dir.path().join("default.project.json"),
+        r#"{"name":"Game","tree":{"Map":{"$path":"Map.model.json"},"$className":"Folder"}}"#,
+    );
+    let save = |extra: &str| {
+        let mut children: Vec<_> =
+            (0..256).map(|i| serde_json::json!({"name":format!("Part{i}"),"className":"Part"})).collect();
+        children.push(serde_json::json!({"name":extra,"className":"Folder"}));
+        write(&file, &serde_json::json!({"className":"Model","children":children}).to_string());
+    };
+    save("Part255");
+    let mut tree = open(dir.path());
+    let path = |name: &str| ["Map".to_string(), name.to_string()];
+    assert_eq!(tree.owner_of_names(&path("Part255")), None);
+    assert_eq!(tree.owner_of_names(&path("Part10")), Some(file.as_path()));
+    save("Other");
+    tree.refresh(std::slice::from_ref(&file)).unwrap();
+    assert_eq!(tree.owner_of_names(&path("Part255")), Some(file.as_path()));
+    assert_eq!(tree.owner_of_names(&path("Other")), Some(file.as_path()));
+}
+
+#[test]
 fn editing_a_script_sends_its_source() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());

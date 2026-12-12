@@ -131,12 +131,17 @@ fn holds_a_deletion(entry: &Path) -> bool {
     changes.lines().any(|line| line.starts_with("deleted "))
 }
 
-/// The bytes of a file, or of a directory and everything in it.
-fn size(path: &Path) -> u64 {
-    match std::fs::read_dir(path) {
-        Ok(entries) => entries.flatten().map(|entry| size(&entry.path())).sum(),
-        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
-    }
+/// Directory entries already carry file sizes on Windows. Do not attempt to open every
+/// backed-up file as a directory, or follow a link out of the journal while counting.
+fn size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            Some(if metadata.is_dir() { size(&entry.path()) } else { metadata.len() })
+        })
+        .sum()
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {

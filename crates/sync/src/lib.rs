@@ -235,6 +235,11 @@ pub struct FileError {
 /// Each id's position (child indexes from the root) and its parent.
 type Index = HashMap<Id, (Vec<u32>, Option<Id>)>;
 
+/// Child positions by name under wide parents, keyed by the parent's position from the root.
+/// A duplicated name maps to None, even when the siblings have different classes.
+type Names = HashMap<Vec<usize>, HashMap<String, Option<usize>>>;
+const WIDE: usize = 32;
+
 /// A file [`Tree::build`] writes: a binary or XML place, or a binary or XML model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -283,6 +288,7 @@ pub struct Tree {
     index: OnceLock<Index>,
     /// Outermost instances for each file or directory, built only for selection by file.
     by_file: OnceLock<HashMap<PathBuf, Vec<Id>>>,
+    by_name: OnceLock<Names>,
     /// Big files writeback wrote last, by a hash of what it wrote: one rewritten again is not
     /// journaled again, so the journal keeps it as it was before writeback first wrote it.
     rewritten: HashMap<PathBuf, u64>,
@@ -319,6 +325,7 @@ impl Tree {
             compiled: None,
             index: OnceLock::new(),
             by_file: OnceLock::new(),
+            by_name: OnceLock::new(),
             rewritten: HashMap::new(),
             formers: VecDeque::new(),
             failed: None,
@@ -362,6 +369,7 @@ impl Tree {
                 self.layout_revision += 1;
                 self.index.take();
                 self.by_file.take();
+                self.by_name.take();
                 let mut ids = HashMap::new();
                 collect_reference_ids(new, &mut ids);
                 self.duplicate_ids = ids.into_iter().filter(|(_, owners)| owners.len() > 1).collect();
@@ -555,9 +563,23 @@ impl Tree {
     /// there (`mapped` in the bridge's `unsaved`).
     pub fn shape(&self) -> Value {
         fn of(node: &Node) -> Value {
-            json!([node.name, node.class, node.children.iter().map(|child| of(child)).collect::<Vec<_>>()])
+            let children = node.children.iter().map(|child| of(child)).collect();
+            Value::Array(vec![json!(node.name), json!(node.class), Value::Array(children)])
         }
         Value::Array(self.root.children.iter().map(|child| of(child)).collect())
+    }
+
+    /// Visit ids in parent-first order without materializing a hydrate or hashing properties.
+    /// The root's parent is the empty string.
+    pub fn visit_ids(&self, mut visit: impl FnMut(&str, &str)) {
+        fn walk(node: &Node, id: &str, visit: &mut impl FnMut(&str, &str)) {
+            for (child, child_id) in node.children.iter().zip(diff::child_ids(id, &node.children)) {
+                visit(&child_id, id);
+                walk(child, &child_id, visit);
+            }
+        }
+        visit(diff::ROOT_ID, "");
+        walk(&self.root, diff::ROOT_ID, &mut visit);
     }
 
     /// Files that failed to load, and problems in project and meta files.
@@ -600,13 +622,39 @@ impl Tree {
     /// tool syncs, whose instances carry no Hangar id. None where a name is shared by siblings, so
     /// it never names the wrong one.
     pub fn owner_of_names(&self, names: &[String]) -> Option<&Path> {
+        fn index(node: &Node, at: &mut Vec<usize>, out: &mut Names) {
+            if node.children.len() >= WIDE {
+                let names = out.entry(at.clone()).or_default();
+                for (i, child) in node.children.iter().enumerate() {
+                    names.entry(child.name.clone()).and_modify(|n| *n = None).or_insert(Some(i));
+                }
+            }
+            for (i, child) in node.children.iter().enumerate().filter(|(_, c)| !c.children.is_empty()) {
+                at.push(i);
+                index(child, at, out);
+                at.pop();
+            }
+        }
+        let mut at = Vec::with_capacity(names.len());
         let mut node = &self.root;
         for name in names {
-            let mut found = node.children.iter().filter(|child| child.name == *name);
-            node = found.next()?.as_ref();
-            if found.next().is_some() {
-                return None;
-            }
+            let i = if node.children.len() >= WIDE {
+                let lookup = self.by_name.get_or_init(|| {
+                    let mut lookup = Names::new();
+                    index(&self.root, &mut Vec::new(), &mut lookup);
+                    lookup
+                });
+                lookup.get(&at)?.get(name).copied().flatten()?
+            } else {
+                let mut found = node.children.iter().enumerate().filter(|(_, child)| child.name == *name);
+                let (i, _) = found.next()?;
+                if found.next().is_some() {
+                    return None;
+                }
+                i
+            };
+            at.push(i);
+            node = &node.children[i];
         }
         node.owner.as_deref()
     }
@@ -762,4 +810,39 @@ pub fn script_model(script: Script, children: &[Script]) -> Vec<u8> {
     let mut root = node(script);
     root.children = children.iter().map(|child| Arc::new(node(*child))).collect();
     dom::model(&root, None, true).expect("scripts always serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_save_reuses_a_direct_model_mount_until_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("default.project.json");
+        let script = dir.path().join("Code.luau");
+        std::fs::write(
+            &project,
+            r#"{"name":"Game","tree":{"$className":"Folder",
+            "Map":{"$path":"Map.model.json"},"Code":{"$path":"Code.luau"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Map.model.json"),
+            r#"{"className":"Model","children":[{"name":"Door","className":"Part"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&script, "return 1").unwrap();
+        let mut tree = Tree::open(&project).unwrap();
+        let model = |tree: &Tree| tree.root.children.iter().find(|c| c.name == "Map").unwrap().clone();
+        let original = model(&tree);
+        std::fs::write(&script, "return 2").unwrap();
+        assert_eq!(tree.refresh(&[script]).unwrap().updated.len(), 1);
+        let mut edited = model(&tree);
+        assert!(original.children.shared_with(&edited.children));
+        let children = Arc::make_mut(&mut edited).children.edit();
+        Arc::make_mut(&mut children[0]).name = "Gate".into();
+        assert_eq!(model(&tree).children[0].name, "Door");
+        assert_eq!(edited.children[0].name, "Gate");
+    }
 }

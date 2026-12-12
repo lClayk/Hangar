@@ -93,6 +93,23 @@ fn a_file_that_allows_writes_but_denies_reads_is_left_alone() {
 }
 
 #[test]
+fn a_save_still_in_the_watch_queue_wins_over_stale_studio_source() {
+    let dir = common::scratch("place");
+    let mut tree = open(dir.path());
+    let util = id(&tree, UTIL);
+    let path = dir.path().join("src/shared/Util.luau");
+    let saved = "return 99\r\n";
+    std::fs::write(&path, saved).unwrap();
+    let edit = Change::Source { id: util.clone(), source: "return 'stale'".into() };
+    let done = tree.write_back(&[edit], None, &|_| panic!("must not suppress the pending save"));
+    assert_eq!(done.unwritten, [0]);
+    assert!(done.studio_only.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    tree.refresh(&[path]).unwrap();
+    assert_eq!(tree.source(&util), Some("return 99\n"));
+}
+
+#[test]
 fn a_script_edit_rewrites_its_file_and_journals_the_old_one() {
     let dir = common::scratch("place");
     let mut tree = open(dir.path());
