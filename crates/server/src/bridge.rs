@@ -20,13 +20,13 @@
 //! - GET  /keep-cursor  whether the playtest asking keeps the user's cursor (see `Host::keep_cursor`), for
 //!   bridges before WAKE_BRIDGE; a newer playtest server reads it from its poll answers
 
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::panic::{self, AssertUnwindSafe};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use hangar_control::http::{self, Endpoint, Request};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,8 +50,6 @@ const MAX_CONNECTIONS: usize = 256;
 /// How long a request may take to arrive, head and body: a connection that stalls (half-open, or
 /// a body that never comes) is answered 408 then, so it never holds its thread for good.
 const READ_LIMIT: Duration = Duration::from_secs(30);
-const WRITE_LIMIT: Duration = Duration::from_secs(30);
-const MAX_HEAD: usize = 16 * 1024;
 /// The most of a refused body read and thrown away, so its client still reads the refusal.
 const MAX_DRAINED: u64 = 4 * MAX_CHANGES_BODY as u64;
 
@@ -342,23 +340,6 @@ impl Drop for BridgePort {
     }
 }
 
-/// One of the MAX_CONNECTIONS a connection holds, given back when dropped, however its thread ends.
-struct Slot(Arc<AtomicUsize>);
-
-impl Slot {
-    /// A slot, or None while all MAX_CONNECTIONS are taken.
-    fn take(live: &Arc<AtomicUsize>) -> Option<Slot> {
-        let slot = Slot(Arc::clone(live));
-        (live.fetch_add(1, Ordering::SeqCst) < MAX_CONNECTIONS).then_some(slot)
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// Serve the bridges on 127.0.0.1:`port`. Fails when another program holds the port.
 pub(crate) fn serve(engine: Arc<Server>, port: u16) -> io::Result<BridgePort> {
     serve_within(engine, port, READ_LIMIT)
@@ -370,80 +351,11 @@ fn serve_within(engine: Arc<Server>, port: u16, read_limit: Duration) -> io::Res
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
     let closed = Arc::new(AtomicBool::new(false));
-    let (stop, live) = (Arc::clone(&closed), Arc::new(AtomicUsize::new(0)));
-    thread::Builder::new().name("bridge port".into()).spawn(move || {
-        for stream in listener.incoming() {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(stream) = stream else {
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            };
-            let Some(slot) = Slot::take(&live) else {
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                reply(&stream, 503, &json!({ "error": "Hangar is answering too many requests; try again" }));
-                continue;
-            };
-            let engine = Arc::clone(&engine);
-            let _ = thread::Builder::new().name("bridge".into()).spawn(move || {
-                let _slot = slot;
-                serve_request(&engine, port, &stream, Instant::now() + read_limit);
-            });
-        }
+    let endpoint = Endpoint::Studio { body_limit, max_drained: MAX_DRAINED };
+    http::serve(listener, closed.clone(), endpoint, MAX_CONNECTIONS, read_limit, move |request, stream| {
+        route(&engine, port, request, stream).unwrap_or_else(|error| (400, json!({ "error": error })))
     })?;
     Ok(BridgePort { port, closed })
-}
-
-/// A request as read off its connection.
-struct Request {
-    post: bool,
-    path: String,
-    headers: Vec<(String, String)>,
-    /// Its Content-Length, when it gave one.
-    length: Option<usize>,
-    body: Vec<u8>,
-    /// The client's address, for `Connection`.
-    peer: Option<SocketAddr>,
-}
-
-impl Request {
-    /// Header `name`'s value, the name matched ignoring case.
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
-    }
-}
-
-/// A request refused before its route ran: its status, why, and the bytes of its body still to
-/// come, read and thrown away after the answer so the client reads it.
-struct Refused {
-    status: u16,
-    error: String,
-    unread: u64,
-}
-
-impl Refused {
-    fn new(status: u16, error: &str) -> Refused {
-        Refused { status, error: error.into(), unread: 0 }
-    }
-}
-
-/// Reads one request off `stream` by `deadline`, answers it, and closes the connection.
-fn serve_request(engine: &Arc<Server>, port: u16, stream: &TcpStream, deadline: Instant) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(WRITE_LIMIT));
-    match read_request(stream, deadline) {
-        Ok(request) => {
-            // A panicking handler fails its request, not the port.
-            let answered = panic::catch_unwind(AssertUnwindSafe(|| route(engine, port, &request, stream)));
-            let (status, body) = answered.unwrap_or_else(|_| (500, json!({ "error": "Internal error" })));
-            reply(stream, status, &body);
-        }
-        Err(refused) => {
-            reply(stream, refused.status, &json!({ "error": refused.error }));
-            drain(stream, refused.unread.min(MAX_DRAINED), deadline);
-        }
-    }
 }
 
 /// The most a route's body may hold.
@@ -451,91 +363,6 @@ fn body_limit(route: &str) -> usize {
     match route {
         "changes" | "upload" | "removed" | "bridge" => MAX_CHANGES_BODY,
         _ => MAX_BODY,
-    }
-}
-
-/// Reads one request off `stream` by `deadline`: its head, then a body of its Content-Length, at
-/// most what its route takes (see `body_limit`), refused 413 before any of it is read.
-fn read_request(mut stream: &TcpStream, deadline: Instant) -> Result<Request, Refused> {
-    let mut data = Vec::new();
-    let mut chunk = vec![0; 16 * 1024];
-    let end = loop {
-        if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end;
-        }
-        if data.len() > MAX_HEAD {
-            return Err(Refused::new(431, "Request head is too large"));
-        }
-        let read = read_by(stream, &mut chunk, deadline)?;
-        data.extend_from_slice(&chunk[..read]);
-    };
-    let head = String::from_utf8_lossy(&data[..end]).into_owned();
-    let mut lines = head.split("\r\n");
-    let mut start = lines.next().unwrap_or_default().split(' ');
-    let (method, target) = (start.next().unwrap_or_default(), start.next().unwrap_or_default());
-    let headers = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-        .collect();
-    let peer = stream.peer_addr().ok();
-    let path = request_path(target).to_string();
-    let mut request = Request { post: method == "POST", path, headers, length: None, body: Vec::new(), peer };
-    if request.header("Transfer-Encoding").is_some() {
-        return Err(Refused::new(411, "Send the body with a Content-Length"));
-    }
-    let length = match request.header("Content-Length") {
-        Some(length) => length.parse::<u64>().map_err(|_| Refused::new(400, "Invalid Content-Length"))?,
-        None => 0,
-    };
-    let route = request.path.trim_matches('/').split('/').next().unwrap_or_default();
-    let Some(length) = usize::try_from(length).ok().filter(|length| *length <= body_limit(route)) else {
-        let mut refused = Refused::new(413, "Request body is too large");
-        refused.unread = length.saturating_sub((data.len() - end - 4) as u64);
-        return Err(refused);
-    };
-    request.length = request.header("Content-Length").map(|_| length);
-    let mut body = data.split_off(end + 4);
-    if body.len() < length && request.header("Expect").is_some_and(|e| e.eq_ignore_ascii_case("100-continue")) {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-    }
-    while body.len() < length {
-        let read = read_by(stream, &mut chunk, deadline)?;
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(length);
-    request.body = body;
-    Ok(request)
-}
-
-/// One read from `stream` that gives up at `deadline`. The client hanging up mid-request is an
-/// error too.
-fn read_by(mut stream: &TcpStream, buffer: &mut [u8], deadline: Instant) -> Result<usize, Refused> {
-    let too_slow = || Refused::new(408, "The request took too long to arrive");
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(too_slow());
-    }
-    stream.set_read_timeout(Some(left)).map_err(|error| Refused::new(400, &error.to_string()))?;
-    match stream.read(buffer) {
-        Ok(0) => Err(Refused::new(400, "The connection closed mid-request")),
-        Ok(read) => Ok(read),
-        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Err(too_slow()),
-        Err(error) => Err(Refused::new(400, &error.to_string())),
-    }
-}
-
-/// Reads and throws away up to `left` bytes of a refused body, by `deadline`.
-fn drain(mut stream: &TcpStream, mut left: u64, deadline: Instant) {
-    let mut chunk = vec![0; 64 * 1024];
-    while left > 0 {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
-            return;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(read) => left = left.saturating_sub(read as u64),
-        }
     }
 }
 
@@ -553,53 +380,36 @@ fn closed(stream: &TcpStream) -> bool {
     closed
 }
 
-fn route(engine: &Arc<Server>, port: u16, request: &Request, stream: &TcpStream) -> (u16, Value) {
+fn route(engine: &Arc<Server>, port: u16, request: &Request, stream: &TcpStream) -> Result<(u16, Value), String> {
     // Browsers send an Origin; a web page must not reach Studio through here.
     if request.header("Origin").is_some() {
-        return (404, json!({}));
+        return Ok((404, json!({})));
     }
     let post = request.post;
     let url = request.path.trim_matches('/');
     let (route, rest) = url.split_once('/').unwrap_or((url, ""));
     let id = rest.bytes().all(|b| b.is_ascii_digit()).then(|| rest.parse::<u64>().ok()).flatten();
-    let connection: Option<Connection> = request.peer.map(|client| (client.port(), port));
-    let bad = |error: String| (400, json!({ "error": error }));
-    match (post, route, id) {
-        (true, "changes", Some(id)) => match parse::<Changes>(request) {
-            Ok(changes) => (200, engine.studio_changes(id, changes)),
-            Err(error) => bad(error),
-        },
-        (true, "upload", Some(id)) => match parse::<Value>(request) {
-            Ok(upload) => {
-                engine.upload(id, upload);
-                (200, json!({}))
-            }
-            Err(error) => bad(error),
-        },
-        (true, "removed", Some(id)) => match parse::<Removed>(request) {
-            Ok(removed) => {
-                engine.host().rojo_removed(id, removed);
-                (200, json!({}))
-            }
-            Err(error) => bad(error),
-        },
-        (true, "selection", Some(id)) => match parse::<Selection>(request) {
-            Ok(selection) => {
-                engine.report_selection(id, selection);
-                (200, json!({}))
-            }
-            Err(error) => bad(error),
-        },
-        (true, "bridge", Some(id)) => match parse::<Poll>(request) {
-            Ok(poll) => (200, engine.poll_bridge_while(id, poll, connection, &|| closed(stream))),
-            Err(error) => bad(error),
-        },
-        (true, "resolve", Some(id)) => match parse::<Resolve>(request) {
-            Ok(resolve) => match engine.resolve_bridge(id, resolve.keep) {
-                Ok(message) => (200, json!({ "ok": true, "message": message })),
-                Err(error) => (200, json!({ "ok": false, "message": error })),
-            },
-            Err(error) => bad(error),
+    let connection: Option<Connection> = stream.peer_addr().ok().map(|client| (client.port(), port));
+    Ok(match (post, route, id) {
+        (true, "changes", Some(id)) => (200, engine.studio_changes(id, parse(request)?)),
+        (true, "upload", Some(id)) => {
+            engine.upload(id, parse(request)?);
+            (200, json!({}))
+        }
+        (true, "removed", Some(id)) => {
+            engine.host().rojo_removed(id, parse(request)?);
+            (200, json!({}))
+        }
+        (true, "selection", Some(id)) => {
+            engine.report_selection(id, parse(request)?);
+            (200, json!({}))
+        }
+        (true, "bridge", Some(id)) => {
+            (200, engine.poll_bridge_while(id, parse(request)?, connection, &|| closed(stream)))
+        }
+        (true, "resolve", Some(id)) => match engine.resolve_bridge(id, parse::<Resolve>(request)?.keep) {
+            Ok(message) => (200, json!({ "ok": true, "message": message })),
+            Err(error) => (200, json!({ "ok": false, "message": error })),
         },
         (true, "disconnect", Some(id)) => {
             engine.disconnect(id);
@@ -609,15 +419,14 @@ fn route(engine: &Arc<Server>, port: u16, request: &Request, stream: &TcpStream)
             engine.wake(id);
             (200, json!({}))
         }
-        (true, "open", Some(id)) => match parse::<OpenScript>(request) {
-            Ok(open) if engine.open_script(id, &open.id) => (200, json!({})),
-            Ok(_) => (404, json!({})),
-            Err(error) => bad(error),
-        },
-        (true, "activate", None) if rest.is_empty() => match parse::<Activate>(request) {
-            Ok(activate) => (200, json!({ "ok": engine.host().activate(&activate.token) })),
-            Err(error) => bad(error),
-        },
+        (true, "open", Some(id)) => {
+            let opened = engine.open_script(id, &parse::<OpenScript>(request)?.id);
+            (if opened { 200 } else { 404 }, json!({}))
+        }
+        (true, "activate", None) if rest.is_empty() => {
+            let token = parse::<Activate>(request)?.token;
+            (200, json!({ "ok": engine.host().activate(&token) }))
+        }
         // A playtest copies its place, so nothing in it says whether its Edit Studio is connected:
         // an Edit bridge of the same place (any unpublished one for an unpublished place) is.
         (true, "serves", None) if rest.is_empty() => {
@@ -629,18 +438,15 @@ fn route(engine: &Arc<Server>, port: u16, request: &Request, stream: &TcpStream)
             };
             (200, json!({ "serves": serves }))
         }
-        (true, "output", None) if rest.is_empty() => match parse::<OutputBatch>(request) {
-            Ok(batch) => {
-                engine.report_output(batch, connection);
-                (200, json!({}))
-            }
-            Err(error) => bad(error),
-        },
+        (true, "output", None) if rest.is_empty() => {
+            engine.report_output(parse(request)?, connection);
+            (200, json!({}))
+        }
         (false, "keep-cursor", None) if rest.is_empty() => {
             (200, json!({ "keep": engine.host().keep_cursor(connection) }))
         }
         _ => (404, json!({})),
-    }
+    })
 }
 
 /// The request's JSON body as `T` (its size was checked as it was read, see `body_limit`).
@@ -651,41 +457,11 @@ fn parse<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, String>
     serde_json::from_slice(&request.body).map_err(|e| e.to_string())
 }
 
-/// Sends the whole reply in one write (split writes stall on Nagle plus delayed ACKs), then ends
-/// the connection's sending side.
-fn reply(mut stream: &TcpStream, status: u16, body: &Value) {
-    let data = body.to_string();
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        data.len()
-    );
-    let _ = stream.write_all((head + &data).as_bytes()).and_then(|()| stream.flush());
-    let _ = stream.shutdown(Shutdown::Write);
-}
-
-/// A request's path; HTTP/1.1 servers must also accept the absolute form a client may send.
-fn request_path(target: &str) -> &str {
-    match target.split_once("://") {
-        Some((_, rest)) if !target.starts_with('/') => rest.find('/').map_or("", |slash| &rest[slash..]),
-        _ => target,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::time::Instant;
 
     /// Sends `request` raw to the port and reads the reply's status line.
     fn status_of(port: u16, request: &[u8]) -> String {
@@ -710,6 +486,22 @@ mod tests {
         fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> crate::engine::Route {
             crate::engine::Route::default()
         }
+    }
+
+    #[test]
+    fn studio_accepts_absolute_targets_but_never_a_browser_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Server::new(dir.path().to_path_buf(), Nobody);
+        let port = serve_within(engine, 0, READ_LIMIT).unwrap();
+        let get = |extra| {
+            status_of(port.port, format!("GET http://localhost/keep-cursor HTTP/1.1\r\n{extra}\r\n").as_bytes())
+        };
+        assert_eq!(get(""), "HTTP/1.1 200 OK");
+        assert_eq!(get("Origin: https://example.com\r\n"), "HTTP/1.1 404 Not Found");
+        assert_eq!(
+            status_of(port.port, b"POST /output HTTP/1.1\r\nContent-Length: 1\r\n\r\n{"),
+            "HTTP/1.1 400 Bad Request"
+        );
     }
 
     #[test]

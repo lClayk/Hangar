@@ -16,6 +16,7 @@
 mod client;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub mod http;
 pub mod protocol;
 mod server;
 

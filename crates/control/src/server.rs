@@ -2,18 +2,17 @@
 //! HTTP/1.1 `Client` does: one `POST /call` with a Content-Length body per connection, answered,
 //! then closed.
 
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::panic::{self, AssertUnwindSafe};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::http::{self, Endpoint, Request};
 use crate::protocol::{self, ActionReply, ApprovalId, Call, Handler, ImportFolder, Register, SessionId, WaitApproval};
 use crate::{ControlError, bridge_control_path, control_path};
 
@@ -29,11 +28,6 @@ pub const WAIT: Duration = Duration::from_secs(45);
 const MAX_CONNECTIONS: usize = 128;
 /// How long a caller has to send its whole request, so one that stalls lets go of its connection.
 const READ_LIMIT: Duration = Duration::from_secs(10);
-/// How long a reply may take to send, so a caller that stops reading lets go of its connection.
-const WRITE_LIMIT: Duration = Duration::from_secs(30);
-/// The largest request head: the request line and headers.
-const MAX_HEAD: usize = 16 * 1024;
-
 /// Wakes held approval waits. The host makes one, gives a clone to its handler state, and calls
 /// `notify` after the user decides an approval, an allowed action finishes, or a session ends.
 #[derive(Clone, Default)]
@@ -111,33 +105,13 @@ impl ControlServer {
         write_control_file(&path, port, &token, bridge)?;
         let route = Arc::new(Route { handler, notifier, token: token.clone(), wait });
         let closed = Arc::new(AtomicBool::new(false));
-        // A thread per call: held approval waits and slow calls (opening Studio, a playtest, an
-        // Open Cloud action) never keep quick ones such as register waiting. Callers are local
-        // agents with the token, a handful at a time, so MAX_CONNECTIONS bounds the threads.
-        let (stop, live) = (closed.clone(), Arc::new(AtomicUsize::new(0)));
-        let accept = thread::Builder::new().name("control".into()).spawn(move || {
-            for stream in listener.incoming() {
-                if stop.load(Ordering::SeqCst) {
-                    break;
+        let accept =
+            http::serve(listener, closed.clone(), Endpoint::Control, MAX_CONNECTIONS, READ_LIMIT, move |request, _| {
+                match route.answer(request) {
+                    Ok(body) => (200, body),
+                    Err(error) => (error.status, json!({ "error": error.message })),
                 }
-                let Ok(stream) = stream else {
-                    // Out of sockets for a moment: wait instead of spinning.
-                    thread::sleep(Duration::from_millis(50));
-                    continue;
-                };
-                let Some(slot) = Slot::take(&live) else {
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                    reply(&stream, 503, &json!({ "error": "Hangar is answering too many calls; try again" }));
-                    continue;
-                };
-                let route = route.clone();
-                // Not spawned (out of threads), the call's connection and slot are dropped.
-                let _ = thread::Builder::new().name("control call".into()).spawn(move || {
-                    let _slot = slot;
-                    serve_call(stream, &route);
-                });
-            }
-        });
+            });
         if let Err(error) = accept {
             let _ = std::fs::remove_file(&path);
             return Err(error);
@@ -193,7 +167,7 @@ impl Route {
         if !same_bytes(supplied.strip_prefix("Bearer ").unwrap_or(supplied).as_bytes(), self.token.as_bytes()) {
             return Err(ControlError::new("Missing or invalid token", 401));
         }
-        if request.method != "POST" || request.path != "/call" {
+        if !request.post || request.path != "/call" {
             return Err(ControlError::new("Unknown route", 404));
         }
         let envelope: Envelope =
@@ -233,141 +207,6 @@ impl Route {
     }
 }
 
-/// One of the MAX_CONNECTIONS a call's connection holds, given back when dropped, however its
-/// thread ends.
-struct Slot(Arc<AtomicUsize>);
-
-impl Slot {
-    /// A slot, or None while all MAX_CONNECTIONS are taken.
-    fn take(live: &Arc<AtomicUsize>) -> Option<Slot> {
-        let slot = Slot(live.clone());
-        (live.fetch_add(1, Ordering::SeqCst) < MAX_CONNECTIONS).then_some(slot)
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// A call as read off its connection.
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Request {
-    /// Header `name`'s value, the name matched ignoring case.
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(field, _)| field.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
-    }
-}
-
-/// Reads one call off `stream`, answers it, and closes the connection.
-fn serve_call(stream: TcpStream, route: &Route) {
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(WRITE_LIMIT));
-    let answered = read_request(&stream, Instant::now() + READ_LIMIT).and_then(|request| {
-        // A panicking handler fails its call, not the server.
-        panic::catch_unwind(AssertUnwindSafe(|| route.answer(&request)))
-            .unwrap_or_else(|_| Err(ControlError::new("Internal error", 500)))
-    });
-    match answered {
-        Ok(body) => reply(&stream, 200, &body),
-        Err(error) => reply(&stream, error.status, &json!({ "error": error.message })),
-    }
-}
-
-/// Reads one request off `stream` by `deadline`: its head, then a body of its Content-Length. A
-/// Content-Length past MAX_BODY is refused before any of the body is read.
-fn read_request(stream: &TcpStream, deadline: Instant) -> Result<Request, ControlError> {
-    let mut data: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 16 * 1024];
-    let end = loop {
-        if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end;
-        }
-        if data.len() > MAX_HEAD {
-            return Err(ControlError::new("Request head is too large", 431));
-        }
-        let read = read_by(stream, &mut chunk, deadline)?;
-        data.extend_from_slice(&chunk[..read]);
-    };
-    let head = String::from_utf8_lossy(&data[..end]).into_owned();
-    let mut lines = head.split("\r\n");
-    let mut start = lines.next().unwrap_or_default().split(' ');
-    let (method, path) = (start.next().unwrap_or_default().to_string(), start.next().unwrap_or_default().to_string());
-    let headers = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-        .collect();
-    let mut request = Request { method, path, headers, body: Vec::new() };
-    if request.header("Transfer-Encoding").is_some() {
-        return Err(ControlError::new("Send the body with a Content-Length", 411));
-    }
-    let length = match request.header("Content-Length") {
-        Some(length) => length.parse::<u64>().map_err(|_| ControlError::bad("Invalid Content-Length"))?,
-        None => 0,
-    };
-    let length = usize::try_from(length).ok().filter(|length| *length <= MAX_BODY);
-    let length = length.ok_or_else(|| ControlError::new("Request body is too large", 413))?;
-    let mut body = data.split_off(end + 4);
-    while body.len() < length {
-        let read = read_by(stream, &mut chunk, deadline)?;
-        body.extend_from_slice(&chunk[..read]);
-    }
-    body.truncate(length);
-    request.body = body;
-    Ok(request)
-}
-
-/// One read from `stream` that gives up at `deadline`. The caller hanging up mid-request is an
-/// error too.
-fn read_by(mut stream: &TcpStream, buffer: &mut [u8], deadline: Instant) -> Result<usize, ControlError> {
-    let too_slow = || ControlError::new("The request took too long to arrive", 408);
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(too_slow());
-    }
-    stream.set_read_timeout(Some(left)).map_err(|error| ControlError::bad(error.to_string()))?;
-    match stream.read(buffer) {
-        Ok(0) => Err(ControlError::bad("The connection closed mid-request")),
-        Ok(read) => Ok(read),
-        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Err(too_slow()),
-        Err(error) => Err(ControlError::bad(error.to_string())),
-    }
-}
-
-/// Sends the whole reply in one write (split writes stall on Nagle plus delayed ACKs), then ends
-/// the connection's sending side.
-fn reply(mut stream: &TcpStream, status: u16, body: &Value) {
-    let data = body.to_string();
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        410 => "Gone",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        data.len()
-    );
-    let _ = stream.write_all((head + &data).as_bytes()).and_then(|()| stream.flush());
-    let _ = stream.shutdown(Shutdown::Write);
-}
-
 /// Compares without stopping at the first difference, so timing does not reveal the token.
 fn same_bytes(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |difference, (x, y)| difference | (x ^ y)) == 0
@@ -395,6 +234,8 @@ mod tests {
     use super::*;
     use crate::fake::Fake;
     use crate::{Client, ClientError, ClientInfo, Env};
+    use std::io::{Read, Write};
+    use std::thread;
 
     fn register() -> Register {
         Register {
@@ -456,6 +297,12 @@ mod tests {
             let _ = stream.read_to_string(&mut reply);
             reply.split(' ').nth(1).unwrap_or_default().to_string()
         };
+
+        // The control API only accepts the exact /call path, even with a valid token.
+        let mut absolute = connect();
+        write!(absolute, "POST http://localhost/call HTTP/1.1\r\nAuthorization: Bearer {}\r\n\r\n", server.token)
+            .unwrap();
+        assert_eq!(status(absolute), "404");
 
         // Answered without waiting for a body that never comes.
         let mut huge = connect();
