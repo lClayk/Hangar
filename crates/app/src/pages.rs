@@ -1710,24 +1710,34 @@ pub fn sharing(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 3] {
 
 fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyElement {
     let s = &view.settings;
+    // Bind both the displayed value and the setter to the same field. Inverted switches
+    // use toggle directly so the sign change stays visible.
+    macro_rules! row {
+        ($control:ident, $id:literal, $($field:ident).+, $label:literal, $hint:expr $(,)?) => {
+            setting($label, $hint, $control(view, $id, s.$($field).+, |s, value| s.$($field).+ = value, cx))
+                .into_any_element()
+        };
+    }
     // The top bar names the section, so each starts at its first group.
     let mut page = column();
     match section {
         Section::Appearance => {
             // The sidebar's settings come first; the themes follow, a long run of tiles.
             page = page.child(h2("Sidebar").mt_0()).child(card([
-                setting(
+                row!(
+                    choice,
+                    "switcher",
+                    switcher,
                     "Switch between",
                     Some("Games shows one game at a time. Workspaces shows a group of games together."),
-                    choice(view, "switcher", s.switcher, |s, v| s.switcher = v, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "hide-finished",
+                    hide_finished,
                     "Hide finished agents",
                     Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
-                    toggle(view, "hide-finished", s.hide_finished, |s, on| s.hide_finished = on, cx),
-                )
-                .into_any_element(),
+                ),
             ]));
             page = page.children(appearance::themes(view, cx));
         }
@@ -1741,34 +1751,24 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .child(h2("Studio"))
                 .child(card(
                     [
-                        setting(
-                            "New Studio windows",
+                        row!(
+                            choice, "new-studios", new_studios, "New Studio windows",
                             Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
-                            choice(view, "new-studios", s.new_studios, |s, v| s.new_studios = v, cx),
-                        )
-                        .into_any_element(),
-                        setting(
-                            "Close an idle Studio after",
+                        ),
+                        row!(
+                            choice, "idle-close", idle_close, "Close an idle Studio after",
                             Some("Once no agent has used it for this long."),
-                            choice(view, "idle-close", s.idle_close, |s, v| s.idle_close = v, cx),
-                        )
-                        .into_any_element(),
-                        setting(
-                            "Keep your cursor",
-                            Some(
-                                "Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
-                             one too, and with Agent turn it off.",
-                            ),
-                            choice(view, "keep-cursor", s.keep_cursor, |s, v| s.keep_cursor = v, cx),
-                        )
-                        .into_any_element(),
+                        ),
+                        row!(
+                            choice, "keep-cursor", keep_cursor, "Keep your cursor",
+                            Some("Playtests in a hidden Studio leave your mouse alone. Agents can ask for it in a shown \
+                                  one too, and with Agent turn it off."),
+                        ),
                         editor_row(view, cx).into_any_element(),
-                        setting(
-                            "Open synced scripts in your editor",
+                        row!(
+                            toggle, "open-scripts", open_scripts, "Open synced scripts in your editor",
                             Some("A script Hangar syncs from a file opens there when you open it in Studio."),
-                            toggle(view, "open-scripts", s.open_scripts, |s, on| s.open_scripts = on, cx),
-                        )
-                        .into_any_element(),
+                        ),
                     ]
                     .into_iter()
                     // Muting is Windows only.
@@ -1783,24 +1783,14 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 ))
                 .child(h2("Approvals"))
                 .child(card([
-                    setting(
-                        "When nobody answers",
+                    row!(
+                        choice, "unanswered", unanswered, "When nobody answers",
                         Some("An agent still waiting is denied after this long. One no agent waits on stays open."),
-                        choice(view, "unanswered", s.unanswered, |s, v| s.unanswered = v, cx),
-                    )
-                    .into_any_element(),
-                    setting(
-                        "Refuse changed uploads",
+                    ),
+                    row!(
+                        toggle, "refuse-changed-uploads", refuse_changed_uploads, "Refuse changed uploads",
                         Some("Allow is off for a file changed after the agent asked to upload it. Off: the Inbox says so."),
-                        toggle(
-                            view,
-                            "refuse-changed-uploads",
-                            s.refuse_changed_uploads,
-                            |s, on| s.refuse_changed_uploads = on,
-                            cx,
-                        ),
-                    )
-                    .into_any_element(),
+                    ),
                     setting(
                         "Approve place changes",
                         Some("An agent adding a place or linking its IDs waits in the Inbox. Off: it applies at once."),
@@ -1823,64 +1813,52 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 .into_any_element()]));
         }
         Section::Places => {
-            let new = &s.new_places;
             page = page.child(h2("New places").mt_0()).child(card([
-                setting(
+                row!(
+                    choice,
+                    "new-sync",
+                    new_places.sync,
                     "Sync with",
                     Some("Add place suggests the tool a folder's toolchain file lists."),
-                    choice(view, "new-sync", new.sync, |s, v| s.new_places.sync = v, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "new-two-way",
+                    new_places.two_way,
                     "Two-way sync",
                     Some("Edits made in Studio are written back to the files."),
-                    toggle(view, "new-two-way", new.two_way, |s, on| s.new_places.two_way = on, cx),
-                )
-                .into_any_element(),
-                setting(
+                ),
+                row!(
+                    toggle,
+                    "new-protected",
+                    new_places.protected,
                     "Protect live places",
                     Some("Files never reach a live place's Studio until you turn Protected off in its menu."),
-                    toggle(view, "new-protected", new.protected, |s, on| s.new_places.protected = on, cx),
-                )
-                .into_any_element(),
+                ),
             ]));
-            page = page.child(h2("Advanced")).child(card([setting(
+            page = page.child(h2("Advanced")).child(card([row!(
+                toggle,
+                "playtest-sync",
+                playtest_sync,
                 "Playtest sync",
                 Some(
                     "Adds Playtest sync to each place's menu: file edits reach a running playtest's server. Scripts \
-                     already running keep their old code until you restart.",
+                      already running keep their old code until you restart."
                 ),
-                toggle(view, "playtest-sync", s.playtest_sync, |s, on| s.playtest_sync = on, cx),
-            )
-            .into_any_element()]));
+            )]));
         }
         Section::Notifications => {
-            let n = &s.notify;
             page = page.child(h2("Notify me when").mt_0()).child(card([
-                setting(
+                row!(
+                    toggle,
+                    "notify-approvals",
+                    notify.approvals,
                     "An agent asks for approval",
                     Some("System notifications, shown while Hangar is not in front."),
-                    toggle(view, "notify-approvals", n.approvals, |s, on| s.notify.approvals = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "An agent finishes",
-                    None,
-                    toggle(view, "notify-finished", n.finished, |s, on| s.notify.finished = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "An agent fails",
-                    None,
-                    toggle(view, "notify-failed", n.failed, |s, on| s.notify.failed = on, cx),
-                )
-                .into_any_element(),
-                setting(
-                    "A key is about to expire",
-                    None,
-                    toggle(view, "notify-expiring", n.expiring, |s, on| s.notify.expiring = on, cx),
-                )
-                .into_any_element(),
+                ),
+                row!(toggle, "notify-finished", notify.finished, "An agent finishes", None),
+                row!(toggle, "notify-failed", notify.failed, "An agent fails", None),
+                row!(toggle, "notify-expiring", notify.expiring, "A key is about to expire", None),
             ]));
         }
         Section::Privacy => {
