@@ -110,7 +110,7 @@ pub fn render(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             Some(div().id("empty-actions").flex().gap(px(8.)).child(add).children(rojo_manager)),
         ))
     } else {
-        list.child(div().flex().flex_col().gap(px(16.)).children(
+        list.child(column_stack().gap(px(16.)).children(
             workspace.places.iter().enumerate().map(|(index, place)| place_card(view, view.current, index, place, cx)),
         ))
     };
@@ -197,9 +197,7 @@ pub fn render_all(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     for (i, w) in scope.into_iter().enumerate() {
         let game = &games[w];
         let syncing = game.places.iter().filter(|p| p.sync.state != SyncState::Off).count();
-        let head = div()
-            .flex()
-            .items_center()
+        let head = centered_row()
             .gap(px(8.))
             .child(game_mark(&game.name, game.icon.as_deref(), 16.))
             .child(
@@ -277,16 +275,12 @@ fn place_card(view: &Hangar, w: usize, index: usize, place: &Place, cx: &mut Con
             )
             .child(view.sync_dot_in(workspace.id, &place.name, 0, dot))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                column_stack()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
+                        centered_row()
                             .gap(px(8.))
                             .child(row_title(place.name.clone()).min_w_0().truncate().text_color(rgb(c().title)))
                             .child(tag(place.mode.label()))
@@ -468,9 +462,7 @@ fn health(view: &Hangar, w: usize, index: usize, place: &Place, old_bridge: bool
             .tip(tip(agent.title.clone()))
             .on_click(cx.listener(move |this, _, _, cx| this.go(Page::Agent(id), cx)))
     });
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .gap(px(10.))
         .min_w_0()
         .text_size(TEXT_SM)
@@ -623,9 +615,7 @@ fn divergences(
                 .pl(px(40.))
                 .child(meta(kind).w(px(96.)).flex_shrink_0())
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    column_stack()
                         .min_w_0()
                         .gap(px(2.))
                         .child(div().truncate().text_color(rgb(c().text)).child(d.instance.clone()))
@@ -835,9 +825,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
     div()
         .pb(px(20.))
         .child(
-            div()
-                .flex()
-                .items_center()
+            centered_row()
                 .gap(px(8.))
                 .pl(px(20.))
                 .pr(px(12.))
@@ -855,7 +843,7 @@ pub fn sync_sheet(view: &Hangar, sheet: &SyncSheet, cx: &mut Context<Hangar>) ->
             d.child(section("Studios".into())).child(if studios.is_empty() {
                 div().px(px(20.)).text_color(rgb(c().faint)).child("No Studio syncs it right now.").into_any_element()
             } else {
-                div().flex().flex_col().children(studios).into_any_element()
+                column_stack().children(studios).into_any_element()
             })
         })
         .when(!sync.errors.is_empty(), |d| {
@@ -926,7 +914,7 @@ pub fn output_text(
         )
     };
     let actionable = unfolded && line.level >= Level::Warning;
-    div().flex().flex_col().flex_1().min_w_0().gap(px(4.)).child(text).when(actionable, |d| {
+    column_stack().flex_1().min_w_0().gap(px(4.)).child(text).when(actionable, |d| {
         let id = agent.id;
         d.child(
             // The log is monospace; its buttons are not.

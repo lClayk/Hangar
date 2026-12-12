@@ -96,7 +96,7 @@ impl Hangar {
 /// The section's content: what it is, then a block each.
 pub fn section(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let note = div().flex().items_start().gap(px(8.)).child(icon("status-alert", 14., c().yellow).mt(px(3.))).child(
-        div().flex_1().min_w_0().line_height(px(20.)).text_color(rgb(c().text)).child(
+        flex_cell().line_height(px(20.)).text_color(rgb(c().text)).child(
             "Advanced. Agents read this when they connect, around what Hangar tells them about the game. \
              A change reaches agents that connect after it.",
         ),
@@ -113,9 +113,7 @@ fn block_view(view: &Hangar, index: usize, block: Block, cx: &mut Context<Hangar
         button_sm(eid("guidance-reset", index), "Reset", Tone::Ghost)
             .on_click(cx.listener(move |this, _, window, cx| this.reset_guidance(block, window, cx)))
     });
-    let head = div()
-        .flex()
-        .items_center()
+    let head = centered_row()
         .gap(px(10.))
         .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(block.label()))
         .child(meta(block.when()).flex_1().min_w_0().truncate())
@@ -129,17 +127,13 @@ fn block_view(view: &Hangar, index: usize, block: Block, cx: &mut Context<Hangar
             .border_1()
             .border_color(rgb(c().divider))
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                centered_row()
                     .gap(px(8.))
                     .px(px(12.))
                     .py(px(8.))
                     .child(icon("status-alert", 14., c().yellow))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                        flex_cell()
                             .text_color(rgb(c().text))
                             .child("Hangar changed its text since you edited this. Yours stays in use until you pick."),
                     )

@@ -72,7 +72,7 @@ pub fn popover(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
         return None;
     }
     let now = SystemTime::now();
-    let mut releases = div().flex().flex_col().gap(px(18.));
+    let mut releases = column_stack().gap(px(18.));
     for (index, offer) in updates.state.offers.iter().enumerate() {
         releases = releases.child(release(index, offer, now));
     }
@@ -118,7 +118,7 @@ pub fn popover(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
 /// One release: "0.3.0 · 3 h ago", its notes, and the link comparing it with the one before.
 fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
     let when = offer.published.map(|secs| ago(UNIX_EPOCH + Duration::from_secs(secs), now));
-    let mut notes = div().flex().flex_col().gap(px(6.)).mt(px(8.));
+    let mut notes = column_stack().gap(px(6.)).mt(px(8.));
     for note in updates::notes(&offer.notes) {
         let mut text = note.bold.clone();
         if !note.bold.is_empty() && !note.text.is_empty() {
@@ -138,17 +138,13 @@ fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
                 .text_color(rgb(c().text))
                 .line_height(px(19.))
                 .when(note.bullet, |d| d.child(div().flex_shrink_0().text_color(rgb(c().faint)).child("•")))
-                .child(div().flex_1().min_w_0().child(line)),
+                .child(flex_cell().child(line)),
         );
     }
     let url = offer.compare.clone();
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .child(
-            div()
-                .flex()
-                .items_center()
+            centered_row()
                 .gap(px(6.))
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(c().title)).child(offer.version.clone()))
                 .when(offer.beta, |d| d.child(tag("Beta")))
@@ -189,22 +185,13 @@ fn footer(phase: &Phase, cx: &mut Context<Hangar>) -> Div {
         button("update-install", label, Tone::Primary, None)
             .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
     };
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .gap(px(12.))
         .px(px(16.))
         .py(px(12.))
         .border_t_1()
         .border_color(rgb(c().divider))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(TEXT_SM)
-                .text_color(rgb(if failed { c().red } else { c().muted }))
-                .children(line),
-        )
+        .child(flex_cell().text_size(TEXT_SM).text_color(rgb(if failed { c().red } else { c().muted })).children(line))
         .child(action)
 }
 
@@ -226,7 +213,7 @@ pub fn unclean_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
             .border_b_1()
             .border_color(rgb(c().border))
             .child(icon("status-alert", 14., c().orange))
-            .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(text))
+            .child(flex_cell().py(px(8.)).text_color(rgb(c().text)).child(text))
             .child(button_sm("open-log", "Open log", Tone::Secondary).on_click(|_, _, cx| open_logs(cx, true)))
             .child(icon_button("dismiss-unclean", "x", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
                 this.updates.unclean = None;

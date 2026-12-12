@@ -131,7 +131,7 @@ pub fn crumb_sep() -> Svg {
 
 /// A page: its top bar over its body.
 pub fn page(top: Div, body: impl IntoElement) -> AnyElement {
-    div().flex().flex_col().size_full().child(top).child(body).into_any_element()
+    column_stack().size_full().child(top).child(body).into_any_element()
 }
 
 /// The info mark beside a page's title, explaining the page on hover instead of a paragraph on it.
@@ -146,7 +146,7 @@ pub fn body(id: &'static str) -> Stateful<Div> {
 }
 
 pub fn column() -> Div {
-    div().flex().flex_col().w_full().max_w(px(760.)).mx_auto()
+    column_stack().w_full().max_w(px(760.)).mx_auto()
 }
 
 /// The wider column of table pages, such as Keys.
@@ -173,7 +173,7 @@ pub fn notice_banner(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Div> {
         .border_color(rgb(c().border_2))
         .bg(rgb(c().pop))
         .child(icon("status-alert", 14., c().red))
-        .child(div().flex_1().min_w_0().py(px(8.)).text_color(rgb(c().text)).child(notice))
+        .child(flex_cell().py(px(8.)).text_color(rgb(c().text)).child(notice))
         .child(
             icon_button("dismiss-notice", "x", "Dismiss").on_click(cx.listener(|this, _, _, cx| this.clear_notice(cx))),
         );
@@ -305,9 +305,7 @@ fn key_row(view: &Hangar, index: usize, key: &Key, now: SystemTime, cx: &mut Con
             icon_button(eid("remove-key", index), "trash", "Remove")
                 .on_click(cx.listener(move |this, _, window, cx| this.confirm(Confirm::RemoveKey(index), window, cx))),
         );
-    let line = div()
-        .flex()
-        .items_center()
+    let line = centered_row()
         .gap(px(10.))
         .child(
             div()
@@ -678,9 +676,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
             let index = skills.len() - 1;
             this.go(Page::Skill(index), cx);
         })));
-    let head = div()
-        .flex()
-        .items_center()
+    let head = centered_row()
         .gap(px(10.))
         .mb(px(12.))
         .child(h2_count(heading, rows.len()).my_0())
@@ -734,9 +730,7 @@ fn skills(view: &Hangar, scope: SkillScope, cx: &mut Context<Hangar>) -> AnyElem
         })
         .collect();
     if !found.is_empty() {
-        let head = div()
-            .flex()
-            .items_center()
+        let head = centered_row()
             .gap(px(10.))
             .mt(px(32.))
             .mb(px(12.))
@@ -803,9 +797,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
     let Some(editor) = &view.skill_editor else {
         return page(top, div());
     };
-    let doc = div()
-        .flex_1()
-        .min_w_0()
+    let doc = flex_cell()
         .h_full()
         .flex()
         .flex_col()
@@ -837,9 +829,7 @@ fn skill(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
                     .text_color(rgb(c().text)),
             ),
         );
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top)
         .child(div().flex().flex_1().min_h_0().justify_center().pl(px(48.)).child(
@@ -895,9 +885,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         }));
     let saved = save_state(view, skill.file.is_empty());
 
-    let props = div()
-        .flex()
-        .flex_col()
+    let props = column_stack()
         .children(
             source_props(view, skill, index, cx)
                 .map(|source| source.child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))),
@@ -914,7 +902,7 @@ fn skill_panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 .gap(px(8.))
                 .py(px(6.))
                 .child(meta("Used by").w(px(72.)).flex_shrink_0().mt(px(1.)))
-                .child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).child(users)),
+                .child(flex_cell().font_weight(FontWeight::MEDIUM).child(users)),
         )
         .child(prop_row("Changes", saved));
     div()
@@ -1017,9 +1005,7 @@ fn source_props(view: &Hangar, skill: &Skill, index: usize, cx: &mut Context<Han
                 .on_click(cx.listener(move |this, _, _, cx| this.unlink_source(index, cx))),
         );
     Some(
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .child(div().h(px(1.)).my(px(10.)).bg(rgb(c().divider)))
             .child(prop_row("Source", from))
             .child(prop_row("Updates", status))
@@ -1060,7 +1046,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
         let problem = fields.and_then(|f| f.problem.clone()).filter(|(at, _)| *at == env);
         let problem = problem.map(|(_, text)| div().text_size(TEXT_SM).text_color(rgb(c().red)).child(text));
         let key = problem.map(IntoElement::into_any_element).or(key);
-        let control = div().flex().items_center().gap(px(14.)).children(key).children(id);
+        let control = centered_row().gap(px(14.)).children(key).children(id);
         setting(format!("{} universe", env.label()), Some(hint), control).into_any_element()
     };
     let rows =
@@ -1077,7 +1063,7 @@ fn game(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement 
                 let at = under("game-group-pick", Anchor::TopRight, e.position());
                 this.open_menu(MenuKind::GameGroup, at, Anchor::TopRight, cx);
             }));
-        let control = div().flex().items_center().gap(px(4.)).child(div().w(px(200.)).child(field(&fields.group)));
+        let control = centered_row().gap(px(4.)).child(div().w(px(200.)).child(field(&fields.group)));
         setting("Workspace", Some("Its games show together. Type a name to start a new one."), control.child(pick))
             .into_any_element()
     });
@@ -1163,9 +1149,7 @@ fn icon_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         button_sm("game-icon-remove", "Remove", Tone::Ghost)
             .on_click(cx.listener(move |this, _, _, cx| this.set_icon(id, None, cx)))
     });
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .gap(px(10.))
         .child(game_mark(&workspace.name, workspace.icon.as_deref(), 28.))
         .child(choose)
@@ -1212,9 +1196,7 @@ fn toggle(
 /// A setting's state beside its control, set apart from its description: a status icon and a
 /// line of small text. `glyph` None draws the text alone.
 fn status_line(glyph: Option<(&'static str, u32)>, text: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .gap(px(6.))
         .min_w_0()
         .children(glyph.map(|(name, color)| icon(name, 14., color)))
@@ -1296,7 +1278,7 @@ pub fn connect(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         setting(
             client.label(),
             None,
-            div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).children(action).child(copy),
+            centered_row().justify_end().gap(px(10.)).min_w_0().child(status).children(action).child(copy),
         )
         .into_any_element()
     });
@@ -1561,7 +1543,7 @@ fn github(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         this.read_gh(cx);
         cx.notify();
     }));
-    let row = div().flex().items_center().justify_end().gap(px(10.)).min_w_0();
+    let row = centered_row().justify_end().gap(px(10.)).min_w_0();
     match &view.gh {
         None => row.child(status_line(None, "Checking")),
         Some(GhState::SignedIn(login)) => {
@@ -1612,7 +1594,7 @@ fn editor_row(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     setting(
         "Open files in",
         Some("Where script links in Studio Output open."),
-        div().flex().items_center().justify_end().gap(px(10.)).min_w_0().child(status).child(picker),
+        centered_row().justify_end().gap(px(10.)).min_w_0().child(status).child(picker),
     )
 }
 
@@ -1917,9 +1899,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 setting(
                     "Data folder",
                     Some("Settings, games and agent history live here."),
-                    div()
-                        .flex()
-                        .items_center()
+                    centered_row()
                         .gap(px(12.))
                         .min_w_0()
                         .child(mono(data).min_w_0().truncate().text_color(rgb(c().muted)))
@@ -1934,9 +1914,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
             ]));
         }
     }
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top_bar(icon(section.icon(), 16., c().muted), "Settings", Some(section.label().into())))
         .child(body("settings").child(page))

@@ -341,7 +341,7 @@ pub fn event_row(icon_name: &'static str, color: u32, content: impl IntoElement,
         .min_h(px(30.))
         .text_color(rgb(c().muted))
         .child(div().flex_shrink_0().mt(px(5.)).py(px(3.)).bg(rgb(c().panel)).child(icon(icon_name, 14., color)))
-        .child(div().flex_1().min_w_0().py(px(6.)).child(content))
+        .child(flex_cell().py(px(6.)).child(content))
         .when_some(at, |d, at| {
             d.child(div().w(px(80.)).flex_shrink_0().flex().justify_end().pt(px(7.)).child(time(at)))
         })
@@ -448,9 +448,7 @@ pub fn approval_card(
             // The agent goes above what it wants, so the sentence wraps across the card's width
             // instead of a column squeezed beside the agent's name.
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                column_stack()
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.))
@@ -584,9 +582,7 @@ fn upload_row(upload: &Upload, key: usize, changed: bool, blocked: bool) -> AnyE
         .py(px(12.))
         .child(lead)
         .child(
-            div()
-                .flex()
-                .flex_col()
+            column_stack()
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
@@ -891,9 +887,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
             .child(div().flex_1())
             .child(match (experience, key) {
                 (None, _) => div(),
-                (Some(_), Some(key)) => div()
-                    .flex()
-                    .items_center()
+                (Some(_), Some(key)) => centered_row()
                     .gap(px(6.))
                     .min_w_0()
                     .child(icon("key", 12., c().muted))
@@ -905,7 +899,7 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
         row(eid("glance-place", index))
             .on_click(cx.listener(|this, _, _, cx| this.go(Page::Places, cx)))
             .child(view.sync_dot(&place.name, 0, place.sync.state))
-            .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(place.name.clone()))
+            .child(flex_cell().truncate().text_color(rgb(c().text)).child(place.name.clone()))
             .child(meta(sync_label(&place.sync, &place.mode)).text_color(rgb(c().faint)).truncate())
     });
     let warn = view.settings.expiry_warning.days();
@@ -924,15 +918,13 @@ fn glance(view: &Hangar, steps: Option<[(Step, bool); 5]>, now: SystemTime, cx: 
         row(eid("glance-key", index))
             .on_click(cx.listener(move |this, _, window, cx| this.open_key(Some(index), window, cx)))
             .child(icon("key", 14., c().muted))
-            .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(key.name.clone()))
+            .child(flex_cell().truncate().text_color(rgb(c().text)).child(key.name.clone()))
             .child(meta(when).text_color(rgb(color)))
     });
     let (experiences, places, keys): (Vec<_>, Vec<_>, Vec<_>) =
         (experiences.collect(), places.collect(), keys.collect());
     let heading = |text: &'static str| meta(text).font_weight(FontWeight::MEDIUM).mt(px(24.)).mb(px(4.));
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .when_some(steps, |d, steps| d.child(heading("Setup").mt_0()).child(chips(steps, cx)))
         .child(heading("Experiences").when(steps.is_none(), |d| d.mt_0()))
         .children(experiences)
@@ -990,9 +982,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     }
 
     // The page opens at its first section; the agent list itself gives the counts.
-    let main = div()
-        .flex()
-        .flex_col()
+    let main = column_stack()
         .flex_1()
         .min_w_0()
         .max_w(px(620.))
@@ -1033,9 +1023,7 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     } else {
         column().child(main).child(glance(view, (!show_list).then_some(steps), now, cx).max_w(px(620.)).mt(px(28.)))
     };
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top_bar(icon("home", 16., c().muted), "Overview", None))
         .child(body("overview").child(page))
@@ -1122,9 +1110,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
             }
         }
     }
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(
             // Counts what the page lists, approvals and expiring keys, as the sidebar badge does.
@@ -1132,9 +1118,7 @@ pub fn inbox(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEle
                 .child(div().flex_1())
                 .when(items.len() > 1, |d| {
                     d.child(
-                        div()
-                            .flex()
-                            .items_center()
+                        centered_row()
                             .gap(px(6.))
                             .mr(px(12.))
                             .child(keycaps("J K"))
@@ -1416,9 +1400,7 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             .vertical_scrollbar(&view.activity_list)
             .into_any_element()
     };
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top_bar(
             icon("pulse", 16., c().muted),

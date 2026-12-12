@@ -1341,9 +1341,7 @@ impl Hangar {
             true => (self.picked.label().to_string(), game_mark(self.picked.label(), None, 20.)),
         };
         TitleBar::new().h(px(TITLE_BAR)).child(
-            div()
-                .flex()
-                .items_center()
+            centered_row()
                 .w(px(SIDEBAR))
                 .pl(px(TITLE_INSET))
                 .pr(px(14.))
@@ -1467,7 +1465,7 @@ impl Hangar {
         // The Inbox lists expiring keys beside approvals, and its badge counts both.
         let waiting = scope.iter().map(|&w| games[w].pending().count()).sum::<usize>()
             + overview::expiring(self, false, now).len();
-        let mut agents = div().flex().flex_col().flex_shrink_0();
+        let mut agents = column_stack().flex_shrink_0();
         if scope.iter().all(|&w| games[w].agents.is_empty()) {
             agents = agents.child(
                 div()
@@ -1574,25 +1572,17 @@ impl Hangar {
             top.child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
                 .child(self.group(Group::Games, cx))
-                .children(unfold(
-                    Group::Games,
-                    div().flex().flex_col().flex_shrink_0().children(self.games_nav(&scope, cx)),
-                ))
+                .children(unfold(Group::Games, column_stack().flex_shrink_0().children(self.games_nav(&scope, cx))))
         } else {
             top.child(self.group(Group::Workspace, cx))
-                .children(unfold(
-                    Group::Workspace,
-                    div().flex().flex_col().flex_shrink_0().children(self.workspace_nav(cx)),
-                ))
+                .children(unfold(Group::Workspace, column_stack().flex_shrink_0().children(self.workspace_nav(cx))))
                 .child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
         }
         .child(div().flex_shrink_0().h(px(12.)));
         // Global skills and keys belong to the account, not the game, so they sit apart at the bottom.
         div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
-            div()
-                .flex()
-                .flex_col()
+            column_stack()
                 .pl(px(18.))
                 .pr(px(14.))
                 .pt(px(6.))
@@ -1608,11 +1598,9 @@ impl Hangar {
                     cx,
                 ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
+                    centered_row()
                         .gap(px(4.))
-                        .child(div().flex_1().min_w_0().child(self.nav(
+                        .child(flex_cell().child(self.nav(
                             "nav-keys",
                             NavLead::Icon("key"),
                             "Keys",
@@ -1776,7 +1764,7 @@ impl Hangar {
                 )
             })
             .child(lead)
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(flex_cell().truncate().child(label))
             .children(trail)
             .when_some(badge, |d, count| {
                 let badge = div()
@@ -1912,9 +1900,7 @@ struct DraggedGame {
 impl Render for DraggedGame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // Drawn outside the window's root, so it sets its own text; the row's -8 margin is left out.
-        div()
-            .flex()
-            .items_center()
+        centered_row()
             .gap(px(10.))
             .w(px(SIDEBAR - 16.))
             .h(px(28.))
@@ -1927,7 +1913,7 @@ impl Render for DraggedGame {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(c().title))
             .child(game_mark(&self.name, self.icon.as_deref(), 16.))
-            .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
+            .child(flex_cell().truncate().child(self.name.clone()))
     }
 }
 

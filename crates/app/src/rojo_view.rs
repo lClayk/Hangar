@@ -129,9 +129,7 @@ impl Hangar {
                     (!files.is_empty()).then(|| {
                         let rows = files.iter().map(|file| mono(file.clone()).truncate().text_color(rgb(color)));
                         // In the scrolling list, a group keeps its height instead of being squeezed.
-                        div()
-                            .flex()
-                            .flex_col()
+                        column_stack()
                             .flex_shrink_0()
                             .gap(px(2.))
                             .child(section(label, Some(files.len().to_string())))
@@ -183,9 +181,7 @@ impl Hangar {
                 .min_h(px(34.))
                 .child(time(ago(at, SystemTime::now())).w(px(64.)).flex_shrink_0())
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
+                    flex_cell()
                         .truncate()
                         .text_color(rgb(if backup.restorable() { c().text } else { c().muted }))
                         .child(backup.summary()),

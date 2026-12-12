@@ -1594,9 +1594,7 @@ impl Hangar {
                 |el, t| el.opacity(t),
             )
         });
-        let footer = div()
-            .flex()
-            .items_center()
+        let footer = centered_row()
             .gap(px(8.))
             .px(px(16.))
             .py(px(12.))
@@ -1604,7 +1602,7 @@ impl Hangar {
             .border_color(rgb(c().divider))
             .bg(rgba(c().sunk))
             .children(d.aside)
-            .child(div().flex_1().min_w_0().children(problem))
+            .child(flex_cell().children(problem))
             .child(
                 tab_stop(with_keys(button("dialog-cancel", "Cancel", Tone::Secondary, None), "Esc", false))
                     .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))),
@@ -1647,9 +1645,7 @@ impl Hangar {
                     .gap(px(12.))
                     .child(form_field("Live universe ID", field(&form.live), self.note(Field::Live, None)).flex_1())
                     .child(form_field("Test universe ID", field(&form.test), self.note(Field::Test, None)).flex_1());
-                let mut body = div()
-                    .flex()
-                    .flex_col()
+                let mut body = column_stack()
                     .gap(px(8.))
                     .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
                     .child(ids)
@@ -1791,9 +1787,7 @@ impl Hangar {
             Some(_) => "It reaches none of your games' experiences.",
             None => "No experiences yet. Add universe IDs to a game first.",
         };
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .gap(px(8.))
             .child(form_field(
                 "Secret",
@@ -1849,9 +1843,7 @@ impl Hangar {
             .gap(px(12.))
             .child(form_field("Live place ID", field(&form.live), self.note(Field::Live, None)).flex_1())
             .child(form_field("Test place ID", field(&form.test), self.note(Field::Test, None)).flex_1());
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .gap(px(8.))
             .when(form.index.is_none(), |d| {
                 d.child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
@@ -2042,9 +2034,7 @@ impl Hangar {
                         cx.notify();
                     }))
                     .child(radio(form.studio == Some(id)))
-                    .child(
-                        div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(studio_name(&studio.name)),
-                    )
+                    .child(flex_cell().truncate().text_color(rgb(c().text)).child(studio_name(&studio.name)))
                     .child(meta(what).text_color(rgb(c().faint)))
             })
             .collect();
@@ -2054,7 +2044,7 @@ impl Hangar {
                 .line_height(px(18.))
                 .into_any_element()
         } else {
-            div().flex().flex_col().children(studios).into_any_element()
+            column_stack().children(studios).into_any_element()
         };
         let problem = match &self.form_error {
             Some((Field::Studio, problem)) => Some(meta(problem.clone()).text_color(rgb(c().red)).with_animation(
@@ -2064,12 +2054,10 @@ impl Hangar {
             )),
             _ => None,
         };
-        div()
-            .flex()
-            .flex_col()
+        column_stack()
             .gap(px(8.))
             .child(section("Studio", (count > 0).then(|| format!("{count} open"))))
-            .child(div().flex().flex_col().gap(px(4.)).pb(px(12.)).child(studios).children(problem))
+            .child(column_stack().gap(px(4.)).pb(px(12.)).child(studios).children(problem))
             .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(form_field(
                 "Project folder",
@@ -2195,9 +2183,7 @@ impl Hangar {
         }
         let panel = div()
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                centered_row()
                     .gap(px(10.))
                     .px(px(16.))
                     .h(px(52.))
@@ -2255,9 +2241,7 @@ impl Dialog {
 
 /// A heading over a group of rows in a dialog, with a faint count or note on its right.
 pub fn section(label: &'static str, note: Option<String>) -> Div {
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .h(px(16.))
         .mt(px(4.))
         .mb(px(2.))
@@ -2333,7 +2317,7 @@ pub fn folder_row(folder: Option<&PathBuf>, target: FolderFor, empty: &'static s
             }
             None => div().text_color(rgb(c().faint)).child(empty).into_any_element(),
         });
-    div().flex().items_center().gap(px(8.)).min_w_0().child(well).child(
+    centered_row().gap(px(8.)).min_w_0().child(well).child(
         tab_stop(button(id, "Choose", Tone::Secondary, Some("folder")))
             .h(px(32.))
             .on_click(cx.listener(move |this, _, window, cx| this.pick_folder(target, window, cx))),
@@ -2382,9 +2366,7 @@ fn found_places(form: &WorkspaceForm, mode: SyncMode, cx: &mut Context<Hangar>) 
 /// The `?` cheat sheet: every shortcut, its keys as keycaps.
 fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
     let rows = crate::view::shortcuts().into_iter().map(|(combo, label)| {
-        div()
-            .flex()
-            .items_center()
+        centered_row()
             .h(px(32.))
             .px(px(20.))
             .child(div().flex_1().text_color(rgb(c().text)).child(label))
@@ -2395,9 +2377,7 @@ fn shortcuts_sheet(cx: &mut Context<Hangar>) -> Div {
 
 /// A sheet's title, with a close button.
 pub fn sheet_header(title: &'static str, close: &'static str, cx: &mut Context<Hangar>) -> Div {
-    div()
-        .flex()
-        .items_center()
+    centered_row()
         .gap(px(8.))
         .pl(px(20.))
         .pr(px(12.))

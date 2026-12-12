@@ -66,13 +66,11 @@ impl Hangar {
                     }))
                     .child(check(*on))
                     .child(game_mark(&game.name, game.icon.as_deref(), 16.))
-                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(c().text)).child(game.name.clone()))
+                    .child(flex_cell().truncate().text_color(rgb(c().text)).child(game.name.clone()))
                     .children(elsewhere.map(|group| meta(group).text_color(rgb(c().faint)).truncate())),
             )
         });
-        let body = div()
-            .flex()
-            .flex_col()
+        let body = column_stack()
             .gap(px(8.))
             .child(form_field("Name", field(&form.name), self.note(Field::Name, None)))
             .child(section("Games", Some(format!("{ticked} of {}", form.games.len()))))

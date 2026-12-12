@@ -273,7 +273,7 @@ fn step(view: &Hangar, setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
     };
     let head = div().mb(px(4.)).child(h1(title)).child(muted(line).mt(px(4.)));
     let parts = parts.into_iter().enumerate().map(|(i, part)| rise(setup, i + 1, part));
-    div().flex().flex_col().gap(px(16.)).child(rise(setup, 0, head)).children(parts).into_any_element()
+    column_stack().gap(px(16.)).child(rise(setup, 0, head)).children(parts).into_any_element()
 }
 
 fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
@@ -286,9 +286,7 @@ fn welcome(setup: &Setup, cx: &mut Context<Hangar>) -> AnyElement {
         div()
             .size(px(GATE))
             .with_animation(eid("setup-gate", setup.seq), Animation::new(span(1400)), |el, t| el.child(gate(t)));
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .items_center()
         .child(gate)
         .child(rise(setup, 5, h1("Welcome to Hangar").mt(px(20.))))

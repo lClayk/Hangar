@@ -165,9 +165,7 @@ pub fn render(view: &Hangar, file: Instructions, cx: &mut Context<Hangar>) -> An
     let Some(editor) = &view.instructions_editor else {
         return page(top, div());
     };
-    let doc = div()
-        .flex_1()
-        .min_w_0()
+    let doc = flex_cell()
         .h_full()
         .flex()
         .flex_col()
@@ -225,9 +223,7 @@ pub fn render(view: &Hangar, file: Instructions, cx: &mut Context<Hangar>) -> An
             meta(format!("~{size} tokens")).text_color(rgb(c().text)).font_weight(FontWeight::NORMAL),
         ))
         .child(prop_row("Changes", save_state(view, !written)));
-    div()
-        .flex()
-        .flex_col()
+    column_stack()
         .size_full()
         .child(top)
         .child(
