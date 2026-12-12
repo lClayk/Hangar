@@ -29,11 +29,11 @@ export function PlacesStage() {
       ref={ref}
       role="img"
       aria-label="Hangar's Places page with Lobby, Arena and Tutorial. Lobby starts syncing: off, then watching its files, then synced with one Studio."
-      className="overflow-hidden rounded-[14px] border border-white/[0.09] bg-panel">
+      className="overflow-hidden rounded-[14px] border border-white/[0.09] bg-panel @container">
       <div className="flex h-12 items-center gap-2.5 border-b border-divider px-5 text-[14px]">
         <Icon name="box" className="size-[15px] text-muted" />
         <span className="font-medium text-title">Places</span>
-        <span className="ml-auto flex gap-2 text-[13px] max-sm:hidden">
+        <span className="ml-auto flex gap-2 text-[13px] @max-lg:hidden">
           <span className="flex items-center gap-1.5 rounded-[6px] border border-border-2 px-2.5 py-1 text-text">
             <Icon name="down" className="size-3.5" /> Import place
           </span>
@@ -42,7 +42,7 @@ export function PlacesStage() {
           </span>
         </span>
       </div>
-      <div className="space-y-2 px-3 py-4 sm:px-8 sm:py-6 lg:px-16">
+      <div className="space-y-2 px-3 py-4 @lg:px-6 @lg:py-6 @4xl:px-16">
         {rows.map((row) => (
           <PlaceRow key={row.name} row={row} state={states[row.name]} pressed={row.name === "Lobby" && step === 1} />
         ))}
@@ -54,14 +54,14 @@ export function PlacesStage() {
 function PlaceRow({ row, state, pressed }: { row: Row; state: State; pressed: boolean }) {
   const tone = state === "synced" ? "green" : state === "watching" ? "yellow" : "off";
   return (
-    <div className="flex items-center gap-3.5 rounded-[10px] border border-border bg-card px-4 py-3">
+    <div className="flex items-center gap-2 @lg:gap-3.5 rounded-[10px] border border-border bg-card px-2 @lg:px-4 py-3">
       <Dot tone={tone} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-[14px]">
           <span className="font-medium text-title">{row.name}</span>
-          <span className="rounded-[5px] bg-pop px-1.5 py-px text-[12px] text-muted">Hangar</span>
+          <span className="@max-sm:hidden rounded-[5px] bg-pop px-1.5 py-px text-[12px] text-muted">Hangar</span>
           {row.protectedPlace && (
-            <span className="flex items-center gap-1 rounded-[5px] bg-pop px-1.5 py-px text-[12px] text-muted max-[400px]:hidden">
+            <span className="flex items-center gap-1 rounded-[5px] bg-pop px-1.5 py-px text-[12px] text-muted @max-lg:hidden">
               <Icon name="lock" className="size-3" /> Protected
             </span>
           )}
@@ -71,11 +71,11 @@ function PlaceRow({ row, state, pressed }: { row: Row; state: State; pressed: bo
             show={state}
             options={[
               ["off", "Off"],
-              ["watching", "Watching, no Studio synced"],
+              ["watching", "Watching files"],
               ["synced", "Synced with 1 Studio"],
             ]}
           />
-          <span className="font-mono text-[12px] text-faint max-sm:hidden">
+          <span className="shrink-0 font-mono text-[12px] text-faint @max-xl:hidden">
             <span className="text-text">live</span> {row.id}
           </span>
         </div>
@@ -92,7 +92,7 @@ function PlaceRow({ row, state, pressed }: { row: Row; state: State; pressed: bo
           ]}
         />
       </span>
-      <Icon name="more" className="size-4 shrink-0 text-faint max-sm:hidden" />
+      <Icon name="more" className="size-4 shrink-0 text-faint @max-lg:hidden" />
     </div>
   );
 }

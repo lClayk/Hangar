@@ -38,10 +38,10 @@ export function McpStage() {
       aria-label="An agent inspects a door in Studio and gets a four line reply. It sets Size in the wrong form, is told the form Size takes, then sets it and the change is written to the door's file."
       className="overflow-hidden rounded-[14px] border border-white/[0.09] bg-panel">
       <div className="flex h-11 items-center gap-2 border-b border-divider px-4 text-[13px]">
-        <span className="text-title">Shop purchase fix</span>
+        <span className="text-title">Lobby door resize</span>
         <span className="text-faint">Hangar MCP</span>
       </div>
-      <div className="px-4 py-4 font-mono text-[12px] leading-[1.7] sm:px-5 sm:text-[12.5px]">
+      <div className="px-3 py-4 font-mono text-[clamp(10px,2.9vw,12px)] leading-[1.7] sm:px-5 sm:text-[12.5px]">
         {entries.map((e, i) => (
           <div
             key={i}
@@ -50,13 +50,13 @@ export function McpStage() {
           >
             <span className="w-2 shrink-0 select-none text-faint">{e.call ? ">" : ""}</span>
             {e.call ? (
-              <span className="min-w-0">
+              <span className="min-w-0 [overflow-wrap:anywhere]">
                 <span className="text-title">{e.tool}</span> <span className="text-muted">{e.args}</span>
               </span>
             ) : (
               <span className="flex min-w-0 flex-1 flex-wrap gap-x-[1ch] text-text">
                 {e.parts.map((part, j) => (
-                  <span key={j} className="whitespace-nowrap">
+                  <span key={j} className="[overflow-wrap:anywhere]">
                     {part}
                   </span>
                 ))}

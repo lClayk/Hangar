@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="640" viewBox="0 0 800 640" fill="none" stroke-linejoin="round">
+  <defs>
+    <pattern id="grid" width="36" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 16H36M18 0V32" stroke="#343538" stroke-width=".92"/>
+    </pattern>
+    <pattern id="shade" width="5" height="5" patternUnits="userSpaceOnUse">
+      <rect width="5" height="5" fill="#131313"/>
+      <path d="M0 5 5 0M-2 2 2-2M3 7 7 3" stroke="#95979b" stroke-width=".92"/>
+    </pattern>
+    <pattern id="dots" width="3" height="3" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r=".92" fill="#ff914b"/>
+    </pattern>
+    <radialGradient id="fade">
+      <stop offset=".44" stop-color="#fff"/>
+      <stop offset=".99" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="soft">
+      <ellipse cx="284" cy="14" rx="429" ry="265" fill="url(#fade)"/>
+    </mask>
+    <path id="cross" d="M-6 0H6M0-6V6" stroke="#a3a6aa" stroke-width="1.25"/>
+    <!-- Each rib is one Gate profile, extruded by (16, -10). -->
+    <path id="front" transform="matrix(1 .4 0 1 0 0)" d="M0 0V-126C51-202 116-246 180-246S309-202 360-126V0H310V-142H50V0Z"/>
+    <g id="arch" stroke="currentColor">
+      <path d="M50 20 66 10V-132L50-122Z" fill="#18191a"/>
+      <path d="M360 144L376 134V8L360 18Z" fill="#0b0c0d"/>
+      <path d="M0-126C51-181.6 116-199.6 180-174S309-78.4 360 18L376 8C325-88.4 260-158.4 196-184S67-191.6 16-136Z" fill="url(#shade)"/>
+      <use href="#front" fill="#060607"/>
+    </g>
+  </defs>
+  <g transform="translate(116 378)">
+    <!-- Grid axes follow the facade and the depth of the ribs. -->
+    <g mask="url(#soft)">
+      <g transform="matrix(1 .4 1 -.625 0 0)">
+        <path transform="translate(-18 -16)" d="M-300-300H740V560H-300Z" fill="url(#grid)"/>
+        <path d="M-300 0H740M-300 208H740M0-300V560M360-300V560" stroke="#797979" stroke-dasharray="4 5"/>
+      </g>
+    </g>
+    <g stroke="#6b6e74" stroke-dasharray="3 5" stroke-width="1.15">
+      <path d="M0 64V-208M208-256V-350M360 216V144M568 76V-194"/>
+      <path d="M-64-151.6 0-126 -56-91 M568-112 630-87.2M568-112 623-146.375"/>
+    </g>
+    <use href="#cross" y="-208"/>
+    <use href="#cross" x="208" y="-350"/>
+    <use href="#cross" x="568" y="-194"/>
+    <use href="#cross" x="0" y="64"/>
+    <use href="#cross" x="360" y="216"/>
+    <use href="#cross" x="568" y="76"/>
+    <g stroke-width="1.5">
+      <use href="#arch" x="192" y="-120" color="#87898b"/>
+      <use href="#arch" x="160" y="-100" color="#959699"/>
+      <use href="#arch" x="128" y="-80" color="#a5a9ae"/>
+      <use href="#arch" x="96" y="-60" color="#b2b4b8"/>
+      <use href="#arch" x="64" y="-40" color="#c3c4c6"/>
+      <use href="#arch" x="32" y="-20" color="#d3d5d9"/>
+      <use href="#arch" color="white"/>
+    </g>
+    <use href="#front" stroke="white" stroke-width="1.8" fill="#dedfe1"/>
+    <!-- The selected part and its projection onto the grid. -->
+    <g transform="translate(149 65.75)" stroke="#ff903f" stroke-width="1.75">
+      <path d="M0 0 50 20 90-5 40-25Z M0 0V-26M50 20V-6M90-5V-31" stroke-dasharray="3 4" stroke-width="1.2"/>
+      <path d="M0-26 50-6V-62L0-82Z" fill="#c75a1d"/>
+      <path d="M0-26 50-6V-62L0-82Z" fill="url(#dots)"/>
+      <path d="M50-6 90-31V-87L50-62Z" fill="#6e2d10"/>
+      <path d="M0-82 50-62 90-87 40-107Z" fill="#ffac6f"/>
+    </g>
+  </g>
+</svg>
