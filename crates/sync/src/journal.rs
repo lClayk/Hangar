@@ -100,7 +100,7 @@ impl Journal {
         });
         let mut total = 0;
         for (newer, entry) in entries.iter().rev().enumerate() {
-            total += size(entry);
+            total += backup_size(entry);
             if newer > 0 && total > JOURNAL_BYTES {
                 let _ = std::fs::remove_dir_all(entry);
             }
@@ -131,15 +131,15 @@ fn holds_a_deletion(entry: &Path) -> bool {
     changes.lines().any(|line| line.starts_with("deleted "))
 }
 
-/// Directory entries already carry file sizes on Windows. Do not attempt to open every
-/// backed-up file as a directory, or follow a link out of the journal while counting.
-fn size(dir: &Path) -> u64 {
+/// Bytes in a journal or Rojo backup folder, including its subfolders. Directory entries
+/// already carry file sizes on Windows, so each file needs no separate open.
+pub fn backup_size(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     entries
         .flatten()
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
-            Some(if metadata.is_dir() { size(&entry.path()) } else { metadata.len() })
+            Some(if metadata.is_dir() { backup_size(&entry.path()) } else { metadata.len() })
         })
         .sum()
 }
