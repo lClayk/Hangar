@@ -47,9 +47,10 @@ const OUTPUT_READ_MAX: u32 = 500;
 /// A bridge polls again as soon as its poll is answered; one silent this long, with no poll held and
 /// no command running, has unloaded with its Studio.
 pub const BRIDGE_TTL: Duration = Duration::from_secs(15);
-/// BRIDGE_TTL for a bridge last handed a hydrate or a patch it has not said it applied: Studio
-/// freezes while it applies one, which takes a while for a large place, and polls once done.
-const APPLYING_TTL: Duration = Duration::from_secs(120);
+/// BRIDGE_TTL for a bridge whose Studio is likely frozen rather than gone (see `Bridge::ttl`): one
+/// applying a hydrate or a patch, starting a playtest or running a heavy script, which takes a while
+/// in a large place. It polls once done.
+const FROZEN_TTL: Duration = Duration::from_secs(120);
 /// How long a bridge's poll waits for a command or a sync before the bridge reports again. Commands
 /// and syncs end a held poll at once, and so does the bridge when what it reports changes (POST
 /// /wake, WAKE_BRIDGE), so the hold only bounds how often an idle Studio and the host wake. Well
@@ -73,6 +74,9 @@ fn keep_studio_timeout(count: usize, elapsed: Duration) -> Option<Duration> {
 }
 /// How long a new playtest's server has to report; a multiplayer one starts a Studio of its own.
 const PLAYTEST_TIMEOUT: Duration = Duration::from_secs(75);
+/// How long Studio has to leave a playtest once told to: a large place takes a while to be back in
+/// Edit mode.
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest unpublished place name kept from a bridge; Hangar's place files are much shorter.
 pub const MAX_PLACE_NAME: usize = 255;
 /// The most selected instances kept from a bridge.
@@ -719,10 +723,14 @@ impl Bridge {
         studio.is_none() || self.studio.is_none() || self.studio == studio
     }
 
-    /// How long it may stay silent before it counts as gone (see `live`).
-    fn ttl(&self) -> Duration {
+    /// How long it may stay silent before it counts as gone (see `live`). A Studio that closes, or
+    /// closes its place, closes the poll it had held (`lost`, see `Link::lost`), and its host forgets
+    /// a process that ends. So an Edit-mode bridge of a known process that went quiet without either
+    /// is frozen, as is one that has not said it applied what it was handed.
+    fn ttl(&self, lost: bool) -> Duration {
         let unapplied = self.sync.sent.zip(self.sync.at).is_some_and(|(sent, at)| sent > at);
-        if (self.sync.hydrating || unapplied) && !self.outpaced { APPLYING_TTL } else { BRIDGE_TTL }
+        let busy = self.context == Context::Edit && self.pid.is_some() && !lost;
+        if (self.sync.hydrating || unapplied || busy) && !self.outpaced { FROZEN_TTL } else { BRIDGE_TTL }
     }
 
     /// What the host shows of it.
@@ -1093,7 +1101,7 @@ impl Exit {
 
 /// A bridge polled recently, has a poll held, or is running a command it was handed.
 fn live(id: u64, bridge: &Bridge, link: &Link) -> bool {
-    bridge.seen.elapsed() < bridge.ttl() || link.busy(id) || link.holds(id)
+    bridge.seen.elapsed() < bridge.ttl(link.lost(id)) || link.busy(id) || link.holds(id)
 }
 
 /// The fix for a Studio whose bridge is too old. Studio reloads a plugin whose file changes.
@@ -2579,8 +2587,14 @@ impl Server {
         // in Studio (see `report_bridge`).
         self.lock().bridges.remove(&server);
         self.link.abandon(server, PLAYTEST_ENDED);
-        let stopped = self.wait_until(COMMAND_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
-        stopped.then_some(()).ok_or_else(|| format!("The playtest in {id}'s Studio did not stop"))
+        let stopped = self.wait_until(STOP_TIMEOUT, || self.lock().playtest(id, edit, &self.link).is_none());
+        stopped.then_some(()).ok_or_else(|| {
+            format!(
+                "{id}'s Studio was told to stop its playtest but is not back in Edit mode after {} seconds. It may \
+                 still be ending: playtest status shows when it is over.",
+                STOP_TIMEOUT.as_secs()
+            )
+        })
     }
 
     /// The target's Studio Output for `read`, oldest first: of the lines after its `after` at least
@@ -3441,7 +3455,7 @@ impl Server {
     fn expire(&self, state: &mut State) -> Vec<Event> {
         let mut events = Vec::new();
         state.bridges.retain(|bridge, b| {
-            let keep = b.seen.elapsed() < b.ttl() || !self.link.let_go(*bridge);
+            let keep = b.seen.elapsed() < b.ttl(self.link.lost(*bridge)) || !self.link.let_go(*bridge);
             if !keep {
                 events.extend(b.studio_event(false));
             }
@@ -3460,7 +3474,7 @@ impl Server {
             let events = self.expire(&mut state);
             let due = |(id, b): (&u64, &Bridge)| match self.link.busy(*id) || self.link.holds(*id) {
                 true => BRIDGE_TTL,
-                false => b.ttl().saturating_sub(b.seen.elapsed()),
+                false => b.ttl(self.link.lost(*id)).saturating_sub(b.seen.elapsed()),
             };
             (events, state.bridges.len() < before, state.bridges.iter().map(due).min())
         };

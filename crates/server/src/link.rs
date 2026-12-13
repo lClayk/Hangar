@@ -368,6 +368,12 @@ impl Link {
         self.lock().held.contains_key(&bridge)
     }
 
+    /// Whether `bridge`'s last held poll ended because its connection closed, and it has not polled
+    /// since: its Studio or place closed, or is about to ask again. A frozen Studio keeps it open.
+    pub fn lost(&self, bridge: u64) -> bool {
+        self.lock().lost.contains(&bridge)
+    }
+
     /// End `bridge`'s held poll, or its next one, so the engine can answer with something new.
     pub fn nudge(&self, bridge: u64) {
         self.lock().nudged.insert(bridge);

@@ -2249,13 +2249,26 @@ impl Hub {
         if outside {
             return self.studio_of(session, &owner);
         }
+        let mut left = None;
         if let Some(lane) = kept {
             if self.live(&lane) {
                 return Ok(lane);
             }
             self.drop_lane(session, &lane);
+            left = Some(lane.place);
         }
-        let first = || ControlError::bad("Open a lane first: lane action=open.");
+        let first = || {
+            ControlError::bad(match (&left, &owner) {
+                (Some(place), _) => format!(
+                    "{place}'s Studio, where you worked, closed or stopped answering Hangar, so you left it. \
+                     sync status lists the open Studios; open a lane again with lane action=open."
+                ),
+                (None, Some(owner)) => format!(
+                    "Open a lane first: lane action=open with owner {owner}. Each owner works in a lane of its own."
+                ),
+                (None, None) => "Open a lane first: lane action=open.".into(),
+            })
+        };
         let place = {
             let state = self.lock();
             let s = Self::session(&state, session)?;
@@ -2843,7 +2856,10 @@ impl Handler for Hub {
         // An ended session's approvals never run, even ones the user allowed before it ended.
         Self::session(&state, session)?;
         let asked = state.approvals.get(&approval).filter(|a| a.session == session);
-        let asked = asked.ok_or_else(|| ControlError::new("No such approval", 404))?;
+        let gone = "This session waits on no such approval. Its result was already returned, or the session that \
+                    asked ended (its client restarted), which denies what was still waiting. Check whether it ran, \
+                    then make the call again if it did not.";
+        let asked = asked.ok_or_else(|| ControlError::new(gone, 404))?;
         let (workspace, agent, event, env) = (asked.workspace, asked.agent, asked.event, asked.env);
         let at = asked.at;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;

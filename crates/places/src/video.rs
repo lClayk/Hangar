@@ -380,20 +380,30 @@ fn find_viewport(window: HWND, view: (u32, u32), capture: (u32, u32)) -> Option<
 /// Where the viewport sits in a `capture` (its size in pixels) of Studio's window, whose screen
 /// rectangle is `window`: the one child, of `children`, `view` viewport pixels in size. Studio may
 /// count those scaled or not, and Hangar's own DPI awareness may scale the rectangles, so a size
-/// `scale` (the window's DPI scale) times larger or smaller matches too. None when no child, or
-/// several apart, match.
+/// `scale` (the window's DPI scale) times larger or smaller matches too. Studio may also draw a
+/// larger screen than fits (1920 x 1080 pixels in a panel 841 wide), so without a match by size, a
+/// child of the same shape counts. None when no child, or several apart, match.
 fn viewport_area(window: Rect, children: &[Rect], view: (u32, u32), scale: f64, capture: (u32, u32)) -> Option<Area> {
     let close = |side: i32, viewed: u32| {
         [1.0, scale, 1.0 / scale].iter().any(|by| (f64::from(side) - f64::from(viewed) * by).abs() <= 2.0)
     };
-    let mut found: Vec<Rect> = children
-        .iter()
-        .copied()
-        .filter(|(left, top, right, bottom)| close(right - left, view.0) && close(bottom - top, view.1))
-        .collect();
-    // Qt nests windows of one size in each other.
-    found.sort_unstable();
-    found.dedup();
+    // Both sides are whole pixels, so the shape is off by up to one and a half.
+    let shaped = |width: i32, height: i32| {
+        let wanted = f64::from(width) * f64::from(view.1) / f64::from(view.0.max(1));
+        width >= 64 && (f64::from(height) - wanted).abs() <= 1.5
+    };
+    let matching = |fits: &dyn Fn(i32, i32) -> bool| {
+        let fitting = children.iter().copied().filter(|(left, top, right, bottom)| fits(right - left, bottom - top));
+        let mut found: Vec<Rect> = fitting.collect();
+        // Qt nests windows of one size in each other.
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    let mut found = matching(&|width, height| close(width, view.0) && close(height, view.1));
+    if found.is_empty() {
+        found = matching(&shaped);
+    }
     let [(left, top, right, bottom)] = found[..] else { return None };
     let (width, height) = (i64::from(window.2 - window.0), i64::from(window.3 - window.1));
     if width <= 0 || height <= 0 {
@@ -583,7 +593,11 @@ mod tests {
         assert_eq!(viewport_area(window, &children, (600, 400), 1.0, (1000, 800)), area(100, 200, 600, 400));
         // Studio counting scaled pixels at 150%, in a capture twice the rectangles' scale.
         assert_eq!(viewport_area(window, &children, (400, 267), 1.5, (2000, 1600)), area(200, 400, 1200, 800));
-        // No child that size, or two apart: no viewport, so the whole window.
+        // A 1920 x 1079 screen drawn to fit a panel, as Studio lays it out.
+        let panels = [(0, 0, 871, 609), (338, 319, 1179, 792), (338, 319, 438, 349), (1196, 182, 1600, 686)];
+        let fitted = viewport_area((320, 55, 1600, 946), &panels, (1920, 1079), 1.0, (1280, 891));
+        assert_eq!(fitted, area(18, 264, 841, 473));
+        // No child that size or shape, or two apart: no viewport, so the whole window.
         assert_eq!(viewport_area(window, &children, (500, 400), 1.0, (1000, 800)), None);
         let twins = [viewport, (160, 250, 760, 650)];
         assert_eq!(viewport_area(window, &twins, (600, 400), 1.0, (1000, 800)), None);

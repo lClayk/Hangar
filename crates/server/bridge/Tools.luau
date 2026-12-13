@@ -2092,6 +2092,9 @@ function Tools.setDevice(device: any)
 		service:SetResolutionAsync(size.X, size.Y)
 	end
 	if type(spec.density) == "number" then
+		if spec.density < 72 or spec.density > 10000 then
+			error(`density is in dots per inch, 72 to 10000, not {spec.density}; leave it out for the default`, 0)
+		end
 		service:SetPixelDensityAsync(spec.density)
 	end
 	if spec.scaling ~= nil then

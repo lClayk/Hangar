@@ -131,6 +131,22 @@ impl Node {
             && !self.project_props.iter().any(|name| name == key)
     }
 
+    /// What else Studio reads of a text object the files set TextScaled on and TextWrapped off for,
+    /// as `(property, canonical value)`. Studio never holds both: TextScaled turns TextWrapped on,
+    /// and TextWrapped off turns TextScaled off, so it keeps whichever was set last.
+    pub fn scaled_unwrapped(&self) -> &'static [(&'static str, &'static str)] {
+        let set = |key: &str| match self.props.get(key) {
+            Some(Variant::Bool(on)) => Some(*on),
+            _ => None,
+        };
+        match (set("TextScaled"), set("TextWrapped")) {
+            (Some(true), Some(false)) => &[("TextScaled", "f"), ("TextWrapped", "t")],
+            // Nothing turns TextScaled off here.
+            (Some(true), None) => &[("TextWrapped", "t")],
+            _ => &[],
+        }
+    }
+
     pub fn attributes_mut(&mut self) -> &mut Attributes {
         let slot = self.props.get_or_insert_with("Attributes", || Variant::Attributes(Attributes::new()));
         if !matches!(slot, Variant::Attributes(_)) {
