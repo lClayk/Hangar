@@ -273,6 +273,9 @@ impl IdleClose {
 #[derive(Default)]
 struct State {
     targets: BTreeMap<TargetId, Target>,
+    /// A burst of lane closes needs one cleanup worker and at most one pending pass.
+    sweep: Option<std::thread::JoinHandle<()>>,
+    sweep_requested: bool,
     bridges: HashMap<u64, Bridge>,
     /// Studio processes a thread waits on to exit.
     watched: HashSet<u32>,
@@ -526,25 +529,28 @@ fn held_folders(state: &State, data_dir: &Path) -> HashSet<PathBuf> {
 
 /// Delete `path`, a folder no place or lane used when `sweep` looked, unless one took it up since:
 /// checked under the lock that adds targets, where the folder is also moved aside, so a lane added
-/// the moment after starts a journal of its own instead of losing this one half deleted. True when
-/// it is gone.
+/// the moment after starts a journal of its own instead of losing this one half deleted. Returns
+/// true once the folder no longer counts against the budget for unused folders.
 fn release(state: &Mutex<State>, data_dir: &Path, path: &Path) -> bool {
     let mut aside = path.as_os_str().to_owned();
     aside.push("~");
     {
         let state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if held_folders(&state, data_dir).contains(path) || std::fs::rename(path, &aside).is_err() {
+        if held_folders(&state, data_dir).contains(path) {
+            // A lane reclaimed it. Charging it here could delete a newer backup instead.
+            return true;
+        }
+        if std::fs::rename(path, &aside).is_err() {
             return false;
         }
     }
     std::fs::remove_dir_all(aside).is_ok()
 }
 
-/// Delete the folders in `parents` (the data folder's `journal` and `backups`) that `held` lacks,
-/// as no place or lane Hangar has uses them: each untouched for KEPT_DAYS before `now`, then the
-/// oldest while together they pass `budget` bytes. A folder `held` names is never touched, and
-/// `remove` (see `release`) deletes one only if it is still unused then, answering whether it did.
-fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: u64, remove: &dyn Fn(&Path) -> bool) {
+/// Delete unused journals and backups untouched for KEPT_DAYS, then the oldest until
+/// they fit within `budget`. Never touch a folder held at the start of the scan.
+fn sweep(state: &Mutex<State>, data_dir: &Path, held: &HashSet<PathBuf>, now: SystemTime, budget: u64) {
+    let parents = [data_dir.join("journal"), data_dir.join("backups")];
     let folders = parents.iter().flat_map(|parent| std::fs::read_dir(parent).into_iter().flatten().flatten());
     let mut gone: Vec<(SystemTime, PathBuf)> = folders
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
@@ -556,15 +562,22 @@ fn sweep(parents: &[PathBuf], held: &HashSet<PathBuf>, now: SystemTime, budget: 
     let cutoff = now.checked_sub(Duration::from_secs(KEPT_DAYS * 24 * 60 * 60)).unwrap_or(SystemTime::UNIX_EPOCH);
     let (old, kept): (Vec<_>, Vec<_>) = gone.into_iter().partition(|(at, _)| *at < cutoff);
     for (_, path) in old {
-        remove(&path);
+        release(state, data_dir, &path);
     }
-    let sized: Vec<(u64, PathBuf)> = kept.into_iter().map(|(_, path)| (folder_size(&path), path)).collect();
+    let mut sized: Vec<_> = kept.into_iter().map(|(_, path)| (hangar_sync::backup_size(&path), path)).collect();
+    if sized.iter().map(|(size, _)| size).sum::<u64>() <= budget {
+        return;
+    }
+    // A lane could have reclaimed even the newest folder during the disk scan.
+    // Exclude active folders before deciding whether the oldest one needs to go.
+    let active = held_folders(&state.lock().unwrap_or_else(PoisonError::into_inner), data_dir);
+    sized.retain(|(_, path)| !active.contains(path));
     let mut total: u64 = sized.iter().map(|(size, _)| size).sum();
     for (size, path) in sized {
         if total <= budget {
             break;
         }
-        if remove(&path) {
+        if release(state, data_dir, &path) {
             total -= size;
         }
     }
@@ -576,14 +589,6 @@ fn touched(folder: &Path) -> SystemTime {
     let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let inside = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| modified(&entry.path()));
     inside.chain(modified(folder)).max().unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-/// The bytes of the files in a folder and everything in it.
-fn folder_size(path: &Path) -> u64 {
-    match std::fs::read_dir(path) {
-        Ok(entries) => entries.flatten().map(|entry| folder_size(&entry.path())).sum(),
-        Err(_) => std::fs::metadata(path).map_or(0, |m| m.len()),
-    }
 }
 
 /// How long after Hangar starts the lane Studios it opened before restarting wait for their sessions
@@ -1097,13 +1102,27 @@ impl Engine {
     /// has, by age and total size (see `sweep`). Runs `LANE_GRACE` after start, once every place is
     /// added and the sessions still around took up their lanes again, and as a lane goes.
     fn sweep_kept(&self) {
-        let held = held_folders(&self.lock(), &self.data_dir);
-        let parents = [self.data_dir.join("journal"), self.data_dir.join("backups")];
-        let (state, data_dir) = (self.state.clone(), self.data_dir.clone());
-        std::thread::spawn(move || {
-            let remove = |path: &Path| release(&state, &data_dir, path);
-            sweep(&parents, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES, &remove)
-        });
+        let mut state = self.lock();
+        state.sweep_requested = true;
+        if state.sweep.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return;
+        }
+        let (shared, data_dir) = (self.state.clone(), self.data_dir.clone());
+        state.sweep = Some(std::thread::spawn(move || {
+            loop {
+                // Check for more work and retire under the same lock as the next request.
+                // Two concurrent scans could block a rename on Windows or spend the same budget twice.
+                let held = {
+                    let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !std::mem::take(&mut state.sweep_requested) {
+                        state.sweep = None;
+                        return;
+                    }
+                    held_folders(&state, &data_dir)
+                };
+                sweep(&shared, &data_dir, &held, SystemTime::now(), hangar_sync::JOURNAL_BYTES);
+            }
+        }));
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -2560,15 +2579,16 @@ impl Engine {
         if let Some(open) = before.iter().find(|s| is_file_studio(s, path)) {
             return Err(format!(
                 "Studio {} already has a file called {} open. Hangar cannot distinguish paths with the same file \
-                 name. Pick that Studio by number if it is yours, or use a different file name.",
+                 name. Reuse that Studio by number only if it is yours. Leave other windows alone.",
                 open.bridge, open.name
             ));
         }
         let running = procs::studio_pids();
         let unverified = || {
             format!(
-                "Asked Studio to open {} but could not verify a new window. Check sync status before opening another. \
-                 Closing a lane only detaches from an unverified window.",
+                "Studio may have opened {}. Hangar could not verify the window. Do not retry the launch yet. \
+                 Check sync status and look for a Studio dialog. Only use a window you can identify as yours. \
+                 On an unverified window lane close only detaches.",
                 path.display()
             )
         };
@@ -2600,7 +2620,7 @@ impl Engine {
     pub fn close_preview(&self, preview: &FilePreview, target: &TargetId) -> Result<String, String> {
         let pid = preview.pid;
         if !procs::is_studio(pid) {
-            return Ok("The preview has already closed.".into());
+            return Ok(format!("Preview window closed. Studio {} already exited.", preview.bridge));
         }
         let studios = self.studios();
         let expected = target.to_string();
@@ -2608,18 +2628,28 @@ impl Engine {
         if !studios.iter().any(|s| preview.matches(s, process(s)) && s.syncs.as_ref() == Some(&expected))
             || studios.iter().any(|s| s.bridge != preview.bridge && process(s) == Some(pid))
         {
-            return Err("The original preview window could not be verified. It stays open. Check sync status.".into());
+            return Err(format!(
+                "Window still open. Hangar cannot verify the original Studio {}. Disconnect leaves the window open. \
+                 Check sync status and close only the original preview in Studio before replacing it.",
+                preview.bridge
+            ));
         }
         if hangar_server::aimed(Some(preview.bridge), || self.playtest(target))?.is_some() {
             return Err("The preview is running a playtest. Stop it before closing this lane.".into());
         }
         if self.server.busy(preview.bridge) || !studio_process::request_close(pid) {
-            return Err("The preview is busy or has no window to close. It stays open. Try lane close again.".into());
+            return Err("Window still open. Studio is busy or blocked. Check for a save or lighting migration dialog \
+                        before retrying lane close. Do not start another preview."
+                .into());
         }
         if !self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid)) {
-            return Err("Studio has not closed the preview. Check for a save prompt before reopening the file.".into());
+            return Err(format!(
+                "Window still open. Check Studio {} for a save or lighting migration dialog. Ask the user about \
+                 unsaved edits. Retry lane close and confirm the window closed before opening another preview.",
+                preview.bridge
+            ));
         }
-        Ok("The standalone preview window closed.".into())
+        Ok(format!("Preview window closed. Studio {} exited.", preview.bridge))
     }
 
     /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through
@@ -3351,27 +3381,38 @@ mod tests {
         entry("20261130-142501-123", "wrote src/Door.luau\n");
         assert_eq!(engine.kept_journal(&id), None, "only an overwritten file, which the working copy still has");
         entry("20261130-142502-123", "deleted src/Main.server.luau\n");
+        // Finish the real cleanup before simulating a different date and storage limit.
+        let finish_sweep = || {
+            let worker = engine.lock().sweep.take();
+            if let Some(worker) = worker {
+                worker.join().unwrap();
+            }
+        };
         let said = engine.remove_lane("Lobby", "fix-door").unwrap().expect("where the journal is");
+        finish_sweep();
         assert!(said.contains(&journal.display().to_string()), "{said}");
         assert!(journal.join("20261130-142502-123").is_dir(), "the only copy of the deleted file stays");
         // Gone with its lane, the journal goes once untouched for KEPT_DAYS, or the oldest first past
         // the budget; never while a lane holds it, even one that took it up after the sweep looked.
-        let parents = [data.join("journal"), data.join("backups")];
-        let remove = |path: &Path| release(&engine.state, &data, path);
+        let clean = |held: &HashSet<PathBuf>, now, budget| sweep(&engine.state, &data, held, now, budget);
         let month = SystemTime::now() + Duration::from_secs((KEPT_DAYS + 1) * 24 * 60 * 60);
         engine.add_lane("Lobby", "fix-door", dir.path(), None, SyncMode::None).unwrap();
-        sweep(&parents, &HashSet::new(), month, 0, &remove);
+        clean(&HashSet::new(), month, 0);
         assert!(journal.join("20261130-142502-123").is_dir(), "the lane is back");
-        engine.remove_lane("Lobby", "fix-door").unwrap();
         let other = data.join("backups").join("Lobby-other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("1.rbxm"), [0; 10]).unwrap();
-        sweep(&parents, &HashSet::from([journal.clone(), other.clone()]), month, 0, &remove);
-        sweep(&parents, &HashSet::new(), SystemTime::now(), u64::MAX, &remove);
+        clean(&HashSet::new(), SystemTime::now(), 10);
+        assert!(other.is_dir(), "the reclaimed journal cannot displace an unrelated backup");
+        engine.remove_lane("Lobby", "fix-door").unwrap();
+        finish_sweep();
+        clean(&HashSet::from([journal.clone(), other.clone()]), month, 0);
+        clean(&HashSet::new(), SystemTime::now(), u64::MAX);
         assert!(journal.is_dir() && other.is_dir(), "held, or recent and within the budget");
-        sweep(&parents, &HashSet::from([other.clone()]), SystemTime::now(), 10, &remove);
+        assert!(hangar_sync::backup_size(&journal) > 10, "the nested journal files exceed the test budget");
+        clean(&HashSet::from([other.clone()]), SystemTime::now(), 10);
         assert!(!journal.exists() && other.is_dir(), "past the budget");
-        sweep(&parents, &HashSet::new(), month, u64::MAX, &remove);
+        clean(&HashSet::new(), month, u64::MAX);
         assert!(!other.exists(), "untouched for KEPT_DAYS");
     }
 

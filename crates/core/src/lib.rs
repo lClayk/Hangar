@@ -28,10 +28,12 @@ pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
     SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
-pub use snapshot::{BridgeStatus, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot};
+pub use snapshot::{
+    BridgeStatus, Events, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot,
+};
 pub use store::{SetAside, Store, write_atomic};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -126,7 +128,6 @@ pub struct Workspace {
     pub experiences: Vec<Experience>,
     /// The game's repo root. Places' project folders are usually inside it, skills live in its
     /// `.agents/skills`, and agent sessions working in it belong to this workspace.
-    #[serde(default)]
     pub folder: Option<PathBuf>,
     /// The picture shown in place of the game's letter: a file name in the data folder (see
     /// `custom_background`).
@@ -631,9 +632,7 @@ pub enum PlaceFlag {
 /// A place's ID in the game's live and test experience; either may be unset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct PlaceIds {
-    #[serde(default)]
     pub live: Option<u64>,
-    #[serde(default)]
     pub test: Option<u64>,
 }
 
@@ -714,10 +713,8 @@ pub struct SyncStatus {
     #[serde(default)]
     pub diverged: Vec<Divergence>,
     /// Hangar sync: the folder holding copies of the files two-way sync overwrote or deleted.
-    #[serde(default)]
     pub journal: Option<PathBuf>,
     /// Team Create: the user whose Studio holds the sync lock, when it is not this one.
-    #[serde(default)]
     pub locked_by: Option<String>,
     /// What is selected in its Studio: each synced instance and the file it comes from.
     #[serde(default)]
@@ -727,7 +724,6 @@ pub struct SyncStatus {
     pub studios: Vec<StudioSync>,
     /// The Hangar bridge version its syncing Studio loaded: None with no such Studio, 0 for a
     /// bridge too old to report one.
-    #[serde(default)]
     pub bridge: Option<u32>,
     /// That bridge said this Hangar's version but is another build of it, so `bridge` counts it as
     /// one older, and the window names it as an older build of this version.
@@ -735,10 +731,8 @@ pub struct SyncStatus {
     pub older_build: bool,
     /// What the user should know or do, in a sentence: Rojo waits for an answer in Studio, or a
     /// second tool writes to it.
-    #[serde(default)]
     pub warning: Option<String>,
     /// Rojo mode: where Rojo stands, and its backups.
-    #[serde(default)]
     pub rojo: Option<RojoSync>,
 }
 
@@ -1051,7 +1045,6 @@ pub struct Key {
     pub owner: String,
     /// The Roblox user whose key it is, from introspection. Uploads without a group go to them,
     /// unless the key is a group's. Keys saved before it was kept have none.
-    #[serde(default)]
     pub user: Option<u64>,
     /// The group that owns the key, from introspection: uploads without a group go to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,7 +1190,7 @@ pub struct Agent {
     pub skills: Vec<String>,
     pub phase: Phase,
     #[serde(skip)]
-    pub events: Vec<Event>,
+    pub events: Events,
     /// Actions the user allowed for the rest of this session, per environment.
     #[serde(default)]
     pub session_allows: Vec<(Action, Env)>,
@@ -1208,7 +1201,7 @@ pub struct Agent {
     /// Studio's Output from the agent's lane, oldest first. Runtime only, never saved. Lines are
     /// added with `print`.
     #[serde(skip)]
-    pub output: Vec<OutputLine>,
+    pub output: VecDeque<OutputLine>,
     /// How many lines `output` ever took, the ones it let go included, so a snapshot sends the
     /// window only the lines printed since its last one. Runtime only.
     #[serde(skip)]
@@ -1343,7 +1336,6 @@ pub enum EventKind {
         action: Action,
         env: Env,
         target: String,
-        #[serde(default)]
         error: Option<String>,
     },
     /// A Studio tool call, by its tool name, with what it changed in Studio when it did.
@@ -1355,7 +1347,6 @@ pub enum EventKind {
     /// Luau the agent ran in its lane's Studio; `error` when it failed.
     RanLuau {
         code: String,
-        #[serde(default)]
         error: Option<String>,
     },
     /// Two-way sync wrote edits made in the agent's lane Studio to its files: one line per file
@@ -1380,7 +1371,6 @@ pub enum EventKind {
     /// The agent finished its task, or its MCP client went away.
     Finished {
         finish: Finish,
-        #[serde(default)]
         summary: Option<String>,
     },
 }
@@ -1401,7 +1391,6 @@ pub struct Approval {
     pub env: Env,
     pub target: String,
     /// The whole call when `target` leaves something out: the Luau, the value written, the file.
-    #[serde(default)]
     pub detail: Option<String>,
     /// The key Hangar picked, empty when none reaches the experience.
     pub key: String,
@@ -1507,13 +1496,13 @@ impl Agent {
             studio: Studio::Closed,
             skills,
             phase: Phase::Running,
-            events: vec![Event { at: now, kind: EventKind::Started }],
+            events: vec![Event { at: now, kind: EventKind::Started }].into(),
             session_allows: Vec::new(),
             settled: false,
             started: false,
             session: Some(id),
             cwd: Some(cwd),
-            output: Vec::new(),
+            output: VecDeque::new(),
             printed: 0,
             connected: false,
         }
@@ -1521,7 +1510,7 @@ impl Agent {
 
     /// Adds a line of its lane's Studio Output, keeping the newest `kept`.
     pub fn print(&mut self, line: OutputLine, kept: usize) {
-        self.output.push(line);
+        self.output.push_back(line);
         if self.output.len() > kept {
             self.output.drain(..self.output.len() - kept);
         }
@@ -1796,13 +1785,13 @@ mod tests {
                 studio: Studio::Hidden,
                 skills: vec![],
                 phase: Phase::Running,
-                events: vec![],
+                events: Events::default(),
                 session_allows: vec![],
                 settled: false,
                 started: true,
                 session: None,
                 cwd: None,
-                output: vec![],
+                output: VecDeque::new(),
                 printed: 0,
                 connected: false,
             }],

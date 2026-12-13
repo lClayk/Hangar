@@ -687,7 +687,7 @@ impl Hangar {
                             }))
                             .on_click(cx.listener(move |this, _, window, cx| this.pick(action, window, cx)))
                             .child(lead)
-                            .child(div().flex_1().min_w_0().truncate().child(label))
+                            .child(flex_cell().truncate().child(label))
                             .when_some(keys, |d, combo| d.child(keycaps(combo)))
                             .when(badge > 0, |d| {
                                 d.child(

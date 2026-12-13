@@ -14,7 +14,6 @@
 //! refreshed from what was written, which gives the patch for the target's other Studios.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +30,7 @@ use crate::journal::Journal;
 use crate::project::parse_json;
 use crate::props::Props;
 use crate::snapshot::{DEFAULT_RULES, Node, from_dom};
+use crate::watch::fingerprint;
 use crate::{ID_ATTRIBUTE, Id, Patch, Tree, dom, value};
 
 /// One change a Studio made to a synced instance (the bridge's `changes`, see docs/sync.md).
@@ -257,6 +257,8 @@ impl Tree {
             journal: journal.map(|root| Journal::new(root, &base)),
             base,
             before: before_write,
+            vfs: &self.vfs,
+            written_text: HashMap::new(),
             moves: Vec::new(),
             files: Vec::new(),
             touched: Vec::new(),
@@ -1557,8 +1559,6 @@ impl<'a> Plan<'a> {
             if original.declared {
                 own_content(&mut own, &file);
             }
-            let mut root = own.clone();
-            apply(&mut root, &edit.root, &edit);
             let name = file_name(&file);
             let bytes = if name.ends_with(".model.json") {
                 // The file's own JSON is edited in place, so keys Hangar does not read stay.
@@ -1569,7 +1569,10 @@ impl<'a> Plan<'a> {
                         patch_json(&mut json, &own, &edit.root, &edit, &mut lost);
                         json
                     }
-                    _ => node_json(&root, true, &mut lost),
+                    _ => {
+                        apply(&mut own, &edit.root, &edit);
+                        node_json(&own, true, &mut lost)
+                    }
                 };
                 for (instance, key) in lost {
                     self.skip(instance, format!("{key} cannot be written to {name}"));
@@ -1577,7 +1580,8 @@ impl<'a> Plan<'a> {
                 Ok(pretty(&json))
             } else {
                 // Written as the file holds it, with nothing Hangar adds for Studio (ids, pivots).
-                dom::model_file(&root, name.ends_with(".rbxmx"))
+                apply(&mut own, &edit.root, &edit);
+                dom::model_file(&own, name.ends_with(".rbxmx"))
             };
             match bytes {
                 Ok(bytes) => models.push(Op::Write { path: file, bytes }),
@@ -1611,7 +1615,12 @@ impl<'a> Plan<'a> {
 /// without the children the project adds, and with the file's own values for the keys its
 /// `$properties` and `$attributes` set, so a rewrite never bakes the project's in.
 fn own_content(root: &mut Node, file: &Path) {
-    root.children.retain(|child| !child.declared);
+    if root.children.iter().any(|child| child.declared) {
+        root.children.edit().retain(|child| !child.declared);
+    }
+    if root.project_props.is_empty() {
+        return;
+    }
     let read = |bytes: Vec<u8>| match file_name(file).ends_with(".rbxmx") {
         // As the loader reads it, keeping properties the reflection database does not know.
         true => crate::snapshot::read_xml(&bytes),
@@ -1664,13 +1673,15 @@ fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
     }
     // Ids come from the names before this edit, so they are taken first.
     let ids = child_ids(id, &node.children);
-    for (mut child, child_id) in std::mem::take(&mut node.children).into_iter().zip(ids) {
+    for (mut child, child_id) in node.children.take().into_iter().zip(ids) {
         if !edit.removed.contains(&child_id) {
             apply(Arc::make_mut(&mut child), &child_id, edit);
             node.children.push(child);
         }
     }
-    node.children.extend(edit.added.get(id).into_iter().flatten().map(|added| Arc::new(arrived(added, edit))));
+    if let Some(added) = edit.added.get(id) {
+        node.children.edit().extend(added.iter().map(|added| Arc::new(arrived(added, edit))));
+    }
 }
 
 /// A child added by a model file's edits, with the edits to it applied when it moved there.
@@ -1689,7 +1700,7 @@ fn children_of(json: &Value) -> Option<&Vec<Value>> {
 /// Whether a `.model.json` file's instances line up with the node's, child for child.
 fn same_shape(json: &Value, node: &Node) -> bool {
     let children = children_of(json).map_or(&[][..], Vec::as_slice);
-    children.len() == node.children.len() && children.iter().zip(&node.children).all(|(j, n)| same_shape(j, n))
+    children.len() == node.children.len() && children.iter().zip(node.children.iter()).all(|(j, n)| same_shape(j, n))
 }
 
 /// The key a `.model.json` object uses: camelCase, or the older PascalCase when only that is there.
@@ -1745,7 +1756,9 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
     let children_key = key(map, "children", "Children");
     let ids = child_ids(id, &node.children);
     if let Some(Value::Array(children)) = map.get_mut(children_key) {
-        for ((mut child, child_node), child_id) in std::mem::take(children).into_iter().zip(&node.children).zip(&ids) {
+        for ((mut child, child_node), child_id) in
+            std::mem::take(children).into_iter().zip(node.children.iter()).zip(&ids)
+        {
             if !edit.removed.contains(child_id) {
                 patch_json(&mut child, child_node, child_id, edit, lost);
                 children.push(child);
@@ -1765,6 +1778,9 @@ struct Run<'a> {
     journal: Option<Journal>,
     base: PathBuf,
     before: &'a dyn Fn(&Path),
+    vfs: &'a crate::vfs::Vfs,
+    /// Repeated changes to one script see this batch's earlier write, not the cached source.
+    written_text: HashMap<PathBuf, u64>,
     moves: Vec<(PathBuf, PathBuf)>,
     files: Vec<FileChange>,
     touched: Vec<PathBuf>,
@@ -1775,12 +1791,6 @@ struct Run<'a> {
 /// Files this size or larger that writeback itself wrote last are not journaled again when it
 /// rewrites them (see `Tree::rewritten`).
 const BIG: usize = 1024 * 1024;
-
-fn content_hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
 
 /// `bytes` for the text file at `path`, with the line endings its `old` content had: Studio and
 /// serde write LF, so a file checked out with CRLF keeps CRLF. Binary files and new files are
@@ -1832,6 +1842,25 @@ impl Run<'_> {
             Op::Write { path, bytes } => {
                 let path = self.now(&path);
                 let old = std::fs::read(&path);
+                // An editor save may already be on disk while its watcher event is still in
+                // flight. The pending patch check cannot see it yet. Leave that save intact.
+                let expected = self.vfs.cached_text(&path);
+                let check_text = expected.is_some();
+                if let Some(text) = expected {
+                    let same = match &old {
+                        Ok(bytes) => match self.written_text.get(&path) {
+                            Some(hash) => fingerprint(bytes) == *hash,
+                            None => bytes.as_slice() == text.as_bytes(),
+                        },
+                        Err(error) => return Err((path, error.to_string())),
+                    };
+                    if !same {
+                        return Err((
+                            path,
+                            "the file changed on disk before the Studio edit arrived; sync it first".into(),
+                        ));
+                    }
+                }
                 let bytes = match &old {
                     Ok(old) => keep_line_endings(&path, old, bytes),
                     Err(_) => bytes,
@@ -1841,8 +1870,8 @@ impl Run<'_> {
                     Ok(old) => {
                         // A big model file Studio edits rewrite again and again is journaled as
                         // it was before writeback first wrote it, not once per rewrite.
-                        let own = old.len() >= BIG && self.rewritten.get(&path) == Some(&content_hash(&old));
-                        if !own {
+                        let own = old.len() >= BIG && self.rewritten.get(&path) == Some(&fingerprint(&old));
+                        if !own && !self.written_text.contains_key(&path) {
                             self.save(&path)?;
                         }
                         FileAction::Wrote
@@ -1856,12 +1885,16 @@ impl Run<'_> {
                     std::fs::create_dir_all(parent).map_err(failed(&path))?;
                 }
                 (self.before)(&path);
-                crate::watch::wrote(&path, Some(&bytes));
-                let hash = (bytes.len() >= BIG).then(|| content_hash(&bytes));
-                std::fs::write(&path, bytes).map_err(failed(&path))?;
-                match hash {
-                    Some(hash) => drop(self.rewritten.insert(path.clone(), hash)),
-                    None => drop(self.rewritten.remove(&path)),
+                let hash = fingerprint(&bytes);
+                crate::watch::wrote(&path, Some(hash));
+                std::fs::write(&path, &bytes).map_err(failed(&path))?;
+                if check_text {
+                    self.written_text.insert(path.clone(), hash);
+                }
+                if bytes.len() >= BIG {
+                    self.rewritten.insert(path.clone(), hash);
+                } else {
+                    self.rewritten.remove(&path);
                 }
                 let verb = if action == FileAction::Wrote { "wrote" } else { "created" };
                 self.note(format!("{verb} {}", shown(&self.base, &path)));
@@ -2180,7 +2213,7 @@ fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>, bi
 fn clean(node: &mut Node, binary: bool) {
     let props = std::mem::take(&mut node.props);
     node.props = kept(&node.class, props.iter().map(|(k, v)| (k.as_str(), v)), binary);
-    for child in &mut node.children {
+    for child in node.children.iter_mut() {
         clean(Arc::make_mut(child), binary);
     }
 }
@@ -2198,7 +2231,7 @@ fn reindex(node: &mut Node, file: &Path, first: u32) {
     for index in node.refs.values_mut() {
         *index += first;
     }
-    for child in &mut node.children {
+    for child in node.children.iter_mut() {
         reindex(Arc::make_mut(child), file, first);
     }
 }
@@ -2560,7 +2593,7 @@ fn instance_name(file: &Path) -> String {
     let name = file_name(file);
     DEFAULT_RULES
         .iter()
-        .find_map(|(pattern, _, suffix)| name.ends_with(&pattern[1..]).then(|| name.strip_suffix(*suffix)).flatten())
+        .find_map(|(suffix, _)| name.strip_suffix(*suffix))
         .filter(|stem| !stem.is_empty())
         .map_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), str::to_string)
 }
@@ -2569,9 +2602,9 @@ fn instance_name(file: &Path) -> String {
 /// (a ModuleScript named "Door.server" would come back as a Script named "Door").
 fn file_for(name: &str, suffix: &str) -> Result<String, String> {
     let file = format!("{name}{suffix}");
-    let rule = DEFAULT_RULES.iter().find(|(pattern, ..)| file.ends_with(&pattern[1..]));
+    let rule = DEFAULT_RULES.iter().find(|(extension, _)| file.ends_with(*extension));
     match rule {
-        Some((_, _, rule_suffix)) if *rule_suffix == suffix => Ok(file),
+        Some((rule_suffix, _)) if *rule_suffix == suffix => Ok(file),
         _ => Err(format!("a file named {file} would not read back as {name}")),
     }
 }

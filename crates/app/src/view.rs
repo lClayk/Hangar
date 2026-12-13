@@ -379,17 +379,9 @@ impl Hangar {
         Hangar {
             account,
             no_game: Workspace {
-                id: WorkspaceId(0),
-                name: "No game".into(),
-                experiences: Vec::new(),
-                folder: None,
-                icon: None,
-                group: None,
-                rules: Default::default(),
-                places: Vec::new(),
                 // The global skills, for their page while there is no game.
                 skills: hangar_core::skills::load(None),
-                agents: Vec::new(),
+                ..Workspace::new(WorkspaceId(0), "No game".into(), None, None)
             },
             link,
             studios: snapshot.studios,
@@ -938,6 +930,14 @@ impl Hangar {
     fn apply_snapshot(&mut self, mut snapshot: Snapshot, animate: bool, cx: &mut Context<Self>) {
         let current: Option<WorkspaceId> = self.account.workspaces.get(self.current).map(|w| w.id);
         let before = Before::of(&self.account, &self.studios);
+        // Merging a delta moves the retained lines out of the old account.
+        let (len, last) = match self.page {
+            Page::Agent(id) => {
+                self.workspace().agents.iter().find(|a| a.id == id).map(|a| (a.output.len(), a.output.back().cloned()))
+            }
+            _ => None,
+        }
+        .unwrap_or_default();
         if !snapshot.merge(&mut self.account) {
             self.link.send(&ToHost::Resync);
             return;
@@ -954,14 +954,6 @@ impl Hangar {
             }
         }
         self.motion.add(diff(&before, &account, &snapshot.studios), animate);
-        // The agent page's Output length and newest line, to tell new lines from old.
-        let (len, last) = match self.page {
-            Page::Agent(id) => {
-                self.workspace().agents.iter().find(|a| a.id == id).map(|a| (a.output.len(), a.output.last().cloned()))
-            }
-            _ => None,
-        }
-        .unwrap_or_default();
         self.account = account;
         // A place stays starting or stopping until its sync is on or off.
         let account = &self.account;
@@ -1341,9 +1333,7 @@ impl Hangar {
             true => (self.picked.label().to_string(), game_mark(self.picked.label(), None, 20.)),
         };
         TitleBar::new().h(px(TITLE_BAR)).child(
-            div()
-                .flex()
-                .items_center()
+            centered_row()
                 .w(px(SIDEBAR))
                 .pl(px(TITLE_INSET))
                 .pr(px(14.))
@@ -1418,12 +1408,9 @@ impl Hangar {
     fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let back = self.back;
         let mut sidebar = sidebar_frame().child(
-            div()
+            row_with_gap(10.)
                 .id("settings-back")
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(10.))
                 .h(px(28.))
                 .px(px(8.))
                 .mx(px(-8.))
@@ -1467,17 +1454,10 @@ impl Hangar {
         // The Inbox lists expiring keys beside approvals, and its badge counts both.
         let waiting = scope.iter().map(|&w| games[w].pending().count()).sum::<usize>()
             + overview::expiring(self, false, now).len();
-        let mut agents = div().flex().flex_col().flex_shrink_0();
+        let mut agents = column_stack().flex_shrink_0();
         if scope.iter().all(|&w| games[w].agents.is_empty()) {
-            agents = agents.child(
-                div()
-                    .flex_shrink_0()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .text_color(rgb(c().faint))
-                    .child("No agents yet"),
-            );
+            agents = agents
+                .child(centered_row().flex_shrink_0().h(px(28.)).text_color(rgb(c().faint)).child("No agents yet"));
         }
         let row = |this: &Self, (w, index): (usize, usize), cx: &mut Context<Self>| {
             let agent = &games[w].agents[index];
@@ -1521,12 +1501,9 @@ impl Hangar {
             // Folded, it still lists the agent of it that is open, so that one keeps its place.
             let open = self.settled_open;
             agents = agents.child(
-                div()
+                row_with_gap(4.)
                     .id("nav-settled")
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
                     .h(px(28.))
                     .cursor_pointer()
                     .text_size(TEXT_SM)
@@ -1574,25 +1551,17 @@ impl Hangar {
             top.child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
                 .child(self.group(Group::Games, cx))
-                .children(unfold(
-                    Group::Games,
-                    div().flex().flex_col().flex_shrink_0().children(self.games_nav(&scope, cx)),
-                ))
+                .children(unfold(Group::Games, column_stack().flex_shrink_0().children(self.games_nav(&scope, cx))))
         } else {
             top.child(self.group(Group::Workspace, cx))
-                .children(unfold(
-                    Group::Workspace,
-                    div().flex().flex_col().flex_shrink_0().children(self.workspace_nav(cx)),
-                ))
+                .children(unfold(Group::Workspace, column_stack().flex_shrink_0().children(self.workspace_nav(cx))))
                 .child(self.group(Group::Agents, cx))
                 .children(unfold(Group::Agents, agents))
         }
         .child(div().flex_shrink_0().h(px(12.)));
         // Global skills and keys belong to the account, not the game, so they sit apart at the bottom.
-        div().w(px(SIDEBAR)).flex_shrink_0().flex().flex_col().child(scroll).child(
-            div()
-                .flex()
-                .flex_col()
+        column_stack().w(px(SIDEBAR)).flex_shrink_0().child(scroll).child(
+            column_stack()
                 .pl(px(18.))
                 .pr(px(14.))
                 .pt(px(6.))
@@ -1608,11 +1577,8 @@ impl Hangar {
                     cx,
                 ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(div().flex_1().min_w_0().child(self.nav(
+                    row_with_gap(4.)
+                        .child(flex_cell().child(self.nav(
                             "nav-keys",
                             NavLead::Icon("key"),
                             "Keys",
@@ -1650,7 +1616,7 @@ impl Hangar {
                 .find(|(status, _)| statuses.contains(status))
                 .map(|(_, color)| {
                     let dot = div().size(px(7.)).rounded_full().bg(rgb(color));
-                    div().size(px(16.)).flex().items_center().justify_center().child(dot).into_any_element()
+                    centered_row().size(px(16.)).justify_center().child(dot).into_any_element()
                 });
             let row = self.nav_row(
                 format!("nav-game-{w}"),
@@ -1776,7 +1742,7 @@ impl Hangar {
                 )
             })
             .child(lead)
-            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(flex_cell().truncate().child(label))
             .children(trail)
             .when_some(badge, |d, count| {
                 let badge = div()
@@ -1848,10 +1814,8 @@ impl Hangar {
         root.child(self.render_title_bar(cx))
             .child(
                 div().flex().flex_1().min_h_0().pr(px(8.)).pb(px(8.)).child(self.render_sidebar(now, cx)).child(
-                    div()
+                    column_stack()
                         .relative()
-                        .flex()
-                        .flex_col()
                         .flex_1()
                         .min_w_0()
                         .rounded(px(10.))
@@ -1872,11 +1836,9 @@ impl Hangar {
 /// A round gray letter mark for a game.
 pub fn avatar(name: &str, size: f32) -> Div {
     let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    div()
+    centered_row()
         .size(px(size))
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_center()
         .rounded_full()
         .bg(rgb(c().border_2))
@@ -1912,10 +1874,7 @@ struct DraggedGame {
 impl Render for DraggedGame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // Drawn outside the window's root, so it sets its own text; the row's -8 margin is left out.
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
+        row_with_gap(10.)
             .w(px(SIDEBAR - 16.))
             .h(px(28.))
             .px(px(8.))
@@ -1927,17 +1886,15 @@ impl Render for DraggedGame {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(c().title))
             .child(game_mark(&self.name, self.icon.as_deref(), 16.))
-            .child(div().flex_1().min_w_0().truncate().child(self.name.clone()))
+            .child(flex_cell().truncate().child(self.name.clone()))
     }
 }
 
 /// All games' mark in the Workspaces switcher: a gamepad on a tile, as round as `game_mark`'s.
 pub fn all_games_mark(size: f32) -> AnyElement {
-    div()
+    centered_row()
         .size(px(size))
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .justify_center()
         .rounded(px(size / 4.))
         .bg(rgb(c().border_2))
@@ -1949,16 +1906,7 @@ pub fn all_games_mark(size: f32) -> AnyElement {
 /// column would first squeeze rows down to their text, moving everything when a group unfolds,
 /// before it scrolls.
 fn sidebar_frame() -> Stateful<Div> {
-    div()
-        .id("sidebar")
-        .w(px(SIDEBAR))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .pt(px(8.))
-        .pl(px(18.))
-        .pr(px(14.))
-        .overflow_y_scroll()
+    column_stack().id("sidebar").w(px(SIDEBAR)).flex_shrink_0().pt(px(8.)).pl(px(18.)).pr(px(14.)).overflow_y_scroll()
 }
 
 /// "now", "40s", "14m", "3h", "2d": an agent's last activity in the sidebar.

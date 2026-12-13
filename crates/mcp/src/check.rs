@@ -5,16 +5,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use hangar_core::{Diagnostic, SyncMode};
 
 /// Where luau-lsp publishes Roblox's API as a definitions file.
 const DEFINITIONS_URL: &str =
     "https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/main/scripts/globalTypes.d.luau";
-/// How old the downloaded definitions may get before they are fetched again.
-const DEFINITIONS_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Diagnostics answered at most; the rest are counted.
 const MAX_DIAGNOSTICS: usize = 200;
 /// Folders of other people's code (Wally packages), never checked.
@@ -129,36 +126,8 @@ pub fn check(folder: &Path, syncing: bool, mode: &SyncMode, data: &Path, files: 
 /// built in for one file a week.
 fn definitions(data: &Path) -> Result<PathBuf, String> {
     let path = data.join("luau-lsp").join("globalTypes.d.luau");
-    let age = std::fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|at| SystemTime::now().duration_since(at).ok());
-    if age.is_some_and(|age| age < DEFINITIONS_AGE) {
-        return Ok(path);
-    }
-    std::fs::create_dir_all(path.parent().expect("has a parent")).map_err(|e| e.to_string())?;
-    // Checks run side by side, and other sessions share the folder: each fetch writes its own partial
-    // file, as docs does, and the last rename wins.
-    static FETCHES: AtomicU64 = AtomicU64::new(0);
-    let fetch = FETCHES.fetch_add(1, Ordering::Relaxed);
-    let partial = path.with_extension(format!("{}-{fetch}.partial", std::process::id()));
-    let fetched = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "60", "--output"])
-        .arg(&partial)
-        .arg(DEFINITIONS_URL)
-        .stdin(Stdio::null())
-        .output();
-    let fetched = match fetched {
-        Ok(output) if output.status.success() => std::fs::rename(&partial, &path).map_err(|e| e.to_string()),
-        Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    let _ = std::fs::remove_file(&partial);
-    match fetched {
-        Ok(()) => Ok(path),
-        Err(_) if age.is_some() => Ok(path),
-        Err(error) => Err(format!("Could not download Roblox's type definitions: {error}")),
-    }
+    crate::download::Resource::Definitions.fetch(DEFINITIONS_URL, &path)?;
+    Ok(path)
 }
 
 /// A file luau-lsp named, relative to `folder` when inside it ("src/a.luau"). Checking a folder,

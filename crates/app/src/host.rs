@@ -241,6 +241,7 @@ impl Host {
                 });
             }
             *self.sink.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.sent = Sent::default();
             WINDOW.store(false, Ordering::SeqCst);
         }
     }

@@ -19,18 +19,14 @@ const SEARCH_DESCRIPTION: usize = 160;
 /// `asset search`'s arguments.
 #[derive(Deserialize)]
 pub struct Search {
-    #[serde(default)]
     pub query: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
-    #[serde(default)]
     pub sort: Option<String>,
     #[serde(default)]
     pub roblox: bool,
-    #[serde(default)]
     pub limit: Option<u32>,
     /// The next page, as an earlier search's answer names it.
-    #[serde(default)]
     pub page: Option<String>,
 }
 

@@ -11,6 +11,7 @@
 mod assets;
 mod check;
 mod docs;
+mod download;
 mod rpc;
 mod session;
 mod studio;

@@ -562,6 +562,30 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
 }
 
 #[test]
+fn a_stale_studio_cannot_overwrite_an_edit_after_its_patch_was_evicted() {
+    let (dir, server, _host, lane) = hangar_lane();
+    server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
+    let main = main_id(&server, &lane);
+    edit(&server, &lane, "print('saved')");
+    edit(&server, &lane, "print('current')");
+    {
+        // Only a later, unrelated patch remains in the queue.
+        let mut state = server.lock();
+        let target = state.targets.get_mut(&lane).unwrap();
+        let mut latest = target.patches.pop_back().unwrap();
+        target.patch_bytes -= latest.size;
+        latest.touched.clear();
+        latest.size = PATCH_BYTES;
+        target.queue(latest);
+    }
+    let reply = server.studio_changes(1, source_change(&main, "print('stale')", Some(0)));
+    assert!(reply["skipped"][0].as_str().unwrap().contains("patch history"));
+    assert_eq!(reply["unwritten"], json!([1]));
+    let script = dir.path().join("game/src/main.server.luau");
+    assert_eq!(std::fs::read_to_string(script).unwrap(), "print('current')");
+}
+
+#[test]
 fn two_way_sync_can_be_off_and_lanes_follow_their_place() {
     let (dir, server, _host, lane) = hangar_lane();
     let folder = dir.path().join("game");
@@ -600,10 +624,21 @@ fn diverged_hydrate(server: &Arc<Server>, lane: &TargetId, bridge: u32) -> Poll 
     }
 }
 
+/// The bridge must answer while the caller waits for resolve.
+fn start_resolve(
+    server: &Arc<Server>,
+    lane: &TargetId,
+    keys: Vec<String>,
+    keep: Keep,
+) -> std::thread::JoinHandle<Result<String, String>> {
+    let (server, lane) = (Arc::clone(server), lane.clone());
+    std::thread::spawn(move || server.resolve(&lane, &keys, keep))
+}
+
 /// The resolve command bridge 1 gets, past the copy of Studio's differing scripts Use files takes
 /// first (bridge 15).
 fn resolve_command(server: &Arc<Server>) -> crate::link::Command {
-    let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a command");
+    let command = next_command(server);
     if command.action != "capture" {
         return command;
     }
@@ -646,10 +681,7 @@ fn a_divergence_is_listed_and_holds_back_studio_edits_there() {
 
     // Use files hands Studio the files' whole version of what differs: its source and the rest
     // (properties, attributes and tags, in a model).
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
-    };
+    let resolving = start_resolve(&server, &lane, vec![format!("1:{main}")], Keep::Files);
     let command = resolve_command(&server);
     let updated = &command.args["updated"][0];
     assert!(updated["source"] == "print(1)" && updated["model"].is_string(), "{updated}");
@@ -756,10 +788,7 @@ fn a_capped_hydrate_lists_the_rest_once_the_listed_are_resolved() {
     hydrate.diverged = Some(Diverged { differs: vec![main.clone()], capped: true, ..Diverged::default() });
     server.report_bridge(1, hydrate, None);
     assert!(!server.sync_answer(1).contains_key("hydrate"));
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
-    };
+    let resolving = start_resolve(&server, &lane, vec![format!("1:{main}")], Keep::Files);
     let command = resolve_command(&server);
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
     assert!(resolving.join().unwrap().is_ok());
@@ -806,10 +835,7 @@ fn use_files_from_a_tree_that_moved_on_and_the_patches_after_it_never_overlap() 
     assert_eq!(end, start + 3);
 
     // Use files gives it Lib as the files have it now.
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[], Keep::Files))
-    };
+    let resolving = start_resolve(&server, &lane, vec![], Keep::Files);
     let command = resolve_command(&server);
     assert_eq!(command.args["added"].as_array().unwrap().len(), 1, "{}", command.args);
     server.link.poll(1, Some((command.id, Ok(json!({ "kept": "files" })))), Duration::ZERO);
@@ -851,10 +877,7 @@ fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     assert!(error.contains("Use files or Keep Studio"), "{error}");
 
     // Picking a side ends the hold before Studio confirms it.
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[], Keep::Studio))
-    };
+    let resolving = start_resolve(&server, &lane, vec![], Keep::Studio);
     // The first poll may end on the nudge that tells the widget.
     let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve command");
     assert!(!server.connection_answer(1).contains_key("pending"));
@@ -886,10 +909,7 @@ fn large_keep_studio_batches_send_each_key_once_with_time_for_serialization() {
     assert_eq!(status.diverged[0].detail.as_deref(), Some("Source"));
     let mut keys: Vec<_> = status.diverged.into_iter().map(|d| d.key).collect();
     keys.extend_from_within(..);
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &keys, Keep::Studio))
-    };
+    let resolving = start_resolve(&server, &lane, keys, Keep::Studio);
     let command = resolve_command(&server);
     assert_eq!(command.args["send"].as_array().unwrap().len(), 1);
     assert_eq!(command.args["extra"].as_array().unwrap().len(), 107);
@@ -910,10 +930,7 @@ fn keeping_a_project_service_in_studio_marks_the_refusal_and_ends_the_choice() {
     found.differs = vec![service.clone()];
     server.report_bridge(1, hydrate, None);
     assert_eq!(server.writeback_for(1), Some(false));
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[], Keep::Studio))
-    };
+    let resolving = start_resolve(&server, &lane, vec![], Keep::Studio);
     let command = resolve_command(&server);
     assert_eq!(command.args["send"], json!([service]));
     // Positions refer to the original batch, including anything filtered before writeback.
@@ -943,10 +960,7 @@ fn keeping_studio_touches_the_files_only_once_studio_has_kept_its_side() {
     diverged.missing = std::mem::take(&mut diverged.differs);
     server.report_bridge(1, hydrate, None);
     let keep_studio = |answer: Result<Value, String>| {
-        let resolving = {
-            let (server, lane) = (Arc::clone(&server), lane.clone());
-            std::thread::spawn(move || server.resolve(&lane, &[], Keep::Studio))
-        };
+        let resolving = start_resolve(&server, &lane, vec![], Keep::Studio);
         let command = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a resolve");
         assert_eq!(server.writeback_for(1), Some(true), "Studio watches as it sends its side");
         server.link.poll(1, Some((command.id, answer)), Duration::ZERO);
@@ -983,10 +997,7 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
     let main = main_id(&server, &lane);
     server.report_bridge(1, writer(None, STATE_BRIDGE), None);
     server.report_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
-    let resolving = {
-        let (server, lane) = (Arc::clone(&server), lane.clone());
-        std::thread::spawn(move || server.resolve(&lane, &[format!("1:{main}")], Keep::Files))
-    };
+    let resolving = start_resolve(&server, &lane, vec![format!("1:{main}")], Keep::Files);
     let capture = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a capture");
     let roots = json!([["ServerScriptService", "Main"]]);
     assert_eq!((capture.action.as_str(), &capture.args["roots"]), ("capture", &roots));
@@ -1000,61 +1011,65 @@ fn use_files_keeps_the_scripts_it_replaces_in_the_journal() {
     assert_eq!(std::fs::read(copy).unwrap(), [0, 1, 2]);
 }
 
+fn next_command(server: &Server) -> crate::link::Command {
+    (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("a command")
+}
+
+type StudioAnswer = std::thread::JoinHandle<Result<StudioOnly, String>>;
+
+fn ask_unsaved(server: &Arc<Server>, since: Option<u64>) -> (StudioAnswer, crate::link::Command) {
+    let caller = Arc::clone(server);
+    let asking = std::thread::spawn(move || caller.studio_only(1, since, Dialect::Rojo));
+    (asking, next_command(server))
+}
+
+fn known_changes(asking: StudioAnswer) -> Unsaved {
+    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    found
+}
+
 #[test]
 fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, UNSAVED_BRIDGE), None);
-    let ask = || {
-        let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
-    };
-    let command = || (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
 
     // A bridge with no record of what its Studio opened with cannot tell.
-    let asking = ask();
-    let unsaved = command();
+    let (asking, unsaved) = ask_unsaved(&server, None);
     assert_eq!(unsaved.action, "unsaved");
     server.link.poll(1, Some((unsaved.id, Ok(json!({ "known": false })))), Duration::ZERO);
     assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unknown)));
 
-    let asking = ask();
-    let unsaved = command();
+    let (asking, unsaved) = ask_unsaved(&server, None);
     // A large Terrain comes in tiles, over as many posts as it takes.
     server.upload(1, json!({ "groups": [{ "parent": "Workspace", "count": 2, "data": "AAEC" }], "terrain": ["AwQ="] }));
     server.upload(1, json!({ "groups": [], "terrain": ["BQ=="] }));
     let changed = "Workspace.Map.Door (CFrame)";
     let known = json!({ "known": true, "groups": 1, "terrain": 2, "published": true, "changed": changed, "stamp": 7 });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    let found = known_changes(asking);
     let models: Vec<_> = found.models.iter().map(|m| (m.parent.as_str(), m.count, m.model.as_slice())).collect();
     assert_eq!(models, [("Workspace", 2, &[0, 1, 2][..])]);
     assert_eq!((found.terrain, found.cleared, found.published), (vec![vec![3, 4], vec![5]], false, true));
     assert_eq!(found.edited, Some(Edited::First(changed.into())), "an edit to the published place's own instances");
 
     // Asked again with its stamp just before the Studio ends: no edit came since.
-    let asking = {
-        let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, found.stamp, Dialect::Rojo))
-    };
-    let again = command();
+    let (asking, again) = ask_unsaved(&server, found.stamp);
     assert_eq!(again.args["since"], 7);
     let unchanged = json!({ "known": true, "unchanged": true, "stamp": 7 });
     server.link.poll(1, Some((again.id, Ok(unchanged))), Duration::ZERO);
     assert!(matches!(asking.join().unwrap(), Ok(StudioOnly::Unchanged)));
 
     // A cleared Terrain uploads nothing, and a name past its limit is cut.
-    let asking = ask();
-    let unsaved = command();
+    let (asking, unsaved) = ask_unsaved(&server, None);
     let long = "a".repeat(1000);
     let known = json!({ "known": true, "groups": 0, "published": true, "cleared": true, "changed": long });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    let found = known_changes(asking);
     assert!(found.cleared && found.terrain.is_empty());
     assert!(matches!(found.edited, Some(Edited::First(changed)) if changed.len() < long.len()));
 
     // A tile the reply counts that never arrived saves nothing.
-    let asking = ask();
-    let unsaved = command();
+    let (asking, unsaved) = ask_unsaved(&server, None);
     server.upload(1, json!({ "terrain": ["AwQ="] }));
     let known = json!({ "known": true, "groups": 0, "terrain": 2, "accounted": true });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
@@ -1072,13 +1087,12 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         (true, Some(door), Some(Edited::Unwritten(door.into(), NotWritten::Refused))),
         (true, None, Some(Edited::Service("Lighting (attribute Mood)".into()))),
     ] {
-        let asking = ask();
-        let unsaved = command();
+        let (asking, unsaved) = ask_unsaved(&server, None);
         let services = if edited.is_some() { services.clone() } else { json!([]) };
         let known = json!({ "known": true, "groups": 0, "published": false, "accounted": accounted,
             "unwritten": unwritten, "services": services });
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        let found = known_changes(asking);
         assert_eq!(found.edited, edited, "accounted: {accounted}, unwritten: {unwritten:?}");
         assert_eq!(found.unchecked, None);
     }
@@ -1102,14 +1116,13 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         ("@Mood", json!({ "hashes": { "@": 0 } }), "refused", None),
         ("Name", json!({ "name": "Main2" }), "refused", unwritten(NotWritten::Refused)),
     ] {
-        let asking = ask();
-        let unsaved = command();
+        let (asking, unsaved) = ask_unsaved(&server, None);
         let mut entry = json!({ "id": &main, "name": "Main", "edits": { key: { "what": script, "why": why } } });
         entry.as_object_mut().unwrap().extend(state.as_object().unwrap().clone());
         let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
             "unwrittenEdits": [entry], "services": [] });
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        let found = known_changes(asking);
         assert_eq!(found.edited, edited, "{key} with {state}");
     }
     // An instance past those one reply hashes is asked for, hashed, in a page of its own; one Studio
@@ -1117,30 +1130,25 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
     let state = json!({ "id": &main, "name": "Main", "hashes": { "Disabled": hash("pDisabled=f") } });
     let gone = unwritten(NotWritten::Unanswered);
     for (answer, edited) in [(Ok(json!({ "entries": [state] })), None), (Err("gone".to_string()), gone)] {
-        let asking = ask();
-        let unsaved = command();
+        let (asking, unsaved) = ask_unsaved(&server, None);
         let edits = json!({ "Enabled": { "what": script, "why": "unanswered" } });
         let entry = json!({ "id": &main, "name": "Main", "unhashed": true, "edits": edits });
         let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
             "unwrittenEdits": [entry], "services": [] });
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-        let page = command();
+        let page = next_command(&server);
         assert_eq!((page.action.as_str(), &page.args["ids"]), ("unwrittenOf", &json!([&main])));
         server.link.poll(1, Some((page.id, answer)), Duration::ZERO);
-        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        let found = known_changes(asking);
         assert_eq!(found.edited, edited);
     }
     // A capture taken again because the stamp moved is checked the same way.
-    let asking = {
-        let server = Arc::clone(&server);
-        std::thread::spawn(move || server.studio_only(1, Some(7), Dialect::Rojo))
-    };
-    let unsaved = command();
+    let (asking, unsaved) = ask_unsaved(&server, Some(7));
     let entry = json!({ "id": &main, "name": "Main2", "edits": { "Name": { "what": script, "why": "refused" } } });
     let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
         "unwrittenEdits": [entry], "services": [], "stamp": 8 });
     server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-    let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+    let found = known_changes(asking);
     assert_eq!((found.edited, found.stamp), (unwritten(NotWritten::Refused), Some(8)));
 
     // An older build leaves out `accounted`, so closing goes by what it reports and names what it
@@ -1152,14 +1160,13 @@ fn a_studio_says_what_lives_only_there_with_its_changed_terrain() {
         (true, false, None, Some(Edited::Older), Unchecked::UnwrittenAndServices),
         (true, true, Some(json!([])), None, Unchecked::Unwritten),
     ] {
-        let asking = ask();
-        let unsaved = command();
+        let (asking, unsaved) = ask_unsaved(&server, None);
         let mut known = json!({ "known": true, "groups": 0, "published": published, "tracked": tracked });
         if let Some(services) = services {
             known["services"] = services;
         }
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        let found = known_changes(asking);
         assert_eq!((found.edited, found.unchecked), (edited, Some(unchecked)), "published: {published}");
     }
 }
@@ -1187,11 +1194,7 @@ fn a_studio_hangar_does_not_sync_is_checked_against_its_files_read_as_it_closes(
         ("print(2)", "pBrightness=n2000", Some(Edited::Unwritten(script.into(), NotWritten::Unsent))),
         ("print(1)", "pBrightness=n3000", Some(Edited::Service("Lighting (Brightness)".into()))),
     ] {
-        let asking = {
-            let server = Arc::clone(&server);
-            std::thread::spawn(move || server.studio_only(1, None, Dialect::Rojo))
-        };
-        let unsaved = (0..2).find_map(|_| server.link.poll(1, None, Duration::from_secs(5))).expect("unsaved");
+        let (asking, unsaved) = ask_unsaved(&server, None);
         // The bridge tells what lives only there by the files' paths and classes.
         let scripts = json!(["ServerScriptService", "ServerScriptService", [["Main", "Script", []]]]);
         assert!(unsaved.args["mapped"].as_array().unwrap().contains(&scripts), "{}", unsaved.args);
@@ -1202,7 +1205,7 @@ fn a_studio_hangar_does_not_sync_is_checked_against_its_files_read_as_it_closes(
         let known = json!({ "known": true, "groups": 0, "published": false, "accounted": true,
             "unwrittenEdits": [entry], "services": services });
         server.link.poll(1, Some((unsaved.id, Ok(known))), Duration::ZERO);
-        let Ok(StudioOnly::Known(found)) = asking.join().unwrap() else { panic!("the Studio can tell") };
+        let found = known_changes(asking);
         assert_eq!(found.edited, edited, "{source}, {brightness}");
     }
 }
@@ -1765,6 +1768,24 @@ fn an_upload_belongs_to_the_command_its_bridge_runs() {
 }
 
 #[test]
+fn idle_pruning_sleeps_until_a_real_change_even_for_unassigned_studios() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new(dir.path().into(), Arc::new(TestHost::default()));
+    let generation = || *server.changes.0.lock().unwrap();
+    let start = generation();
+    assert_eq!(server.prune(), None);
+    assert_eq!(start, generation(), "a no-op prune must not wake itself");
+    server.report_bridge(1, synced(None), None);
+    assert_ne!(start, generation(), "the first Studio needs a deadline even without a target");
+    let seen = generation();
+    server.shutdown();
+    assert_ne!(seen, generation());
+    // The shutdown already happened between checking the deadline and going to sleep.
+    server.wait_after(seen, Some(Duration::from_secs(1)));
+    assert!(!server.prune_and_wait());
+}
+
+#[test]
 fn pruning_waits_out_a_long_command_and_stops_with_the_server() {
     let (_dir, server, host, _lane) = hangar_lane();
     host.processes.lock().unwrap().insert(1, (100, 100));
@@ -1871,4 +1892,20 @@ fn kept_patches_stay_under_their_byte_budget() {
     // One patch bigger than the whole budget is still kept, alone.
     target.queue(queued(21, PATCH_BYTES * 2));
     assert_eq!(target.patches.iter().map(|q| q.revision).collect::<Vec<_>>(), vec![21]);
+    assert_eq!(target.patch_bytes, PATCH_BYTES * 2);
+
+    // A protected Studio keeps writing from the revision it matched. Evicting its own
+    // changes is safe, but it cannot write across an evicted edit by someone else.
+    target.clear_patches();
+    for revision in 1..=4 {
+        target.queue(Queued { origin: Some(7), ..queued(revision, PATCH_BYTES) });
+    }
+    assert!(target.covers(7, 0));
+    assert!(!target.covers(8, 0));
+    target.queue(queued(5, PATCH_BYTES));
+    for revision in 6..=8 {
+        target.queue(Queued { origin: Some(7), ..queued(revision, PATCH_BYTES) });
+    }
+    assert!(!target.covers(7, 4));
+    assert!(target.covers(7, 5));
 }

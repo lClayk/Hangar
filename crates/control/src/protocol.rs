@@ -218,13 +218,9 @@ pub enum HostKind {
 /// changed.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct SetTask {
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub goal: Option<String>,
-    #[serde(default)]
     pub outcome: Option<TaskOutcome>,
-    #[serde(default)]
     pub summary: Option<String>,
 }
 
@@ -240,7 +236,6 @@ pub enum TaskOutcome {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ActionRequest {
     /// None: the game's test experience, or its only one (`Workspace::default_env`).
-    #[serde(default)]
     pub env: Option<Env>,
     #[serde(flatten)]
     pub call: CloudCall,
@@ -257,19 +252,13 @@ pub enum CloudCall {
     /// entry keys (`list_entries`; scope `-` lists every scope). Both: one entry (`get_entry`), as
     /// it was at `revision` (`get_revision`), or with `revisions`, its revisions (`list_revisions`).
     ReadDatastore {
-        #[serde(default)]
         datastore: Option<String>,
-        #[serde(default)]
         entry: Option<String>,
-        #[serde(default)]
         scope: Option<String>,
         /// For lists: only names starting with this.
-        #[serde(default)]
         prefix: Option<String>,
         /// For lists: the next page, from the previous reply.
-        #[serde(default)]
         page_token: Option<String>,
-        #[serde(default)]
         revision: Option<String>,
         #[serde(default)]
         revisions: bool,
@@ -286,15 +275,12 @@ pub enum CloudCall {
         datastore: String,
         entry: String,
         value: Value,
-        #[serde(default)]
         scope: Option<String>,
         /// User IDs, as numbers or as `read_datastore` gives them (`users/123`).
         #[serde(default, deserialize_with = "user_ids")]
         users: Option<Vec<u64>>,
-        #[serde(default)]
         attributes: Option<Value>,
         /// The etag a read gave: the write fails if the entry changed since.
-        #[serde(default)]
         etag: Option<String>,
         /// An ordered data store, whose values are whole numbers and have no users or attributes.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -304,7 +290,6 @@ pub enum CloudCall {
     DeleteEntry {
         datastore: String,
         entry: String,
-        #[serde(default)]
         scope: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
@@ -314,7 +299,6 @@ pub enum CloudCall {
         datastore: String,
         entry: String,
         amount: i64,
-        #[serde(default)]
         scope: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ordered: bool,
@@ -331,11 +315,9 @@ pub enum CloudCall {
     /// No `entry`: a sorted map's items in order. Else one item.
     ReadMemory {
         map: String,
-        #[serde(default)]
         entry: Option<String>,
         #[serde(default)]
         descending: bool,
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// Sets a sorted map item, creating it if missing.
@@ -346,7 +328,6 @@ pub enum CloudCall {
         /// How long it lives, at most 45 days (`hangar_cloud::MAX_TTL_SECS`).
         ttl_secs: u64,
         /// A string or number Roblox sorts by before the item's key.
-        #[serde(default)]
         sort_key: Option<Value>,
     },
     DeleteMemory {
@@ -356,19 +337,15 @@ pub enum CloudCall {
     QueueAdd {
         queue: String,
         value: Value,
-        #[serde(default)]
         ttl_secs: Option<u64>,
         /// Higher goes nearer the front.
-        #[serde(default)]
         priority: Option<f64>,
     },
     /// Reads items from a queue's front, hidden from other readers for `invisible_secs` (Roblox's
     /// default 30) unless `QueueDiscard` removes them first.
     QueueRead {
         queue: String,
-        #[serde(default)]
         count: Option<u32>,
-        #[serde(default)]
         invisible_secs: Option<u64>,
     },
     QueueDiscard {
@@ -390,10 +367,8 @@ pub enum CloudCall {
     /// Restarts the experience's servers that run an older version of one of the game's places,
     /// else of every place, so players get the latest publish (`restart_servers`).
     RestartServers {
-        #[serde(default)]
         place: Option<String>,
         /// Matchmaking stops at once but old servers stay up this long, 1 to 60.
-        #[serde(default)]
         bleed_off_minutes: Option<u32>,
     },
     /// Runs Luau in the place on Roblox's servers and waits for it (`run_luau`).
@@ -401,10 +376,8 @@ pub enum CloudCall {
         place: String,
         code: String,
         /// A place version; the latest when absent.
-        #[serde(default)]
         version: Option<u64>,
         /// The script's own limit, at most 5 min; Roblox's default (5 min) when absent.
-        #[serde(default)]
         timeout_secs: Option<u64>,
     },
     /// Uploads a file as a new asset (`upload_asset`); the format comes from its extension.
@@ -416,17 +389,13 @@ pub enum CloudCall {
         #[serde(rename = "type")]
         asset_type: AssetType,
         /// Owned by this group; by the key's user when absent.
-        #[serde(default)]
         group: Option<u64>,
     },
     /// Changes an asset's name or description, or uploads a new version of a model's file.
     UpdateAsset {
         asset: u64,
-        #[serde(default)]
         file: Option<PathBuf>,
-        #[serde(default)]
         name: Option<String>,
-        #[serde(default)]
         description: Option<String>,
     },
     /// Lets the game's experience use assets, for good: Roblox never takes a grant back.
@@ -438,7 +407,6 @@ pub enum CloudCall {
     },
     AssetVersions {
         asset: u64,
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// Makes an older version the asset's latest again.
@@ -454,7 +422,6 @@ pub enum CloudCall {
     },
     /// The experience's developer products, a page at a time (`list_items`).
     ListProducts {
-        #[serde(default)]
         page_token: Option<String>,
     },
     GetProduct {
@@ -472,22 +439,17 @@ pub enum CloudCall {
         fields: ItemFields,
     },
     ListPasses {
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// The experience's badges, from Roblox's public API.
     ListBadges {
-        #[serde(default)]
         page_token: Option<String>,
     },
     EditBadge {
         badge: u64,
-        #[serde(default)]
         name: Option<String>,
-        #[serde(default)]
         description: Option<String>,
         /// Whether players can earn it.
-        #[serde(default)]
         enabled: Option<bool>,
     },
     GetPass {
@@ -505,13 +467,11 @@ pub enum CloudCall {
     /// The experience's settings, and a place's: one of the game's by name, else the root place,
     /// whose name and description are the experience's (`get_universe`, `get_place`).
     ReadSettings {
-        #[serde(default)]
         place: Option<String>,
     },
     /// Changes the given settings (`update_universe`); `name`, `description` and `server_size` are
     /// the place's, as `ReadSettings` picks it (`update_place`).
     EditSettings {
-        #[serde(default)]
         place: Option<String>,
         #[serde(flatten)]
         settings: SettingsChange,
@@ -524,9 +484,7 @@ pub enum CloudCall {
     /// A place's saved and published versions, newest first: one of the game's places by name,
     /// else the root place.
     PlaceVersions {
-        #[serde(default)]
         place: Option<String>,
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// No `user`: the experience's bans. With `logs`, who banned and unbanned whom (only `user`'s
@@ -536,7 +494,6 @@ pub enum CloudCall {
         user: Option<u64>,
         #[serde(default)]
         logs: bool,
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// Bans a player from the experience; until lifted when `duration_secs` is absent.
@@ -546,9 +503,7 @@ pub enum CloudCall {
         /// What the player sees.
         display_reason: String,
         /// What moderators see; default the display reason.
-        #[serde(default)]
         private_reason: Option<String>,
-        #[serde(default)]
         duration_secs: Option<u64>,
         /// Leave the player's other accounts unbanned.
         #[serde(default)]
@@ -560,7 +515,6 @@ pub enum CloudCall {
     },
     /// The experience's secrets, by ID, without their values.
     ListSecrets {
-        #[serde(default)]
         page_token: Option<String>,
     },
     /// Sets a secret the experience's servers read with HttpService:GetSecret, creating it if
@@ -568,7 +522,6 @@ pub enum CloudCall {
     SetSecret {
         secret: String,
         value: String,
-        #[serde(default)]
         domain: Option<String>,
     },
     DeleteSecret {
@@ -698,39 +651,27 @@ impl CloudCall {
 /// A developer product's or game pass's fields to set; `None` leaves one as it is.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct ItemFields {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
     /// In Robux.
-    #[serde(default)]
     pub price: Option<u64>,
-    #[serde(default)]
     pub for_sale: Option<bool>,
     /// Roblox's price optimization sets the price.
-    #[serde(default)]
     pub managed_pricing: Option<bool>,
     /// A PNG, JPEG or BMP file for its icon, relative to the agent's working directory.
-    #[serde(default)]
     pub icon: Option<PathBuf>,
 }
 
 /// Experience and place settings to change; `None` leaves one as it is.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct SettingsChange {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub server_size: Option<u32>,
-    #[serde(default)]
     pub voice_chat: Option<bool>,
     /// Turns private servers on at this price in Robux.
-    #[serde(default)]
     pub private_server_price: Option<u64>,
     /// false turns private servers off.
-    #[serde(default)]
     pub private_servers: Option<bool>,
     /// The devices players may join from, those given set on or off.
     #[serde(default)]
@@ -928,7 +869,6 @@ pub struct LuauResult {
     /// Output printed while it ran.
     pub output: Vec<OutputLine>,
     /// What two-way sync wrote to files for the edits it made in Studio.
-    #[serde(default)]
     pub wrote: Option<StudioWrite>,
     /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
     /// this Edit-mode call saw the latest file edits.
@@ -949,93 +889,70 @@ pub struct StudioCall {
     pub context: LuauContext,
 }
 
-/// The bridge's Studio tools.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StudioTool {
-    Tree,
-    Search,
-    Inspect,
-    Source,
-    Selection,
-    Set,
-    Create,
-    Delete,
-    Clone,
-    Move,
-    Insert,
-    Write,
+// Serialization and activity must use the same tool name, including for older bridges.
+macro_rules! studio_tools {
+    ($($(#[$doc:meta])* $tool:ident => $name:literal,)*) => {
+        /// The bridge's Studio tools.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+        pub enum StudioTool {
+            $($(#[$doc])* #[serde(rename = $name)] $tool,)*
+        }
+
+        impl StudioTool {
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$tool => $name,)* }
+            }
+        }
+    };
+}
+
+studio_tools! {
+    Tree => "tree",
+    Search => "search",
+    Inspect => "inspect",
+    Source => "source",
+    Selection => "selection",
+    Set => "set",
+    Create => "create",
+    Delete => "delete",
+    Clone => "clone",
+    Move => "move",
+    Insert => "insert",
+    Write => "write",
     /// Several changes in one undo step: `{ "ops": [{ "action": "set", ... }] }`.
-    Batch,
+    Batch => "batch",
     // Bridge 18:
     /// Look inside a Creator Store asset without inserting it.
-    Preview,
+    Preview => "preview",
     /// Save instances as a binary model, posted to /upload: `{ "paths" }`.
-    Save,
+    Save => "save",
     /// Put a binary model's instances under a parent: `{ "parent", "data" }` (base64).
-    Load,
+    Load => "load",
     /// Find and replace in texts with Lua's gsub; changes nothing in Studio.
-    Gsub,
+    Gsub => "gsub",
     /// A playtest's players; with `count`, waits until that many are ready.
-    Players,
-    AddPlayers,
+    Players => "players",
+    AddPlayers => "add_players",
     /// A client leaves the playtest.
-    Leave,
+    Leave => "leave",
     /// Test args for the next playtest, its end value, or the last one's result.
-    Test,
+    Test => "test",
     /// Keyboard, mouse and character input in a client.
-    Input,
+    Input => "input",
     /// Device and network simulation.
-    Simulate,
+    Simulate => "simulate",
     /// The script profiler.
-    Profile,
-    Memory,
+    Profile => "profile",
+    Memory => "memory",
     /// SceneAnalysisService.
-    Scene,
-    Breakpoint,
+    Scene => "scene",
+    Breakpoint => "breakpoint",
     /// A model from a prompt, through GenerationService.
-    Generate,
+    Generate => "generate",
     // Bridge 21:
     /// A MicroProfiler capture (or a dump, `data`) summed up; Edit mode and a server also post the
     /// capture to /upload.
-    Microprofiler,
-}
-
-impl StudioTool {
-    /// Its name on the wire, as activity shows it.
-    pub fn name(self) -> &'static str {
-        match self {
-            StudioTool::Tree => "tree",
-            StudioTool::Search => "search",
-            StudioTool::Inspect => "inspect",
-            StudioTool::Source => "source",
-            StudioTool::Selection => "selection",
-            StudioTool::Set => "set",
-            StudioTool::Create => "create",
-            StudioTool::Delete => "delete",
-            StudioTool::Clone => "clone",
-            StudioTool::Move => "move",
-            StudioTool::Insert => "insert",
-            StudioTool::Write => "write",
-            StudioTool::Batch => "batch",
-            StudioTool::Preview => "preview",
-            StudioTool::Save => "save",
-            StudioTool::Load => "load",
-            StudioTool::Gsub => "gsub",
-            StudioTool::Players => "players",
-            StudioTool::AddPlayers => "add_players",
-            StudioTool::Leave => "leave",
-            StudioTool::Test => "test",
-            StudioTool::Input => "input",
-            StudioTool::Simulate => "simulate",
-            StudioTool::Profile => "profile",
-            StudioTool::Memory => "memory",
-            StudioTool::Scene => "scene",
-            StudioTool::Breakpoint => "breakpoint",
-            StudioTool::Generate => "generate",
-            StudioTool::Microprofiler => "microprofiler",
-        }
-    }
+    Microprofiler => "microprofiler",
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -1043,7 +960,6 @@ pub struct StudioReply {
     /// The tool's result; a synced instance carries `file`, the file it comes from.
     pub result: Value,
     /// What two-way sync wrote to files for the edits it made.
-    #[serde(default)]
     pub wrote: Option<StudioWrite>,
     /// A tool Hangar hears nothing from (Rojo, Argon) syncs the place: why it cannot tell whether
     /// this Edit-mode call saw the latest file edits.
@@ -1081,9 +997,7 @@ pub struct PlaytestStatus {
 /// errors stay longer than other lines, so a chatty game never pushes out its first errors.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ReadOutput {
-    #[serde(default)]
     pub after: Option<u64>,
-    #[serde(default)]
     pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
@@ -1139,18 +1053,15 @@ pub struct PlaceInfo {
 /// by nothing; so do a new temporary `baseplate` and a place `file` in the agent's working directory.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct OpenPlace {
-    #[serde(default)]
     pub place: Option<String>,
-    #[serde(default)]
     pub place_id: Option<u64>,
     /// A saved version, as numbered in the place's version history.
-    #[serde(default)]
     pub version: Option<u64>,
+    /// A temporary file preview with the same ownership and close rules as `file`.
     #[serde(default)]
     pub baseplate: bool,
     /// An .rbxl or .rbxlx preview, relative to the agent's working directory. When picked
     /// as a lane, only its opener can ask its unshared window to close.
-    #[serde(default)]
     pub file: Option<PathBuf>,
 }
 
@@ -1183,14 +1094,13 @@ pub struct SetupInfo {
 
 /// Opens the session's lane on a place (the place's folder in the session's working copy, synced
 /// into a Studio of its own), or closes it; the owner's lane when the call has one (see `owner`).
-/// Replies with the lane, None once closed, or the closed lane (studio `Closed`) with `saved` when
-/// closing said what it did with work that lived only in its Studio.
+/// Replies with the opened lane or the closed lane (studio `Closed`) with the outcome in `saved`.
+/// None means the caller had no active lane to close.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LaneCall {
     Open {
         /// One of the game's places; not needed with `studio`, or when the game has one place.
-        #[serde(default)]
         place: Option<String>,
         /// A lane only this session uses, a Studio of its own built from the files, even in the game
         /// folder or beside other sessions in the same working copy.
@@ -1198,14 +1108,11 @@ pub enum LaneCall {
         separate: bool,
         /// Work in an open Studio instead, by the number sync status lists it under: a baseplate, a
         /// place file, or a place of no game. Nothing syncs into one that syncs no place.
-        #[serde(default)]
         studio: Option<u64>,
         /// Studio without a window; None leaves it to the user's setting.
-        #[serde(default)]
         hidden: Option<bool>,
         /// Playtests in the lane's Studio keep the user's cursor, hidden or shown; None keeps it while
         /// hidden. The user's keep cursor setting can overrule it. Each open says it again.
-        #[serde(default)]
         keep_cursor: Option<bool>,
     },
     Close {
@@ -1232,6 +1139,9 @@ pub struct Lane {
     /// An open Studio picked by number (`LaneCall::Open::studio`), not a place's own or a lane's.
     #[serde(default)]
     pub picked: bool,
+    /// The Studio number when this caller picked its own standalone preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<u64>,
     /// How many other sessions work in the same Studio.
     #[serde(default)]
     pub shared: usize,
@@ -1258,7 +1168,6 @@ pub struct ListStudios;
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SaveStudio {
     /// The version's title in the place's version history.
-    #[serde(default)]
     pub notes: Option<String>,
 }
 
@@ -1283,7 +1192,6 @@ pub struct StudioChoice {
     /// The place's name in Studio.
     pub name: String,
     /// The lane it is, as "Lobby lane 2"; None for one of the user's own Studios.
-    #[serde(default)]
     pub lane: Option<String>,
 }
 
@@ -1350,7 +1258,6 @@ pub enum PlaceChange {
         /// Unique within the game.
         name: String,
         /// Its project folder, inside the agent's working directory; the game folder when absent.
-        #[serde(default)]
         folder: Option<PathBuf>,
         #[serde(flatten)]
         link: PlaceLink,
@@ -1392,7 +1299,6 @@ pub enum SyncCall {
     Status,
     Build {
         path: PathBuf,
-        #[serde(default)]
         place: Option<String>,
     },
     Resolve {
@@ -1407,7 +1313,6 @@ pub enum SyncCall {
         studio: u64,
         path: PathBuf,
         /// The project's name; the folder's when absent.
-        #[serde(default)]
         name: Option<String>,
     },
     Barrier,
@@ -1465,7 +1370,6 @@ pub struct TargetSync {
     pub mode: SyncMode,
     pub state: SyncState,
     /// A tool server's port.
-    #[serde(default)]
     pub port: Option<u16>,
     /// Hangar sync: changes synced since it started.
     pub revision: u64,
@@ -1491,17 +1395,49 @@ pub struct TargetSync {
     #[serde(default)]
     pub diverged: Vec<Divergence>,
     /// The folder holding copies of files two-way sync overwrote or deleted.
-    #[serde(default)]
     pub journal: Option<PathBuf>,
     /// Team Create: the user whose Studio syncs this place instead.
-    #[serde(default)]
     pub locked_by: Option<String>,
     /// What to know or do about its sync: Rojo waits for an answer in Studio, or two tools sync it.
-    #[serde(default)]
     pub warning: Option<String>,
     /// A lane or place that syncs with Rojo: where Rojo stands, and its backups.
-    #[serde(default)]
     pub rojo: Option<RojoSync>,
+}
+
+impl TargetSync {
+    /// The agent-facing subset of a host's status. Process IDs, selection and plugin details
+    /// stay with the host. Only Hangar sync writes back or syncs into playtests.
+    pub fn from_status(
+        target: String,
+        folder: PathBuf,
+        mode: SyncMode,
+        sync: hangar_core::SyncStatus,
+        writeback: bool,
+        protected: bool,
+        playtest_sync: bool,
+    ) -> Self {
+        let hangar = mode == SyncMode::Hangar;
+        Self {
+            target,
+            folder,
+            mode,
+            state: sync.state,
+            port: sync.port,
+            revision: sync.revision,
+            studios: sync.studios.into_iter().map(|s| StudioSync { applied: s.applied, problem: s.problem }).collect(),
+            errors: sync.errors,
+            log: sync.log,
+            writeback: hangar && writeback,
+            protected,
+            playtest_sync: hangar && playtest_sync,
+            one_way: sync.one_way,
+            diverged: sync.diverged,
+            journal: sync.journal,
+            locked_by: sync.locked_by,
+            warning: sync.warning,
+            rojo: sync.rojo,
+        }
+    }
 }
 
 /// Starts (`on`) or stops one of the game's places' own sync, as the tray's Sync menu does: `place`,
@@ -1509,7 +1445,6 @@ pub struct TargetSync {
 /// sentence. A protected place's sync is the user's alone.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PlaceSync {
-    #[serde(default)]
     pub place: Option<String>,
     pub on: bool,
 }
@@ -1519,9 +1454,7 @@ pub struct PlaceSync {
 /// place's own sync; else the session's lane. At most `limit` of the newest lines (default 200).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct SyncLog {
-    #[serde(default)]
     pub place: Option<String>,
-    #[serde(default)]
     pub limit: Option<u32>,
 }
 
@@ -1537,9 +1470,7 @@ pub struct SyncLog {
 /// (5 by default), with a storyboard of `frames` of its frames.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
-    #[serde(default)]
     pub instance: Option<String>,
-    #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]
     pub context: LuauContext,
@@ -1634,10 +1565,8 @@ pub struct RenderedImage {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct StudioSync {
-    #[serde(default)]
     pub applied: Option<u64>,
     /// Why it cannot sync.
-    #[serde(default)]
     pub problem: Option<String>,
 }
 
@@ -1662,10 +1591,8 @@ pub struct Skill {
     pub summary: String,
     pub body: String,
     /// The GitHub file it was imported from, if any.
-    #[serde(default)]
     pub source: Option<String>,
     /// Whether the last update check found a newer version there; None when never checked.
-    #[serde(default)]
     pub update: Option<bool>,
 }
 

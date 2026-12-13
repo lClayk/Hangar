@@ -525,6 +525,8 @@ impl WatchedTree {
 
 struct Target {
     folder: PathBuf,
+    /// Invalidates a slow project load on stop, including removal and reuse of the same id.
+    generation: Arc<()>,
     /// None: a Studio-only target, which never syncs.
     project_file: Option<String>,
     /// While it syncs.
@@ -533,6 +535,10 @@ struct Target {
     /// load.
     revision: u64,
     patches: VecDeque<Queued>,
+    patch_bytes: usize,
+    /// If the last evicted patches all came from one Studio, that Studio and the first
+    /// revision of its uninterrupted run. A protected Studio never gets its own patches back.
+    evicted_writes: Option<(u64, u64)>,
     file_errors: Vec<String>,
     /// The tree's place rules, as of its last refresh: which Studios may sync it.
     places: hangar_sync::PlaceRules,
@@ -559,10 +565,13 @@ impl Target {
     fn new(folder: PathBuf, project_file: Option<String>) -> Target {
         Target {
             folder,
+            generation: Arc::new(()),
             project_file,
             hangar: None,
             revision: 0,
             patches: VecDeque::new(),
+            patch_bytes: 0,
+            evicted_writes: None,
             file_errors: Vec::new(),
             places: hangar_sync::PlaceRules::default(),
             unscriptable: Vec::new(),
@@ -579,11 +588,28 @@ impl Target {
 
     /// Keep a patch for Studios catching up, dropping the oldest past PATCHES_KEPT or PATCH_BYTES.
     fn queue(&mut self, queued: Queued) {
+        self.patch_bytes += queued.size;
         self.patches.push_back(queued);
-        let mut size: usize = self.patches.iter().map(|q| q.size).sum();
-        while self.patches.len() > PATCHES_KEPT || (size > PATCH_BYTES && self.patches.len() > 1) {
-            size -= self.patches.pop_front().map_or(0, |q| q.size);
+        while self.patches.len() > PATCHES_KEPT || (self.patch_bytes > PATCH_BYTES && self.patches.len() > 1) {
+            let old = self.patches.pop_front().expect("over budget");
+            self.patch_bytes -= old.size;
+            if old.origin != self.evicted_writes.map(|(writer, _)| writer) {
+                self.evicted_writes = old.origin.map(|writer| (writer, old.revision));
+            }
         }
+    }
+
+    fn clear_patches(&mut self) {
+        self.patches.clear();
+        self.patch_bytes = 0;
+        self.evicted_writes = None;
+    }
+
+    /// Can we still check every change since `at` that this Studio didn't make itself?
+    fn covers(&self, bridge: u64, at: u64) -> bool {
+        let next = at.saturating_add(1);
+        self.patches.front().is_none_or(|first| first.revision <= next)
+            || self.evicted_writes.is_some_and(|(writer, first)| writer == bridge && first <= next)
     }
 }
 
@@ -765,20 +791,14 @@ struct Ahead {
 impl Ahead {
     /// What Use files gives from `tree`, adding the subtrees of `added`.
     fn of(tree: &Tree, added: &[String]) -> Ahead {
-        fn walk(node: &Value, parent: &str, inside: bool, roots: &HashSet<&str>, ahead: &mut Ahead) {
-            let Some(id) = node.get("id").and_then(Value::as_str) else { return };
-            let inside = inside || roots.contains(id);
-            if inside {
+        let mut ahead = Ahead { revision: tree.revision(), parents: HashMap::new(), added: HashSet::new() };
+        let roots: HashSet<_> = added.iter().map(String::as_str).collect();
+        tree.visit_ids(|id, parent| {
+            if roots.contains(id) || ahead.added.contains(parent) {
                 ahead.added.insert(id.to_string());
             }
             ahead.parents.insert(id.to_string(), parent.to_string());
-            for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
-                walk(child, id, inside, roots, ahead);
-            }
-        }
-        let mut ahead = Ahead { revision: tree.revision(), parents: HashMap::new(), added: HashSet::new() };
-        let roots = added.iter().map(String::as_str).collect();
-        walk(&tree.hydrate(), "", false, &roots, &mut ahead);
+        });
         ahead
     }
 
@@ -790,9 +810,15 @@ impl Ahead {
         let Ahead { parents, added, .. } = self;
         let parents = &*parents;
         // Only a node the tree still has can hold one Use files added (one removed, then back).
-        let removed = patch["removed"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        for id in removed.filter(|id| parents.contains_key(*id)) {
-            added.retain(|kept| !within(parents, kept, id));
+        let removed: HashSet<_> = patch["removed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| parents.contains_key(*id))
+            .collect();
+        if !removed.is_empty() {
+            added.retain(|kept| !within(parents, kept, &removed));
         }
         let text = |entry: &Value, key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
         let here = |id: &Option<String>| id.as_ref().is_some_and(|id| parents.contains_key(id) && !added.contains(id));
@@ -812,10 +838,10 @@ impl Ahead {
     }
 }
 
-/// Whether `id` is `ancestor` or below it, by `parents`.
-fn within<'a>(parents: &'a HashMap<String, String>, mut id: &'a str, ancestor: &str) -> bool {
+/// Whether `id` is one of `removed` or below one of them, by `parents`.
+fn within<'a>(parents: &'a HashMap<String, String>, mut id: &'a str, removed: &HashSet<&str>) -> bool {
     loop {
-        if id == ancestor {
+        if removed.contains(id) {
             return true;
         }
         match parents.get(id) {
@@ -1184,6 +1210,7 @@ impl Server {
             let syncs: Vec<Arc<WatchedTree>> = state.targets.values_mut().filter_map(|t| t.hangar.take()).collect();
             (syncs, state.bridge_port.take())
         };
+        self.link.shutdown();
         drop((port, syncs));
         // Wakes `keep_pruning`'s thread, which ends.
         self.bump();
@@ -1229,10 +1256,17 @@ impl Server {
 
     /// Block until the next change, or `timeout` (None: no limit). For a host's idle loop.
     pub fn wait_change(&self, timeout: Option<Duration>) {
+        let seen = *self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.wait_after(seen, timeout);
+    }
+
+    fn wait_after(&self, seen: u64, timeout: Option<Duration>) {
         let guard = self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
-        let seen = *guard;
-        let wait = timeout.unwrap_or(Duration::from_secs(24 * 3600));
-        let _ = self.changes.1.wait_timeout_while(guard, wait, |count| *count == seen);
+        if let Some(wait) = timeout {
+            drop(self.changes.1.wait_timeout_while(guard, wait, |count| *count == seen));
+        } else {
+            drop(self.changes.1.wait_while(guard, |count| *count == seen));
+        }
     }
 
     /// Log a line for a target, such as a tool server's output.
@@ -1381,11 +1415,11 @@ impl Server {
     /// to the log. Hosts call it before starting a tool's server too (Rojo, Argon), so every mode
     /// fails with the same words instead of the OS error the tool's start would give.
     pub fn find_project(&self, id: &TargetId) -> Result<String, String> {
-        let (folder, project) = {
+        let (folder, project, generation) = {
             let mut state = self.lock();
             let target = state.target(id)?;
             let project = target.project_file.clone().ok_or_else(|| format!("{id} has no Rojo project to sync"))?;
-            (target.folder.clone(), project)
+            (target.folder.clone(), project, target.generation.clone())
         };
         if folder.join(&project).is_file() {
             return Ok(project);
@@ -1395,14 +1429,19 @@ impl Server {
             self.log(id, &line);
             line
         })?;
-        self.lock().target(id)?.project_file = Some(found.clone());
+        let mut state = self.lock();
+        let target = state.target(id)?;
+        if !Arc::ptr_eq(&target.generation, &generation) {
+            return Err(format!("{id} changed while finding its project"));
+        }
+        target.project_file = Some(found.clone());
         Ok(found)
     }
 
     /// Start the target's sync: load its tree, watch its files, and write its sourcemap. A sync
     /// already running is kept. Blocks while the project loads.
     pub fn start(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
-        let folder = {
+        let (folder, generation) = {
             let mut state = self.lock();
             if state.closing {
                 return Err("Hangar is closing".into());
@@ -1411,7 +1450,7 @@ impl Server {
             if target.hangar.is_some() {
                 return Ok(());
             }
-            target.folder.clone()
+            (target.folder.clone(), target.generation.clone())
         };
         let project = self.find_project(id)?;
         let tree = Tree::open(&folder.join(&project))
@@ -1424,13 +1463,19 @@ impl Server {
         {
             let mut guard = self.lock();
             let state = &mut *guard;
+            if state.closing {
+                return Err("Hangar is closing".into());
+            }
             let target = state.target(id)?;
+            if !Arc::ptr_eq(&target.generation, &generation) {
+                return Err(format!("{id} stopped while loading its project"));
+            }
             if target.hangar.is_some() {
                 return Ok(()); // started by another caller meanwhile
             }
             target.hangar = Some(Arc::clone(&sync));
             (target.revision, target.fresh) = (0, None);
-            target.patches.clear();
+            target.clear_patches();
             (target.file_errors, target.places, target.unscriptable) = (errors.clone(), places, unscriptable);
             // Studios that synced an earlier tree match this one first.
             for bridge in state.bridges.values_mut().filter(|b| b.target.as_ref() == Some(id)) {
@@ -1455,12 +1500,17 @@ impl Server {
                 drop(sync.watcher.set(watcher));
             }
             Err(error) => {
-                if let Some(target) = self.lock().targets.get_mut(id) {
+                if let Some(target) = self.lock().targets.get_mut(id)
+                    && target.hangar.as_ref().is_some_and(|active| Arc::ptr_eq(active, &sync))
+                {
                     target.hangar = None;
                 }
                 self.log(id, &error);
                 return Err(error);
             }
+        }
+        if !self.lock().target(id)?.hangar.as_ref().is_some_and(|active| Arc::ptr_eq(active, &sync)) {
+            return Err(format!("{id} stopped while starting its watcher"));
         }
         if let Err(error) = sync.update_files() {
             self.log(id, &error);
@@ -1480,7 +1530,8 @@ impl Server {
         let hangar = {
             let mut state = self.lock();
             let Some(target) = state.targets.get_mut(id) else { return };
-            target.patches.clear();
+            target.generation = Arc::new(());
+            target.clear_patches();
             target.fresh = None;
             target.hangar.take()
         };
@@ -1502,11 +1553,11 @@ impl Server {
         base: Option<&[u8]>,
         dialect: Dialect,
     ) -> Result<Vec<u8>, String> {
-        let (sync, project) = {
+        let (sync, project, generation) = {
             let mut state = self.lock();
             let target = state.target(id)?;
             let project = target.project_file.as_ref().map(|file| target.folder.join(file));
-            (target.hangar.clone(), project)
+            (target.hangar.clone(), project, target.generation.clone())
         };
         let (bytes, revision) = match (&sync, project) {
             (Some(sync), _) => {
@@ -1516,7 +1567,18 @@ impl Server {
             (None, Some(project)) => (Tree::open_as(&project, dialect)?.place_file_over(base, attributes)?, None),
             (None, None) => return Err(format!("{id} has no Rojo project to build")),
         };
-        self.lock().target(id)?.fresh = revision;
+        let mut state = self.lock();
+        if state.closing {
+            return Err("Hangar is closing".into());
+        }
+        let target = state.target(id)?;
+        if !Arc::ptr_eq(&target.generation, &generation) {
+            return Err(format!("{id} stopped while building its place"));
+        }
+        // A restart while building must hydrate the new tree on the first poll.
+        target.fresh = revision.filter(|_| {
+            sync.as_ref().zip(target.hangar.as_ref()).is_some_and(|(old, current)| Arc::ptr_eq(old, current))
+        });
         Ok(bytes)
     }
 
@@ -1658,6 +1720,16 @@ impl Server {
             stateless(&mut tree);
         }
         let mut state = self.lock();
+        // A hydrate can take long enough for a stop, restart or reroute.
+        let active = state
+            .bridges
+            .get(&bridge)
+            .and_then(|b| b.target.as_ref())
+            .and_then(|id| state.targets.get(id))
+            .and_then(|t| t.hangar.as_ref());
+        if !active.is_some_and(|active| Arc::ptr_eq(active, &sync)) {
+            return Map::new();
+        }
         let Some(b) = state.bridges.get_mut(&bridge) else { return Map::new() };
         b.sync.owned_sent = true;
         if hydrate {
@@ -1730,9 +1802,22 @@ impl Server {
     /// the change for its other Studios. Answers the bridge with the new ids of what it renamed,
     /// moved and added, and what was not written.
     pub(crate) fn studio_changes(&self, bridge: u64, body: Changes) -> Value {
-        // Every change, counted from 1, when none is written.
-        let all: Vec<usize> = (1..=body.changes.len()).collect();
-        let refused = |why: String| json!({ "remap": [], "adopted": [], "skipped": [why], "unwritten": all });
+        let refused = |why: String| {
+            let all: Vec<usize> = (1..=body.changes.len()).collect();
+            json!({ "remap": [], "adopted": [], "skipped": [why], "unwritten": all })
+        };
+        let sync = {
+            let state = self.lock();
+            let target = state.bridges.get(&bridge).filter(|b| b.writes()).and_then(|b| b.target.as_ref());
+            target.and_then(|id| state.targets.get(id)?.hangar.clone())
+        };
+        let Some(sync) = sync else { return refused("This Studio is not syncing with Hangar".into()) };
+        // Drain reported saves before taking the tree lock (the watcher needs it). Hold the
+        // same guard from reading pending revisions through writeback and patch publication.
+        if let Some(watcher) = sync.watcher.get() {
+            watcher.flush();
+        }
+        let tree = sync.tree();
         let found = {
             let state = self.lock();
             let b = state.bridges.get(&bridge).filter(|b| b.writes());
@@ -1743,10 +1828,13 @@ impl Server {
                     Some(_) if b.sync.choosing => {
                         Err("This Studio has not picked Use files or Keep Studio yet".to_string())
                     }
-                    Some(t) if t.hangar.is_some() => {
+                    Some(t) if t.hangar.as_ref().is_some_and(|h| Arc::ptr_eq(h, &sync)) => {
                         let protected = t.protected;
                         // What this Studio has not applied yet: there the files win.
                         let at = body.synced.or(b.sync.at);
+                        if at.is_some_and(|at| at > t.revision) || !t.covers(bridge, at.unwrap_or(0)) {
+                            return refused("Studio's revision is outside the saved patch history. Match the files again before writing.".into());
+                        }
                         let pending: HashSet<String> = t
                             .patches
                             .iter()
@@ -1759,13 +1847,13 @@ impl Server {
                             .filter(|d| d.kind == DivergenceKind::Differs)
                             .filter_map(|d| d.key.split_once(':').map(|(_, id)| id.to_string()))
                             .collect();
-                        Ok((id.clone(), t.hangar.clone().expect("checked"), pending, differs, protected))
+                        Ok((id, pending, differs, protected))
                     }
                     _ => Err(format!("{id} does not sync with Hangar right now")),
                 },
             }
         };
-        let (id, sync, pending, differs, protected) = match found {
+        let (id, pending, differs, protected) = match found {
             Ok(found) => found,
             Err(why) => return refused(why),
         };
@@ -1775,7 +1863,6 @@ impl Server {
         // Those refused here, counted from 1 as the reply counts them.
         let mut unwritten = Vec::new();
         {
-            let tree = sync.tree();
             let named = |id: &str| tree.instance_path(id).unwrap_or_else(|| id.to_string());
             for (index, value) in body.changes.iter().enumerate() {
                 match Change::from_json(value) {
@@ -1806,7 +1893,10 @@ impl Server {
                 unwritten.push(index + 1);
             }
         }
-        let mut done = self.write_changes(&id, &sync, &changes, Some(bridge), skipped.clone());
+        let mut done = match self.write_changes(&id, &sync, tree, &changes, Some(bridge), skipped.clone()) {
+            Ok(done) => done,
+            Err(error) => return refused(error),
+        };
         let adopted = done.adopted.iter_mut().map(|(change, _)| change);
         for change in adopted.chain(&mut done.unwritten).chain(&mut done.studio_only) {
             *change = positions.get(*change).copied().unwrap_or(*change);
@@ -1828,15 +1918,20 @@ impl Server {
         &self,
         id: &TargetId,
         sync: &Arc<WatchedTree>,
+        mut tree: MutexGuard<'_, Tree>,
         changes: &[Change],
         origin: Option<u64>,
         skipped: Vec<String>,
-    ) -> WriteBack {
-        let Some((folder, journal)) = self.lock().targets.get(id).map(|t| (t.folder.clone(), self.journal(id, t)))
+    ) -> Result<WriteBack, String> {
+        let Some((folder, journal)) = self
+            .lock()
+            .targets
+            .get(id)
+            .filter(|t| t.writeback && t.hangar.as_ref().is_some_and(|h| Arc::ptr_eq(h, sync)))
+            .map(|t| (t.folder.clone(), self.journal(id, t)))
         else {
-            return WriteBack::default();
+            return Err(format!("Two-way sync for {id} stopped or restarted before Studio's edits could be written"));
         };
-        let mut tree = sync.tree();
         let mut done = tree.write_back(changes, Some(&journal), &|path| {
             if let Some(watcher) = sync.watcher.get() {
                 watcher.ignore_next_write(path);
@@ -1846,12 +1941,13 @@ impl Server {
         // What a project file declares, or roblox-ts output, is refused on every edit there: the log
         // and the Studio hear it once per Studio session, a call collecting its edits' writes every
         // time, so an agent never takes a refused edit for written.
-        let mut every: Vec<String> = Vec::new();
-        for line in done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)) {
-            if !every.contains(&line) {
-                every.push(line);
-            }
-        }
+        let mut seen = HashSet::new();
+        let every: Vec<_> = done
+            .declared
+            .iter()
+            .filter(|&s| seen.insert((s.instance.as_str(), s.reason.as_str())))
+            .map(|s| format!("{}: {}", s.instance, s.reason))
+            .collect();
         let mut declared = std::mem::take(&mut done.declared);
         if let Some(bridge) = origin {
             let mut state = self.lock();
@@ -1887,13 +1983,14 @@ impl Server {
         {
             collected.files.extend(write.files.iter().cloned());
             collected.skipped.extend(write.skipped.iter().cloned());
-            collected.skipped.extend(every.into_iter().filter(|line| !write.skipped.contains(line)));
+            let already: HashSet<_> = write.skipped.iter().collect();
+            collected.skipped.extend(every.into_iter().filter(|line| !already.contains(line)));
         }
         let mut write = Some(write);
         for line in &lines {
             self.log_with(id, line, write.take());
         }
-        done
+        Ok(done)
     }
 
     /// The journal folder for a target's writeback, in the data folder: one per target folder.
@@ -2031,16 +2128,17 @@ impl Server {
                              Studios separately to stay within the time limit."
                         ))
                     };
-                    match sent {
-                        // Files Studio lacks go only once Studio has kept its side.
-                        Ok(()) => {
-                            let removed: Vec<Change> =
-                                of(DivergenceKind::FilesOnly).map(|id| Change::Removed { id }).collect();
-                            if !removed.is_empty() {
-                                self.write_changes(id, &sync, &removed, None, Vec::new());
-                            }
+                    // Files Studio lacks go only once Studio has kept its side.
+                    let sent = sent.and_then(|()| {
+                        let removed: Vec<Change> =
+                            of(DivergenceKind::FilesOnly).map(|id| Change::Removed { id }).collect();
+                        if !removed.is_empty() {
+                            self.write_changes(id, &sync, sync.tree(), &removed, None, Vec::new())?;
                         }
-                        Err(_) => self.unsettle(bridge, &items, choosing),
+                        Ok(())
+                    });
+                    if sent.is_err() {
+                        self.unsettle(bridge, &items, choosing);
                     }
                     sent
                 }
@@ -2153,15 +2251,18 @@ impl Server {
     /// why that Studio has not, such as Team Create's lock or the place rules keeping it from
     /// syncing. The target's other Studios show in its status.
     pub fn sync_barrier(&self, id: &TargetId, timeout: Duration) -> Result<u64, String> {
-        let Some(sync) = self.lock().targets.get(id).and_then(|t| t.hangar.clone()) else {
-            return self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id));
+        let sync = {
+            let state = self.lock();
+            let target = state.targets.get(id).ok_or_else(|| missing(id))?;
+            let Some(sync) = &target.hangar else { return Ok(target.revision) };
+            Arc::clone(sync)
         };
         sync.settle();
         drop(sync);
-        self.wait_until(timeout, || !matches!(self.synced(id), Ok(false)));
-        match self.synced(id)? {
-            true => self.lock().targets.get(id).map(|t| t.revision).ok_or_else(|| missing(id)),
-            false => {
+        self.wait_until(timeout, || !matches!(self.synced_revision(id), Ok(None)));
+        match self.synced_revision(id)? {
+            Some(revision) => Ok(revision),
+            None => {
                 let bridge = self.call_bridge(id).ok().flatten();
                 let (revision, at) = {
                     let state = self.lock();
@@ -2182,12 +2283,18 @@ impl Server {
     /// Whether the Studio a call uses (see `edit_bridge`) has applied its syncing target's latest
     /// revision: Ok(true) yes (or nothing is sent to wait for), Ok(false) not yet, Err why it cannot.
     pub fn synced(&self, id: &TargetId) -> Result<bool, String> {
+        self.synced_revision(id).map(|revision| revision.is_some())
+    }
+
+    // Sample the applied revision and the target's revision together. A concurrent
+    // save must not make a barrier report a newer revision than the one it checked.
+    fn synced_revision(&self, id: &TargetId) -> Result<Option<u64>, String> {
         let bridge = self.call_bridge(id)?;
         let state = self.lock();
         let target = state.targets.get(id).ok_or_else(|| missing(id))?;
-        let Some(b) = bridge.and_then(|bridge| state.bridges.get(&bridge)) else { return Ok(true) };
+        let Some(b) = bridge.and_then(|bridge| state.bridges.get(&bridge)) else { return Ok(Some(target.revision)) };
         if target.hangar.is_none() || target.protected {
-            return Ok(true);
+            return Ok(Some(target.revision));
         }
         if let Some(why) = b.excluded() {
             return Err(format!("{id}'s Studio does not sync: {why}"));
@@ -2195,7 +2302,7 @@ impl Server {
         let studio = studio_sync(b, target.revision);
         match studio.problem {
             Some(problem) => Err(format!("{id}'s Studio {problem}")),
-            None => Ok(studio.applied >= Some(target.revision)),
+            None => Ok((studio.applied >= Some(target.revision)).then_some(target.revision)),
         }
     }
 
@@ -2490,15 +2597,27 @@ impl Server {
         let target = state.targets.get(id).ok_or_else(|| missing(id))?;
         let studio = edit.and_then(|edit| state.bridges.get(&edit)?.pid);
         let theirs = |line: &OutputLine| studio.is_none() || line.studio.is_none() || line.studio == studio;
-        let all = target.problems.iter().chain(&target.output);
-        let lines: Vec<&OutputLine> =
-            all.filter(|line| line.seq > since && line.level >= level && theirs(line)).collect();
         let next = target.output.back().map_or(since, |line| line.seq.max(since));
-        let kept = match read.oldest {
-            true => &lines[..count.min(lines.len())],
-            false => &lines[lines.len().saturating_sub(count)..],
+        if next == since {
+            return Ok(OutputPage { lines: Vec::new(), next });
+        }
+        // Evicted warnings precede every line still in output. Seek past the cursor
+        // before filtering and clone only the requested page, in chronological order.
+        let problems = target.problems.partition_point(|line| line.seq <= since);
+        let output = target.output.partition_point(|line| line.seq <= since);
+        let matching = target
+            .problems
+            .range(problems..)
+            .chain(target.output.range(output..))
+            .filter(|line| line.level >= level && theirs(line));
+        let lines = if read.oldest {
+            matching.take(count).cloned().collect()
+        } else {
+            let mut lines: Vec<_> = matching.rev().take(count).cloned().collect();
+            lines.reverse();
+            lines
         };
-        Ok(OutputPage { lines: kept.iter().map(|line| (*line).clone()).collect(), next })
+        Ok(OutputPage { lines, next })
     }
 
     // ------------------------------------------------------------- Studio places
@@ -3130,7 +3249,7 @@ impl Server {
             };
             // A nudge with nothing new for this bridge (another Studio's patch) holds on.
             if command.is_some() || urgent || woken || Instant::now() >= deadline {
-                answer.insert("command".into(), json!(command));
+                answer.insert("command".into(), json!(command.as_deref()));
                 if let Some(keep) = keep {
                     answer.insert("keepCursor".into(), json!(keep));
                 }
@@ -3308,6 +3427,10 @@ impl Server {
             self.changed(target);
         }
         if moved {
+            // Even a Studio not yet assigned to a target needs an expiry deadline.
+            if changed.is_empty() {
+                self.bump();
+            }
             self.host.bridges_changed();
         }
     }
@@ -3341,22 +3464,29 @@ impl Server {
             };
             (events, state.bridges.len() < before, state.bridges.iter().map(due).min())
         };
-        self.after_leaving(events, left);
+        if left {
+            self.after_leaving(events, true);
+        }
         next
+    }
+
+    /// One iteration of a host's idle loop. Observe the generation *before* checking for
+    /// shutdown and computing the next expiry so neither a join nor shutdown can be missed.
+    /// Returns false when the host should leave the loop.
+    pub fn prune_and_wait(&self) -> bool {
+        let seen = *self.changes.0.lock().unwrap_or_else(|p| p.into_inner());
+        if self.lock().closing {
+            return false;
+        }
+        self.wait_after(seen, self.prune());
+        !self.lock().closing
     }
 
     /// Prune on a thread of its own until `shutdown`, sleeping until a bridge is due or something
     /// changes, for a host with no idle loop of its own.
     pub fn keep_pruning(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        std::thread::spawn(move || {
-            while let Some(server) = weak.upgrade()
-                && !server.lock().closing
-            {
-                let next = server.prune();
-                server.wait_change(next);
-            }
-        });
+        std::thread::spawn(move || while weak.upgrade().is_some_and(|server| server.prune_and_wait()) {});
     }
 
     /// A bridge whose Studio disconnected from its widget, or whose playtest ended: forget it now.
@@ -3419,17 +3549,20 @@ impl Server {
     /// Keep a batch of Studio's Output under the target whose Studio printed it.
     pub(crate) fn report_output(&self, batch: OutputBatch, connection: Option<Connection>) {
         let Route { target: Some(id), studio, .. } = self.host.route_output(&batch, connection) else { return };
+        let texts: Vec<&str> = batch.lines.iter().map(|line| line.text.as_str()).collect();
+        let marks = noise::other_plugins(&texts);
         let lines = {
             let mut guard = self.lock();
             let state = &mut *guard;
             let Some(target) = state.targets.get_mut(&id) else { return };
-            let mut added = Vec::new();
-            let texts: Vec<&str> = batch.lines.iter().map(|line| line.text.as_str()).collect();
-            let marks = noise::other_plugins(&texts);
+            let mut added = Vec::with_capacity(batch.lines.len());
             for (line, plugin) in batch.lines.into_iter().zip(marks) {
                 let mut text = line.text;
-                if let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT) {
+                if text.len() > OUTPUT_TEXT
+                    && let Some((end, _)) = text.char_indices().nth(OUTPUT_TEXT)
+                {
                     text.truncate(end);
+                    text.shrink_to_fit();
                 }
                 state.output_seq += 1;
                 let line = OutputLine {
@@ -3451,9 +3584,9 @@ impl Server {
                     }
                 }
                 target.output.push_back(line.clone());
-                added.push(line);
+                added.push(Event::Output { target: id.clone(), line });
             }
-            added.into_iter().map(move |line| Event::Output { target: id.clone(), line }).collect::<Vec<_>>()
+            added
         };
         for event in lines {
             self.host.emit(event);

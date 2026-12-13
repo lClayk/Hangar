@@ -20,7 +20,6 @@ pub struct RojoSync {
     /// another one. None without a Studio whose Rojo plugin is Hangar's.
     pub state: Option<RojoState>,
     /// What accepting its first sync would do, while it waits for that.
-    #[serde(default)]
     pub pending: Option<RojoPending>,
     /// Instances Rojo removed that were only in Studio, newest first.
     #[serde(default)]
@@ -84,7 +83,6 @@ pub struct RojoBackup {
     #[serde(default)]
     pub skipped: u64,
     /// Why there is no copy to restore.
-    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -122,7 +120,6 @@ pub enum RojoAction {
     },
     /// Put a backup's instances back in its Studio: the newest that has any without an id.
     Restore {
-        #[serde(default)]
         backup: Option<String>,
     },
 }

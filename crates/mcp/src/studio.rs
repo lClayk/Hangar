@@ -311,33 +311,22 @@ pub enum PlaytestAction {
 #[derive(Deserialize)]
 pub struct PlaytestArgs {
     action: PlaytestAction,
-    #[serde(default)]
     players: Option<u8>,
-    #[serde(default)]
     seconds: Option<u64>,
-    #[serde(default)]
     code: Option<String>,
-    #[serde(default)]
     client_code: Option<String>,
     /// Run `code` and `client_code` among the game's scripts, as `run_luau` game does.
     #[serde(default)]
     game: bool,
     /// Seconds `code` and `client_code` may each run, as `run_luau` timeout.
-    #[serde(default)]
     timeout: Option<u64>,
     /// Test args the playtest starts with.
-    #[serde(default)]
     args: Option<Value>,
     /// What the playtest returns as it stops.
-    #[serde(default)]
     value: Option<Value>,
-    #[serde(default)]
     player: Option<String>,
-    #[serde(default)]
     context: Option<LuauContext>,
-    #[serde(default)]
     device: Option<Value>,
-    #[serde(default)]
     network: Option<Value>,
 }
 
@@ -709,9 +698,7 @@ pub struct ProfileArgs {
     action: ProfileAction,
     #[serde(default)]
     context: LuauContext,
-    #[serde(default)]
     file: Option<String>,
-    #[serde(default)]
     dump: Option<String>,
 }
 
@@ -1000,9 +987,7 @@ pub enum AssetAction {
 #[derive(Deserialize)]
 pub struct AssetArgs {
     action: AssetAction,
-    #[serde(default)]
     asset: Option<u64>,
-    #[serde(default)]
     size: Option<String>,
     #[serde(default)]
     context: LuauContext,
@@ -1229,10 +1214,8 @@ impl InstanceAction {
 
 #[derive(Deserialize)]
 struct InstanceArgs {
-    #[serde(default)]
     action: Option<InstanceAction>,
     /// Several changes in one undo step, each with its own action.
-    #[serde(default)]
     ops: Option<Vec<Op>>,
     #[serde(default)]
     context: LuauContext,
@@ -1498,9 +1481,7 @@ fn to_binary(xml: &[u8]) -> Result<Vec<u8>, String> {
 pub enum ScriptCall {
     Read {
         path: String,
-        #[serde(default)]
         from: Option<usize>,
-        #[serde(default)]
         to: Option<usize>,
     },
     Write {
@@ -1518,7 +1499,6 @@ pub enum ScriptCall {
         path: String,
         start: usize,
         /// The last line replaced; `start - 1` inserts before `start`. Just `start` when absent.
-        #[serde(default)]
         end: Option<usize>,
         text: String,
     },
@@ -1532,7 +1512,6 @@ pub enum ScriptCall {
     Delete {
         path: String,
         start: usize,
-        #[serde(default)]
         end: Option<usize>,
     },
     /// Find and replace in every script (see `find_replace`).
@@ -1545,9 +1524,7 @@ pub struct FindReplace {
     replace: String,
     #[serde(default, rename = "match")]
     mode: Option<String>,
-    #[serde(default)]
     under: Option<String>,
-    #[serde(default)]
     class: Option<String>,
     #[serde(default)]
     preview: bool,

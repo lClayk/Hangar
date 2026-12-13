@@ -83,14 +83,11 @@ pub struct Entry {
     pub id: String,
     #[serde(default)]
     pub value: Value,
-    #[serde(default)]
     pub etag: Option<String>,
-    #[serde(default)]
     pub revision_id: Option<String>,
     /// User resource paths, `users/{id}`.
     #[serde(default)]
     pub users: Vec<String>,
-    #[serde(default)]
     pub attributes: Option<Value>,
 }
 

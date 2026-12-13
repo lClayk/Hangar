@@ -1,4 +1,12 @@
 <roblox version="4">
+	<Item class="Lighting" referent="RBX3">
+		<Properties>
+			<string name="Name">Lighting</string>
+			<token name="Technology">1</token>
+			<token name="LightingStyle">1</token>
+			<bool name="PrioritizeLightingQuality">false</bool>
+		</Properties>
+	</Item>
 	<Item class="Workspace" referent="RBX0">
 		<Properties>
 			<string name="Name">Workspace</string>

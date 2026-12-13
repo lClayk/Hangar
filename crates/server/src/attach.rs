@@ -213,35 +213,11 @@ pub fn context(context: LuauContext) -> Context {
     }
 }
 
-/// The target's sync as an agent reads it.
 fn target_sync(target: String, status: Status) -> TargetSync {
-    let studios = status
-        .sync
-        .studios
-        .into_iter()
-        .map(|s| hangar_control::StudioSync { applied: s.applied, problem: s.problem })
-        .collect();
-    let hangar = status.sync.state != hangar_core::SyncState::Off;
-    TargetSync {
-        target,
-        folder: status.folder,
-        mode: if hangar { SyncMode::Hangar } else { SyncMode::None },
-        state: status.sync.state,
-        port: None,
-        revision: status.sync.revision,
-        studios,
-        errors: status.sync.errors,
-        log: status.sync.log,
-        writeback: hangar && status.writeback,
-        protected: status.protected,
-        playtest_sync: hangar && status.playtest_sync,
-        one_way: status.sync.one_way,
-        diverged: status.sync.diverged,
-        journal: status.sync.journal,
-        locked_by: status.sync.locked_by,
-        warning: status.sync.warning,
-        rojo: status.sync.rojo,
-    }
+    let mut sync = status.sync;
+    let mode = if sync.state == hangar_core::SyncState::Off { SyncMode::None } else { SyncMode::Hangar };
+    sync.port = None;
+    TargetSync::from_status(target, status.folder, mode, sync, status.writeback, status.protected, status.playtest_sync)
 }
 
 #[cfg(test)]

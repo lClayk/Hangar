@@ -372,9 +372,7 @@ impl Hangar {
                 .child(mono(offered.path.clone()).min_w_0().truncate().text_color(rgb(c().faint)))
         });
         let list = (!form.offered.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_col()
+            column_stack()
                 .child(section("Skills found", Some(format!("{ticked} of {}", form.offered.len()))))
                 .child(scroll_rows("offered", 8., rows).pb(px(12.)))
         });
@@ -386,10 +384,7 @@ impl Hangar {
             None if ticked == 1 => ("Import 1 skill".into(), Tone::Primary),
             None => (format!("Import {ticked} skills").into(), Tone::Primary),
         };
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
+        let body = column_with_gap(8.)
             .child(form_field(
                 "Link",
                 field(&form.url),
@@ -415,14 +410,9 @@ impl Hangar {
             &compared(&remote.name, &remote.summary, &remote.body),
         );
         let height = (f32::from(self.height) - 110. - 220.).clamp(160., 480.);
-        let body = div()
-            .flex()
-            .flex_col()
+        let body = column_stack()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
+                row_with_gap(8.)
                     .h(px(36.))
                     .px(px(20.))
                     .border_b_1()
@@ -444,7 +434,7 @@ impl Hangar {
                         .border_color(rgb(c().divider))
                         .child(icon("status-alert", 14., c().yellow).mt(px(3.)))
                         .child(
-                            div().flex_1().min_w_0().line_height(px(20.)).text_color(rgb(c().text)).child(format!(
+                            flex_cell().line_height(px(20.)).text_color(rgb(c().text)).child(format!(
                                 "{} was edited here since its last sync. Updating replaces those edits; the current file is kept as {}.md.bak.",
                                 skill.name, skill.file
                             )),
@@ -468,10 +458,7 @@ impl Hangar {
 
 /// A diff legend entry: its sign in color, then what it stands for.
 fn legend(sign: &'static str, label: &'static str, color: u32) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.))
+    row_with_gap(4.)
         .text_size(TEXT_SM)
         .child(div().font_family(MONO).text_color(rgb(color)).child(sign))
         .child(div().text_color(rgb(c().faint)).child(label))
@@ -506,10 +493,8 @@ struct RmProject {
     path: PathBuf,
     #[serde(default)]
     project_file: String,
-    #[serde(default)]
     place: Option<RmPlace>,
     /// Set on a lane, a temporary copy for one agent; lanes are not imported.
-    #[serde(default)]
     lane: Option<serde_json::Value>,
 }
 
@@ -804,9 +789,7 @@ impl Hangar {
                 })
                 .child(check(offer.on))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
+                    column_stack()
                         .flex_1()
                         .min_w_0()
                         .child(
@@ -829,12 +812,11 @@ impl Hangar {
         });
         let total = form.offers.len();
         let on = form.offers.iter().filter(|o| o.on).count();
-        let body =
-            div().flex().flex_col().child(section("Projects", Some(format!("{on} of {total}")))).child(if total == 0 {
-                meta("Rojo Manager has no projects.").pb(px(12.)).into_any_element()
-            } else {
-                scroll_rows("rm-list", 10., rows).pb(px(12.)).into_any_element()
-            });
+        let body = column_stack().child(section("Projects", Some(format!("{on} of {total}")))).child(if total == 0 {
+            meta("Rojo Manager has no projects.").pb(px(12.)).into_any_element()
+        } else {
+            scroll_rows("rm-list", 10., rows).pb(px(12.)).into_any_element()
+        });
         let tool = self.settings.new_places.sync.label();
         let description = match live {
             Some(live) => format!(
