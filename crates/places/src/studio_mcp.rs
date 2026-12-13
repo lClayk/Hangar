@@ -277,8 +277,10 @@ impl Drop for Client {
 
 const EXITED: &str = "Roblox's Studio MCP exited.";
 
-/// A tool result's payload: its structured content, else its text as JSON, else its text. A result
-/// marked as an error is its text.
+/// A tool result's payload: its structured content, else its text as JSON, else its text. Studio may
+/// put a sentence before the JSON ("Saved: Saved to the local place file." on a line of its own), so
+/// the text from its first line that opens an object or a list counts too. A result marked as an
+/// error is its text.
 fn payload(result: &Value) -> Result<Value, String> {
     let texts = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str());
     let text = texts.collect::<Vec<_>>().join("\n");
@@ -287,7 +289,11 @@ fn payload(result: &Value) -> Result<Value, String> {
     }
     match result.get("structuredContent").filter(|content| !content.is_null()) {
         Some(content) => Ok(content.clone()),
-        None => Ok(serde_json::from_str(&text).unwrap_or(Value::String(text))),
+        None => {
+            let starts = text.lines().position(|line| line.trim_start().starts_with(['{', '[']));
+            let json = starts.map(|at| text.lines().skip(at).collect::<Vec<_>>().join("\n"));
+            Ok(json.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or(Value::String(text)))
+        }
     }
 }
 
@@ -584,5 +590,12 @@ mod tests {
         assert_eq!(payload(&error), Err("not connected".into()));
         let text = json!({ "content": [{ "type": "text", "text": "{\"status\":\"NotNeeded\"}" }] });
         assert_eq!(payload(&text).unwrap()["status"], "NotNeeded");
+        // Studio's newer replies say it in words first.
+        let said = "Saved: Saved to the local place file.\n{\"message\":\"Saved to the local place file.\",\
+                    \"status\":\"Saved\",\"filePath\":\"C:/Places/Copy.rbxlx\",\"location\":\"LocalFile\"}";
+        let reply = payload(&json!({ "content": [{ "type": "text", "text": said }] })).unwrap();
+        assert_eq!(saved(&reply, "Copy.rbxlx").unwrap(), "Saved Copy.rbxlx to C:/Places/Copy.rbxlx.");
+        let words = json!({ "content": [{ "type": "text", "text": "Nothing to say" }] });
+        assert_eq!(payload(&words), Ok(Value::String("Nothing to say".into())));
     }
 }

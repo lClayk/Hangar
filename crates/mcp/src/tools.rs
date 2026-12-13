@@ -318,7 +318,7 @@ fn all() -> Vec<(Offered, Value)> {
                 playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
                 are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
                 cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
-                (default 5); a hidden Studio cannot be recorded.",
+                (default 5), a solo playtest's too; a hidden Studio cannot be recorded.",
             &[],
             json!({
                 "instance": {"type": "string"},
@@ -330,7 +330,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG; default 90"},
                 "devices": {"type": "array", "maxItems": 6, "items": {}, "description": "Device ids (phone, \
                     tablet, desktop and console pick a common one), or {id, orientation, resolution: [w, h], \
-                    density, scaling, label}"},
+                    density (DPI, from 72), scaling, label}"},
                 "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "A storyboard's or \
                     video's length"},
                 "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
@@ -367,7 +367,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "context": {"type": "string", "enum": ["edit", "client"], "description": "For simulate; \
                     default client"},
                 "device": {"description": "For simulate: a device id (phone, tablet, desktop, console), off, or \
-                    {id, orientation, resolution: [w, h], density, scaling}"},
+                    {id, orientation, resolution: [w, h], density (DPI, from 72), scaling}"},
                 "network": {"description": "For simulate: great, good, poor or off, or \
                     {InboundNetworkMinDelayMs, OutboundNetworkMinDelayMs, InboundNetworkJitterMs, \
                     OutboundNetworkJitterMs, InboundNetworkLossPercent, OutboundNetworkLossPercent}"}

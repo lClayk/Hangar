@@ -52,6 +52,9 @@ fn get(url: &str, query: &[(&str, String)]) -> Result<Value, String> {
     let mut response = request.call().map_err(|e| format!("Roblox did not answer: {e}"))?;
     let status = response.status();
     let body = response.body_mut().read_to_string().map_err(|e| format!("Roblox's answer did not arrive: {e}"))?;
+    if status.as_u16() == 404 {
+        return Err("Roblox has no such asset in the Creator Store: it is gone, private, or never was one.".into());
+    }
     if !status.is_success() {
         let text: String = body.chars().take(200).collect();
         return Err(format!("Roblox answered {status}: {text}"));

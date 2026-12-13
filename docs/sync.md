@@ -397,7 +397,9 @@ bytes. Enum tokens use their signed Luau values. Bridge 22 first pairs same-name
 state, then accepts a second hash in a model node's `also` for two legacy encodings that Studio
 loads as defaults. These are Part.FormFactor 0 read as 1, and UIStroke.BorderStrokePosition or
 UIStroke.StrokeSizingMode -1 read as 0. Keep Studio preserves these original tokens. Other enum
-values and explicit project settings still compare normally.
+values and explicit project settings still compare normally. `also` covers a text object with
+TextScaled on and TextWrapped off too: Studio never holds both, and keeps whichever was set last,
+so either reading counts as the files'.
 
 Bridge 22 includes one example per listed difference in `details`. Each entry names the node
 and property (`@` for attributes or tags), with a short numeric Studio reading when available.

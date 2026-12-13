@@ -1272,17 +1272,27 @@ end
 -- size and `scale`, the viewport pixels per pixel of it.
 type Snapshot = { width: number, height: number, pixels: buffer, scale: number, label: string?, at: number? }
 local function snapshot(wanted: any, captured: string?): Snapshot
-	local ok, image = pcall(function()
-		return AssetService:CreateEditableImageAsync(Content.fromUri(captured or capture()))
-	end)
+	local content = Content.fromUri(captured or capture())
+	local ok, image
+	-- One read of a client's capture can fail, which would cost a storyboard all its frames.
+	for try = 1, if captured then 3 else 1 do
+		if try > 1 then
+			task.wait(0.2)
+		end
+		ok, image = pcall(function()
+			return AssetService:CreateEditableImageAsync(content)
+		end)
+		if ok then
+			break
+		end
+	end
+	if not ok then
+		error(if captured then `Studio could not read the client's capture: {image}` else image, 0)
+	end
 	-- Another Studio's capture (a multiplayer client's) reads as a 24 pixel placeholder icon.
-	if not ok or (captured and image.Size.X <= 32 and image.Size.Y <= 32) then
-		error(
-			if captured
-				then "Studio could not read the client's capture; a client renders in a solo playtest only"
-				else image,
-			0
-		)
+	if captured and image.Size.X <= 32 and image.Size.Y <= 32 then
+		image:Destroy()
+		error("Studio could not read the client's capture; a client renders in a solo playtest only", 0)
 	end
 	local scale = shrink(wanted, image.Size.X)
 	local size = Vector2.new(math.max(1, math.floor(image.Size.X * scale)), math.max(1, math.floor(image.Size.Y * scale)))

@@ -1836,9 +1836,35 @@ fn a_studio_frozen_applying_a_large_hydrate_or_patch_is_not_taken_for_gone() {
     server.prune();
     assert!(!server.lock().bridges.contains_key(&2));
     assert_eq!(next(&server, 1).unwrap().0, "sync");
-    ago(&server, 1, APPLYING_TTL);
+    ago(&server, 1, FROZEN_TTL);
     server.prune();
     assert!(!server.lock().bridges.contains_key(&1));
+}
+
+#[test]
+fn a_quiet_studio_whose_process_runs_on_is_frozen_until_its_connection_closes() {
+    let (_dir, server, host, lane) = hangar_lane();
+    host.processes.lock().unwrap().extend([(1, (100, 100)), (2, (200, 200))]);
+    let quiet = |bridge: u64, by: Duration| {
+        server.lock().bridges.get_mut(&bridge).unwrap().seen -= by;
+        server.prune();
+        server.lock().bridges.contains_key(&bridge)
+    };
+    // It answered its last poll, then froze (starting a playtest, a heavy script): still the lane's.
+    server.report_bridge(1, synced(None), None);
+    assert!(quiet(1, BRIDGE_TTL * 2));
+    assert_eq!(server.edit_bridge(&lane), Ok(1));
+    assert!(!quiet(1, FROZEN_TTL), "silent for far too long");
+    // Its place closed, and its held poll's connection with it, while its process runs on.
+    server.report_bridge(2, synced(None), None);
+    let caller = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.link.run(2, "tool", json!({}), Duration::from_secs(1)))
+    };
+    assert!(server.wait_until(Duration::from_secs(5), || server.link.busy(2)));
+    assert_eq!(server.link.hold_while(2, None, Duration::from_secs(10), &|| true), Held::Superseded);
+    assert!(caller.join().unwrap().is_err());
+    assert!(!quiet(2, BRIDGE_TTL * 2));
 }
 
 #[test]

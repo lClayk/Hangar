@@ -208,6 +208,12 @@ impl<'a> DomBuilder<'a> {
         if crate::value::is_a(&node.class, "Model") {
             properties.entry("NeedsPivotMigration".into()).or_insert(Variant::Bool(false));
         }
+        // rbx_binary also fills in what one instance of a class lacks and another has with the class
+        // default. TextWrapped off after TextScaled turns TextScaled off again as Studio loads it.
+        if matches!(node.props.get("TextScaled"), Some(Variant::Bool(true))) && !node.props.contains_key("TextWrapped")
+        {
+            properties.insert("TextWrapped".into(), Variant::Bool(true));
+        }
         if id.is_none() && pivot.is_none() {
             return;
         }
@@ -509,6 +515,9 @@ fn hydrate_node(node: &Node, id: &str, sets: &mut KeySets, refs: &Refs) -> Value
             {
                 also.insert(key.to_string(), json!(hash));
             }
+        }
+        for (key, value) in node.scaled_unwrapped() {
+            also.insert((*key).into(), json!(source_hash(&format!("p{key}={value}"))));
         }
         if !also.is_empty() {
             map.insert("also".into(), Value::Object(also));
@@ -1040,6 +1049,32 @@ mod tests {
         assert_eq!(hash("hé".as_bytes()), source_hash("aLabel=s3:hé"));
         assert_eq!(hash(b"\0\xff"), hash_bytes(b"aLabel=s2:\0\xff"));
         assert_ne!(hash(b"Lobby"), hash(b"Store"));
+    }
+
+    #[test]
+    fn text_scaled_without_wrapping_counts_however_studio_reads_it() {
+        let also = |scaled: bool, wrapped: Option<bool>| {
+            let mut label = Node::new("Mode", "TextLabel");
+            label.props.insert("TextScaled".into(), Variant::Bool(scaled));
+            if let Some(wrapped) = wrapped {
+                label.props.insert("TextWrapped".into(), Variant::Bool(wrapped));
+            }
+            hydrate(&label, "label").get("also").cloned()
+        };
+        let (off, on) = (source_hash("pTextScaled=f"), source_hash("pTextWrapped=t"));
+        assert_eq!(also(true, Some(false)), Some(json!({ "TextScaled": off, "TextWrapped": on })));
+        assert_eq!(also(true, None), Some(json!({ "TextWrapped": on })));
+        // States Studio can hold compare as they are.
+        assert_eq!((also(true, Some(true)), also(false, Some(false))), (None, None));
+
+        // A file that only sets TextScaled says so in what Hangar builds, beside a label that sets
+        // TextWrapped, whose class default would turn it off.
+        let mut scaled = Node::new("Mode", "TextLabel");
+        scaled.props.insert("TextScaled".into(), Variant::Bool(true));
+        let mut builder = DomBuilder::new(InstanceBuilder::new("Folder"));
+        let referent = builder.insert(builder.dom.root_ref(), &scaled, None, true);
+        let built = builder.dom.get_by_ref(referent).unwrap();
+        assert_eq!(built.properties.get(&"TextWrapped".into()), Some(&Variant::Bool(true)));
     }
 
     #[test]

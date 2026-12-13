@@ -2761,11 +2761,27 @@ impl Engine {
         if call.instance.is_some() || call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
             return Err("A video records the viewport as it is; instance and devices are for still renders".into());
         }
-        if call.context != LuauContext::Edit {
-            return Err("A video records the window of the Studio you work in, which shows a solo playtest too: \
-                        leave out context. A multiplayer client's own window is not recorded; render it with seconds \
-                        for a storyboard."
-                .into());
+        match call.context {
+            LuauContext::Edit => {}
+            // A solo playtest's client plays in this Studio's own window.
+            LuauContext::Client => match self.server.playtest(id)? {
+                Some(Playtest::Play) => {}
+                Some(Playtest::Multiplayer(_)) => {
+                    return Err(
+                        "A multiplayer client plays in a window of its own, which is not recorded. Render one \
+                                image of it, or record a solo playtest."
+                            .into(),
+                    );
+                }
+                Some(Playtest::Run) | None => {
+                    return Err("No playtest with a player runs in this Studio. Start one with playtest, then record \
+                                it."
+                    .into());
+                }
+            },
+            LuauContext::Server => {
+                return Err("A playtest's server has no viewport; record its client (context client)".into());
+            }
         }
         let bridge = self.server.edit_bridge(id)?;
         let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
@@ -2776,6 +2792,8 @@ impl Engine {
                 .into());
         }
         let files = match self.unverified(id)? {
+            // As in a client's still: a playtest runs what its start copied.
+            _ if call.context == LuauContext::Client => None,
             Some(why) => Some(FilesSynced::Unverified(why)),
             None => self.server.files_synced(id),
         };

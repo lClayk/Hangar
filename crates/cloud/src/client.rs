@@ -69,7 +69,7 @@ impl fmt::Display for Error {
             Error::Http { status, message } => write!(f, "HTTP {status}: {message}"),
             Error::Network(message) => write!(f, "Network error: {message}"),
             Error::InvalidResponse(message) => write!(f, "Unexpected response from Roblox: {message}"),
-            Error::Failed(message) => write!(f, "Failed: {message}"),
+            Error::Failed(message) => write!(f, "Roblox accepted the request, then could not finish it: {message}"),
             Error::TimedOut => f.write_str("Timed out waiting for Roblox"),
         }
     }
