@@ -1,13 +1,13 @@
 //! Video of a Studio window, for `render` with video (Windows only). Windows Graphics Capture takes
-//! the window's frames and Media Foundation's H.264 encoder writes them to an MP4; both come with
-//! Windows 10 1903 and later, so Hangar ships no encoder. Nothing runs between calls: a recording
-//! starts and ends within the call that asks for it, on a thread of its own.
+//! the window's frames and video_sound what that Studio plays, and Media Foundation's H.264 and AAC
+//! encoders write them to an MP4; all come with Windows 10, so Hangar ships no encoder. Nothing runs
+//! between calls: a recording starts and ends within the call that asks for it, on a thread of its own.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{Render, Rendered, Video};
+use hangar_control::{Render, Rendered, Video, VideoSound};
 use hangar_server::render::{Frame, columns, tile};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -15,19 +15,25 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFSinkWriter, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    IMFAttributes, IMFDXGIDeviceManager, IMFSinkWriter, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
+    MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -36,8 +42,10 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowRect, IsIconic, IsWindowVisible};
 use windows::core::{BOOL, HSTRING, Interface};
 
+use crate::video_sound::{self, CHANNELS, Listener, RATE, Track};
+
 /// Frames a second a video holds.
-const FPS: u32 = 30;
+const FPS: u32 = 60;
 /// A video's length when none is asked for, and the longest, in seconds.
 const SECONDS: f64 = 5.0;
 const MAX_SECONDS: f64 = 30.0;
@@ -51,8 +59,15 @@ const MAX_STORYBOARD_WIDTH: u32 = 1600;
 const TICK: i64 = 10_000_000 / FPS as i64;
 /// The widest video; a wider viewport is scaled down to this.
 const MAX_WIDTH: u32 = 1920;
+/// The threads that scale a frame down.
+const FIT_THREADS: usize = 4;
 /// Videos kept in the videos folder; older ones are deleted as new ones arrive.
 const KEPT: usize = 5;
+/// How far behind the frames sound is written, in 100 ns units: Windows hands it on a little after
+/// it plays, and what is still missing then is written as silence.
+const SOUND_LAG: i64 = 2_000_000;
+/// The sound's bytes a second once encoded (192 kbit/s, the most Windows' AAC encoder takes).
+const SOUND_BYTES: u32 = 24_000;
 /// How long Studio's window may take to give its first frame.
 const FIRST_FRAME: Duration = Duration::from_secs(3);
 
@@ -68,9 +83,18 @@ struct Area {
     height: u32,
 }
 
+/// What to record: the main window (`window`, its raw handle) and sound of the Studio `pid`, the
+/// sound made `gain` times as loud (see `studio_sound::Hush`).
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub window: isize,
+    pub pid: u32,
+    pub gain: f32,
+}
+
 /// What a recording made: the MP4 at `path`, `width` x `height`, `millis` long, `bytes` in size;
-/// how many of its frames Studio `drawn` new; `stills` for a storyboard; and whether it shows the
-/// viewport alone rather than all of Studio's window.
+/// how many of its frames Studio `drawn` new; `stills` for a storyboard; whether it shows the
+/// viewport alone rather than all of Studio's window; and what it holds of Studio's `sound`.
 struct Recording {
     path: PathBuf,
     width: u32,
@@ -80,32 +104,41 @@ struct Recording {
     bytes: u64,
     stills: Vec<Frame>,
     viewport: bool,
+    sound: VideoSound,
 }
 
-/// `render` with video (see `Render::video`): Studio's main window (`window`, its raw handle)
-/// recorded to an MP4 in the data folder's videos, cropped to a viewport `view` in size where that
-/// finds it, with a storyboard of its frames in renders.
-pub fn render(window: isize, view: Option<(u32, u32)>, call: &Render, data_dir: &Path) -> Result<Rendered, String> {
-    let seconds = call.seconds.unwrap_or(SECONDS).clamp(0.5, MAX_SECONDS);
+/// How long a `render` with video records, in seconds.
+fn seconds(call: &Render) -> f64 {
+    call.seconds.unwrap_or(SECONDS).clamp(0.5, MAX_SECONDS)
+}
+
+/// The longest `render` may take to record what `call` asks: its length, and starting it.
+pub fn longest(call: &Render) -> Duration {
+    Duration::from_secs_f64(seconds(call)) + 2 * FIRST_FRAME
+}
+
+/// `render` with video (see `Render::video`): a Studio recorded to an MP4 in the data folder's
+/// videos, cropped to a viewport `view` in size where that finds it, with a storyboard of its frames
+/// in renders.
+pub fn render(studio: Source, view: Option<(u32, u32)>, call: &Render, data_dir: &Path) -> Result<Rendered, String> {
     let frames = call.frames.unwrap_or(FRAMES).clamp(2, MAX_FRAMES);
     let width = call.width.unwrap_or(STORYBOARD_WIDTH).clamp(64, MAX_STORYBOARD_WIDTH);
     let each = width / columns(frames as usize) as u32;
     let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
     let name = format!("video-{at}");
-    let video = record(window, view, seconds, frames, each, &data_dir.join("videos"), &name)?;
+    let video = record(studio, view, seconds(call), frames, each, &data_dir.join("videos"), &name)?;
     let (image, board) = tile(&data_dir.join("renders"), &name, &video.stills, call.format, call.quality)?;
-    let Recording { path, width, height, millis, drawn, bytes, viewport, .. } = video;
-    let video = Video { path, width, height, millis, fps: FPS, drawn, bytes, viewport };
+    let Recording { path, width, height, millis, drawn, bytes, viewport, sound, .. } = video;
+    let video = Video { path, width, height, millis, fps: FPS, drawn, bytes, viewport, sound: Some(sound) };
     Ok(Rendered { images: vec![image], files: None, storyboard: Some(board), video: Some(video) })
 }
 
-/// Record Studio's main window (`window`, its raw handle) for `seconds` into `<folder>/<name>.mp4`,
-/// cropped to the viewport when Studio's `view` size finds it there (see `viewport_area`), keeping
-/// `stills` frames spread evenly over it, `still_width` wide, for a storyboard. Blocks while it
-/// records; nothing of it runs after. A failed recording leaves no file, and only a good one makes
-/// room for itself among the kept videos.
+/// Record a Studio for `seconds` into `<folder>/<name>.mp4`, cropped to the viewport when Studio's
+/// `view` size finds it there (see `viewport_area`), keeping `stills` frames spread evenly over it,
+/// `still_width` wide, for a storyboard. Blocks while it records; nothing of it runs after. A failed
+/// recording leaves no file, and only a good one makes room for itself among the kept videos.
 fn record(
-    window: isize,
+    studio: Source,
     view: Option<(u32, u32)>,
     seconds: f64,
     stills: u32,
@@ -116,7 +149,7 @@ fn record(
     std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
     let path = folder.join(format!("{name}.mp4"));
     let file = path.clone();
-    let work = move || with_media(|| take(HWND(window as *mut _), view, seconds, stills, still_width, file));
+    let work = move || with_media(|| take(studio, view, seconds, stills, still_width, file));
     let recorded = std::thread::spawn(work).join();
     let recorded = recorded.unwrap_or_else(|_| Err("Recording Studio's window failed unexpectedly".to_string()));
     match &recorded {
@@ -127,8 +160,9 @@ fn record(
     recorded
 }
 
-/// Run `work` with COM and Media Foundation started on this thread, and stop them after.
-fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Keep COM's multithreaded apartment, which any thread that starts no COM of its own is in, for as
+/// long as the process runs.
+pub fn mta() {
     // The windows crate keeps WinRT factories (Direct3D11CaptureFramePool's) for the life of the
     // process. Were the multithreaded apartment to end with this thread, COM would unload their DLLs
     // and the next recording would call into freed code (the host crashed with an access violation).
@@ -136,6 +170,11 @@ fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
     static MTA: OnceLock<bool> = OnceLock::new();
     // SAFETY: only adds a use of the apartment, never ended.
     MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
+}
+
+/// Run `work` with COM and Media Foundation started on this thread, and stop them after.
+fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    mta();
     // SAFETY: starts COM on this thread; CoUninitialize below balances it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(failed("Starting COM"))?;
     // SAFETY: MFShutdown balances a start that succeeded.
@@ -158,15 +197,17 @@ fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// The recording itself (see `record`): a frame each slot of 1/FPS seconds from Studio's first,
-/// the newest Studio drew, or the one before again when it drew none since.
+/// the newest Studio drew, or the one before again when it drew none since. Sound Windows cannot
+/// record leaves a video without any.
 fn take(
-    window: HWND,
+    studio: Source,
     view: Option<(u32, u32)>,
     seconds: f64,
     stills: u32,
     still_width: u32,
     path: PathBuf,
 ) -> Result<Recording, String> {
+    let window = HWND(studio.window as *mut _);
     // SAFETY: a plain query; a closed window reads as not minimized and fails below.
     if unsafe { IsIconic(window) }.as_bool() {
         return Err("Studio's window is minimized, and Windows records nothing of a minimized window. Restore it, \
@@ -182,6 +223,8 @@ fn take(
     let capture = (size.Width.max(1) as u32, size.Height.max(1) as u32);
     let found = view.and_then(|view| find_viewport(window, view, capture));
     let area = found.unwrap_or(Area { x: 0, y: 0, width: capture.0, height: capture.1 });
+    // Cropped by the odd pixel a video cannot have, so most frames are written as they are read.
+    let area = Area { width: even(area.width), height: even(area.height), ..area };
     let (width, height) = video_size(area.width, area.height);
     let staging = staging(&device, area)?;
     let start = failed("Starting the capture");
@@ -191,14 +234,16 @@ fn take(
     // Where Windows lets it: no cursor (Windows 10 2004 on), no yellow border (Windows 11).
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
+    let mut listener = Listener::start(studio.pid, studio.gain).map_err(failed("Recording its sound"));
+    // Made first, as it takes about a second, in which the frames captured would go stale.
+    let mut encoder = Encoder::create(&path, width, height, listener.is_ok())?;
     session.StartCapture().map_err(&start)?;
 
     let slots = ((seconds * f64::from(FPS)).ceil() as u32).max(1);
     let wanted = still_slots(slots, stills);
     let mut kept = Vec::new();
     let (mut pixels, mut first, mut written, mut drawn) = (None::<Vec<u8>>, None::<Instant>, None::<u32>, 0);
-    // Made with the first frame, so a window that gives none leaves no file.
-    let mut encoder = None::<Encoder>;
+    let mut track = Track::new(video_sound::now());
     let begun = Instant::now();
     loop {
         let mut newest = None;
@@ -207,7 +252,8 @@ fn take(
         }
         if let Some(frame) = newest {
             let taken = read(&context, &staging, &frame, area, capture)?;
-            pixels = Some(fit(&taken, (area.width, area.height), (width, height)));
+            let size = (area.width, area.height);
+            pixels = Some(if size == (width, height) { taken } else { fit(&taken, size, (width, height)) });
             drawn += 1;
         }
         let Some(bgra) = &pixels else {
@@ -219,17 +265,18 @@ fn take(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
-        let encoder = match &mut encoder {
-            Some(encoder) => &*encoder,
-            none => &*none.insert(Encoder::create(&path, width, height)?),
-        };
-        let first = *first.get_or_insert_with(Instant::now);
+        let first = *first.get_or_insert_with(|| {
+            track = Track::new(video_sound::now());
+            Instant::now()
+        });
+        hear(&mut listener, &mut track);
         let slot = (first.elapsed().as_secs_f64() * f64::from(FPS)) as u32;
         if slot >= slots {
             break;
         }
         if written != Some(slot) {
             encoder.write(bgra, i64::from(slot) * TICK)?;
+            encoder.write_sound(&mut track, i64::from(slot) * TICK - SOUND_LAG)?;
             written = Some(slot);
             if wanted.get(kept.len()).is_some_and(|due| slot >= *due) {
                 kept.push(still(bgra, (width, height), still_width, slot));
@@ -240,9 +287,18 @@ fn take(
     }
     let _ = session.Close();
     let _ = pool.Close();
-    encoder.ok_or("Studio's window gave Windows no frame to record")?.finish()?;
-    // A storyboard's last stills, when the last slots went by while a frame was encoded.
     let last = written.unwrap_or(0);
+    // The last of the sound, up to the video's end.
+    std::thread::sleep(Duration::from_millis(SOUND_LAG as u64 / 10_000));
+    hear(&mut listener, &mut track);
+    encoder.write_sound(&mut track, i64::from(last + 1) * TICK)?;
+    encoder.finish()?;
+    let sound = match listener {
+        Err(why) => VideoSound::Missing(why),
+        Ok(_) if track.silent() => VideoSound::Silent,
+        Ok(_) => VideoSound::Recorded,
+    };
+    // A storyboard's last stills, when the last slots went by while a frame was encoded.
     if let Some(bgra) = &pixels {
         while kept.len() < wanted.len() {
             kept.push(still(bgra, (width, height), still_width, last));
@@ -250,34 +306,62 @@ fn take(
     }
     let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let millis = (last + 1) * 1000 / FPS;
-    Ok(Recording { path, width, height, millis, drawn, bytes, stills: kept, viewport: found.is_some() })
+    Ok(Recording { path, width, height, millis, drawn, bytes, stills: kept, viewport: found.is_some(), sound })
+}
+
+/// Lay what Studio played since the last call on `track`; a listener that fails stops listening,
+/// with why.
+fn hear(listener: &mut Result<Listener, String>, track: &mut Track) {
+    if let Ok(working) = listener
+        && let Err(error) = working.collect(track)
+    {
+        *listener = Err(failed("Recording its sound")(error));
+    }
 }
 
 /// A Direct3D device to copy frames with: the GPU's, or WARP, Direct3D's software one, without.
 fn d3d() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    let make = |driver: D3D_DRIVER_TYPE| {
-        let (mut device, mut context): (Option<ID3D11Device>, Option<ID3D11DeviceContext>) = (None, None);
-        // SAFETY: valid out pointers, with no adapter or software module.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                driver,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }?;
-        Ok::<_, windows::core::Error>((device, context))
-    };
-    match make(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| make(D3D_DRIVER_TYPE_WARP)) {
-        Ok((Some(device), Some(context))) => Ok((device, context)),
-        Ok(_) => Err("Starting Direct3D failed".into()),
-        Err(error) => Err(failed("Starting Direct3D")(error)),
+    let make = |driver| make_device(driver, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+    make(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| make(D3D_DRIVER_TYPE_WARP)).map_err(failed("Starting Direct3D"))
+}
+
+/// The GPU, for Media Foundation to convert and encode frames on.
+fn gpu() -> windows::core::Result<IMFDXGIDeviceManager> {
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let (device, _) = make_device(D3D_DRIVER_TYPE_HARDWARE, flags)?;
+    let (mut token, mut manager) = (0, None);
+    // SAFETY: valid out pointers. Media Foundation uses the device from threads of its own, so it is
+    // protected for that.
+    unsafe {
+        let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.ok_or_else(windows::core::Error::empty)?;
+        manager.ResetDevice(&device, token)?;
+        Ok(manager)
     }
+}
+
+/// A Direct3D device of `driver` and its context.
+fn make_device(
+    driver: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context): (Option<ID3D11Device>, Option<ID3D11DeviceContext>) = (None, None);
+    // SAFETY: valid out pointers, with no adapter or software module.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }?;
+    device.zip(context).ok_or_else(windows::core::Error::empty)
 }
 
 /// `device` as the WinRT device a capture frame pool takes.
@@ -428,39 +512,51 @@ fn video_size(width: u32, height: u32) -> (u32, u32) {
         true => (MAX_WIDTH, (u64::from(height) * u64::from(MAX_WIDTH) / u64::from(width)) as u32),
         false => (width, height),
     };
-    ((width & !1).max(2), (height & !1).max(2))
+    (even(width), even(height))
 }
 
-/// `pixels` (4 bytes each), `from` in size, made `to` in size: cropped by the odd pixel
-/// `video_size` drops, or else averaged down.
+/// `side` without its odd pixel: H.264 needs even sides.
+fn even(side: u32) -> u32 {
+    (side & !1).max(2)
+}
+
+/// `pixels` (4 bytes each), `from` in size, averaged down to `to` in size. On a few threads, as a
+/// 4K viewport would take most of a frame's time on one.
 fn fit(pixels: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     let (from_width, from_height) = (from.0 as usize, from.1 as usize);
     let (to_width, to_height) = (to.0 as usize, to.1 as usize);
-    let even = |side: u32| [side, side & !1];
-    if even(from.0).contains(&to.0) && even(from.1).contains(&to.1) {
-        let row = |row: usize| pixels[row * from_width * 4..(row * from_width + to_width) * 4].iter().copied();
-        return (0..to_height).flat_map(row).collect();
-    }
-    let mut fitted = vec![0; to_width * to_height * 4];
-    for y in 0..to_height {
+    let columns: Vec<(usize, usize)> = (0..to_width).map(|x| span(x, from_width, to_width)).collect();
+    let fit_row = |y: usize, line: &mut [u8], sums: &mut [[u32; 4]]| {
         let (top, bottom) = span(y, from_height, to_height);
-        for x in 0..to_width {
-            let (left, right) = span(x, from_width, to_width);
-            let mut sum = [0u32; 4];
-            for row in top..bottom {
-                for pixel in pixels[(row * from_width + left) * 4..(row * from_width + right) * 4].as_chunks::<4>().0 {
+        sums.fill([0; 4]);
+        for row in pixels.chunks_exact(from_width * 4).take(bottom).skip(top) {
+            let row = row.as_chunks::<4>().0;
+            for (sum, (left, right)) in sums.iter_mut().zip(&columns) {
+                for pixel in &row[*left..*right] {
                     for (total, value) in sum.iter_mut().zip(pixel) {
                         *total += u32::from(*value);
                     }
                 }
             }
-            let count = ((bottom - top) * (right - left)) as u32;
-            let at = (y * to_width + x) * 4;
-            for (channel, total) in fitted[at..at + 4].iter_mut().zip(sum) {
-                *channel = (total / count) as u8;
-            }
         }
-    }
+        for ((pixel, sum), (left, right)) in line.as_chunks_mut::<4>().0.iter_mut().zip(sums).zip(&columns) {
+            let count = ((bottom - top) * (right - left)) as u32;
+            *pixel = sum.map(|total| (total / count) as u8);
+        }
+    };
+    let mut fitted = vec![0; to_width * to_height * 4];
+    let band = to_height.div_ceil(FIT_THREADS);
+    std::thread::scope(|scope| {
+        for (index, lines) in fitted.chunks_mut(band * to_width * 4).enumerate() {
+            let fit_row = &fit_row;
+            scope.spawn(move || {
+                let mut sums = vec![[0u32; 4]; to_width];
+                for (row, line) in lines.chunks_exact_mut(to_width * 4).enumerate() {
+                    fit_row(index * band + row, line, &mut sums);
+                }
+            });
+        }
+    });
     fitted
 }
 
@@ -502,17 +598,32 @@ fn prune(folder: &Path) {
 }
 
 /// An MP4 being written by Media Foundation's H.264 encoder from BGRA frames, at FPS frames a
-/// second. Needs COM and Media Foundation started on its thread (see `with_media`).
+/// second, and its AAC encoder from the sound of a track. Needs COM and Media Foundation started on
+/// its thread (see `with_media`).
 struct Encoder {
     writer: IMFSinkWriter,
     stream: u32,
     width: u32,
     height: u32,
+    /// The sound's stream, when it has one, and how many samples of it are written.
+    sound: Option<(u32, usize)>,
 }
 
 impl Encoder {
-    /// Start writing `path`, `width` x `height`, both even.
-    fn create(path: &Path, width: u32, height: u32) -> Result<Encoder, String> {
+    /// Start writing `path`, `width` x `height`, both even, with `sound` or without: on the GPU, or
+    /// where it cannot, on the CPU.
+    fn create(path: &Path, width: u32, height: u32, sound: bool) -> Result<Encoder, String> {
+        let start = |gpu| Encoder::start(path, width, height, sound, gpu);
+        gpu().ok().and_then(|gpu| start(Some(gpu)).ok()).map_or_else(|| start(None), Ok)
+    }
+
+    fn start(
+        path: &Path,
+        width: u32,
+        height: u32,
+        sound: bool,
+        gpu: Option<IMFDXGIDeviceManager>,
+    ) -> Result<Encoder, String> {
         let fail = failed("Starting the video encoder");
         let pair = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
         // About a tenth of a bit a pixel: plenty for a game's view.
@@ -520,9 +631,12 @@ impl Encoder {
         // SAFETY: Media Foundation calls with valid arguments; the writer keeps what it needs.
         unsafe {
             let mut attributes: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attributes, 1).map_err(&fail)?;
+            MFCreateAttributes(&mut attributes, 2).map_err(&fail)?;
             let attributes = attributes.ok_or("Starting the video encoder failed")?;
             attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(&fail)?;
+            if let Some(gpu) = gpu {
+                attributes.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &gpu).map_err(&fail)?;
+            }
             let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attributes).map_err(&fail)?;
             let output = MFCreateMediaType().map_err(&fail)?;
             let input = MFCreateMediaType().map_err(&fail)?;
@@ -535,13 +649,23 @@ impl Encoder {
             }
             output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(&fail)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate).map_err(&fail)?;
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32).map_err(&fail)?;
+            // Named in the file, as players guess other colors for a video less than 720 high.
+            output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32).map_err(&fail)?;
+            output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32).map_err(&fail)?;
+            output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32).map_err(&fail)?;
+            output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32).map_err(&fail)?;
             input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(&fail)?;
             // Rows top to bottom; RGB in Media Foundation is bottom to top unless told.
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4).map_err(&fail)?;
             let stream = writer.AddStream(&output).map_err(&fail)?;
             writer.SetInputMediaType(stream, &input, None).map_err(&fail)?;
+            let sound = match sound {
+                true => Some((add_sound(&writer).map_err(failed("Starting the sound encoder"))?, 0)),
+                false => None,
+            };
             writer.BeginWriting().map_err(&fail)?;
-            Ok(Encoder { writer, stream, width, height })
+            Ok(Encoder { writer, stream, width, height, sound })
         }
     }
 
@@ -552,19 +676,40 @@ impl Encoder {
         if bgra.len() != length as usize {
             return Err(format!("A frame of {} bytes for a {}x{} video", bgra.len(), self.width, self.height));
         }
-        // SAFETY: the buffer is locked for `length` bytes while the frame is copied into it.
+        self.add(self.stream, bgra, time, TICK).map_err(fail)
+    }
+
+    /// Add what `track` holds since the last call, up to `time` in 100 ns units from the start.
+    fn write_sound(&mut self, track: &mut Track, time: i64) -> Result<(), String> {
+        let Some((stream, written)) = self.sound else { return Ok(()) };
+        let ticks = |samples: usize| samples as i64 * 10_000_000 / i64::from(RATE);
+        let end = (time.max(0) * i64::from(RATE) / 10_000_000) as usize;
+        if end <= written {
+            return Ok(());
+        }
+        let pcm = track.span(written, end).iter().flatten();
+        let pcm: Vec<u8> = pcm.flat_map(|side| ((side * 32_767.0) as i16).to_le_bytes()).collect();
+        let (start, length) = (ticks(written), ticks(end) - ticks(written));
+        self.add(stream, &pcm, start, length).map_err(failed("Encoding the sound"))?;
+        self.sound = Some((stream, end));
+        Ok(())
+    }
+
+    /// Add `data` to `stream`, at `time` for `length`, both in 100 ns units.
+    fn add(&self, stream: u32, data: &[u8], time: i64, length: i64) -> windows::core::Result<()> {
+        // SAFETY: the buffer is locked, as long as `data`, while that is copied into it.
         unsafe {
-            let buffer = MFCreateMemoryBuffer(length).map_err(&fail)?;
-            let mut data: *mut u8 = std::ptr::null_mut();
-            buffer.Lock(&mut data, None, None).map_err(&fail)?;
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), data, bgra.len());
-            buffer.Unlock().map_err(&fail)?;
-            buffer.SetCurrentLength(length).map_err(&fail)?;
-            let sample = MFCreateSample().map_err(&fail)?;
-            sample.AddBuffer(&buffer).map_err(&fail)?;
-            sample.SetSampleTime(time).map_err(&fail)?;
-            sample.SetSampleDuration(TICK).map_err(&fail)?;
-            self.writer.WriteSample(self.stream, &sample).map_err(&fail)
+            let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
+            let mut to: *mut u8 = std::ptr::null_mut();
+            buffer.Lock(&mut to, None, None)?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(data.len() as u32)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(time)?;
+            sample.SetSampleDuration(length)?;
+            self.writer.WriteSample(stream, &sample)
         }
     }
 
@@ -575,12 +720,39 @@ impl Encoder {
     }
 }
 
+/// Give `writer` a stream of sound: AAC in the file, from samples as a `Track` holds them.
+fn add_sound(writer: &IMFSinkWriter) -> windows::core::Result<u32> {
+    let align = u32::from(CHANNELS) * 2;
+    let kind = |format, bytes: u32| {
+        // SAFETY: plain calls on a media type made here.
+        unsafe {
+            let kind = MFCreateMediaType()?;
+            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, &format)?;
+            kind.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            kind.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(CHANNELS))?;
+            kind.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            kind.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
+            Ok::<_, windows::core::Error>(kind)
+        }
+    };
+    let (output, input) = (kind(MFAudioFormat_AAC, SOUND_BYTES)?, kind(MFAudioFormat_PCM, RATE * align)?);
+    // SAFETY: plain calls on live objects, before the writer begins.
+    unsafe {
+        input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align)?;
+        let stream = writer.AddStream(&output)?;
+        writer.SetInputMediaType(stream, &input, None)?;
+        Ok(stream)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video_sound::Sample;
     use windows::Win32::Media::MediaFoundation::{
-        IMFSample, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MFCreateSourceReaderFromURL,
+        IMFSample, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFCreateSourceReaderFromURL,
     };
 
     #[test]
@@ -606,12 +778,12 @@ mod tests {
     #[test]
     fn a_video_has_even_sides_no_wider_than_most_and_frames_fit_it() {
         assert_eq!((video_size(1281, 721), video_size(3840, 2161)), ((1280, 720), (1920, 1080)));
-        // The odd pixel is cropped, the rest kept as it was.
-        let pixels: Vec<u8> = (0..3 * 3 * 4).map(|i| i as u8).collect();
-        assert_eq!(fit(&pixels, (3, 3), (2, 2)), [&pixels[0..8], &pixels[12..20]].concat());
         // Halving averages each 2x2 block.
         let block = [0u8, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12];
         assert_eq!(fit(&block, (2, 2), (1, 1)), [6, 6, 6, 6]);
+        // Rows of 3 pixels into 2: the first covers one, the second the two after it.
+        let rows = [[0u8; 4], [10; 4], [20; 4], [40; 4], [50; 4], [70; 4]].concat();
+        assert_eq!(fit(&rows, (3, 2), (2, 1)), [[20; 4], [37; 4]].concat());
         assert_eq!(still_slots(150, 9), [0, 18, 37, 55, 74, 93, 111, 130, 149]);
     }
 
@@ -622,7 +794,7 @@ mod tests {
             std::fs::write(dir.path().join(format!("video-{index}.mp4")), b"kept").unwrap();
         }
         // No window to record, so it fails.
-        assert!(record(0, None, 0.5, 2, 64, dir.path(), "video-new").is_err());
+        assert!(record(Source { window: 0, pid: 0, gain: 1.0 }, None, 0.5, 2, 64, dir.path(), "video-new").is_err());
         assert!(!dir.path().join("video-new.mp4").exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT + 1);
     }
@@ -636,7 +808,7 @@ mod tests {
         let half = |y| if y < height / 2 { [0u8, 0, 255, 255] } else { [255, 0, 0, 255] };
         let frame: Vec<u8> = (0..height).flat_map(|y| half(y).repeat(width as usize)).collect();
         let (top, bottom) = with_media(|| {
-            let encoder = Encoder::create(&path, width, height)?;
+            let encoder = Encoder::create(&path, width, height, false)?;
             for index in 0..10 {
                 encoder.write(&frame, index * TICK)?;
             }
@@ -648,6 +820,60 @@ mod tests {
         // H.264 is lossy, so near enough.
         assert!(top[2] > 200 && top[0] < 60, "the top is red: {top:?}");
         assert!(bottom[0] > 200 && bottom[2] < 60, "the bottom is blue: {bottom:?}");
+    }
+
+    #[test]
+    fn a_video_holds_the_sound_where_it_played() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.mp4");
+        // Two seconds of black with a 440 Hz tone on the left from 1 s to 1.5 s.
+        let (slots, tone) = (2 * FPS, RATE as usize..RATE as usize * 3 / 2);
+        let wave = |at: usize| (f64::from(at as u32) * 440.0 * std::f64::consts::TAU / f64::from(RATE)).sin();
+        let tone: Vec<Sample> = tone.map(|at| [(wave(at) * 0.3) as f32, 0.0]).collect();
+        let heard = with_media(|| {
+            let mut track = Track::new(0);
+            track.add(Some(10_000_000), &tone);
+            let mut encoder = Encoder::create(&path, 160, 96, true)?;
+            for slot in 0..slots {
+                encoder.write(&[0; 160 * 96 * 4], i64::from(slot) * TICK)?;
+                encoder.write_sound(&mut track, i64::from(slot) * TICK - SOUND_LAG)?;
+            }
+            encoder.write_sound(&mut track, i64::from(slots) * TICK)?;
+            encoder.finish()?;
+            Ok(samples(&path))
+        })
+        .unwrap();
+        let loud = |side: usize| heard.iter().position(|sample| sample[side].unsigned_abs() > 5_000);
+        let start = loud(0).expect("a tone") as f64 / f64::from(RATE);
+        let end = heard.iter().rposition(|sample| sample[0].unsigned_abs() > 5_000).unwrap() as f64 / f64::from(RATE);
+        assert!((start - 1.0).abs() < 0.01 && (end - 1.5).abs() < 0.01, "heard from {start} s to {end} s");
+        assert_eq!(loud(1), None, "the right side is silent");
+        let length = heard.len() as f64 / f64::from(RATE);
+        assert!((length - 2.0).abs() < 0.1, "as long as the video: {length} s");
+    }
+
+    /// The sound of an MP4, decoded with Media Foundation's source reader.
+    fn samples(path: &Path) -> Vec<[i16; 2]> {
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None).unwrap();
+            let stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            let wanted = MFCreateMediaType().unwrap();
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).unwrap();
+            reader.SetCurrentMediaType(stream, None, &wanted).unwrap();
+            let mut found = Vec::new();
+            loop {
+                let (mut sample, mut flags, mut time): (Option<IMFSample>, u32, i64) = (None, 0, 0);
+                reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample)).unwrap();
+                let Some(sample) = sample else { break };
+                let buffer = sample.ConvertToContiguousBuffer().unwrap();
+                let (mut data, mut length) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut length)).unwrap();
+                found.extend_from_slice(std::slice::from_raw_parts(data as *const [i16; 2], length as usize / 4));
+                buffer.Unlock().unwrap();
+            }
+            found
+        }
     }
 
     /// The BGR of a pixel a quarter from the top and one a quarter from the bottom of an MP4's first

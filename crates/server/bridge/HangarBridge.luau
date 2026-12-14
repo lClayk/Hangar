@@ -1918,6 +1918,41 @@ local function serveServer()
 	end)
 end
 
+-- Studio's setting that silences it while another window has the focus, on by default.
+local FOCUS_SETTING = "Only Play Audio from Window in Focus"
+-- When to turn that setting back on, while `hear` has it off.
+local heardUntil: number? = nil
+
+-- Turn the focus setting back on, where `hear` turned it off.
+local function unhear()
+	if heardUntil then
+		heardUntil = nil
+		(settings().Studio :: any)[FOCUS_SETTING] = true
+	end
+end
+
+-- Play this Studio's sound for `args.seconds` at most even behind other windows, so a video of it has
+-- sound, or without them as the user set it again. One that was off stays off. Studio follows the
+-- setting as it next gains or loses the focus, which Hangar sees to.
+local function hear(args)
+	if not args.seconds then
+		unhear()
+		return {}
+	end
+	local studio = settings().Studio :: any
+	if not heardUntil and not studio[FOCUS_SETTING] then
+		return {}
+	end
+	heardUntil = math.max(heardUntil or 0, os.clock() + args.seconds)
+	studio[FOCUS_SETTING] = false
+	task.delay(args.seconds, function()
+		if heardUntil and os.clock() >= heardUntil then
+			unhear()
+		end
+	end)
+	return {}
+end
+
 -- What Hangar can ask of the Edit-mode bridge.
 local actions = {
 	status = status,
@@ -1932,6 +1967,7 @@ local actions = {
 		local view = workspace.CurrentCamera.ViewportSize
 		return { width = view.X, height = view.Y }
 	end,
+	hear = hear,
 	-- Ask HangarRojo for args.ask: connect, disconnect, accept or abort.
 	rojo = function(args)
 		if type(args.ask) ~= "string" then
@@ -2797,6 +2833,7 @@ plugin.Unloading:Connect(function()
 	loaded = false
 	Sync.unwatch()
 	pcall(Tools.resetSimulation)
+	pcall(unhear)
 	-- The playtest ended (Stop in Studio, EndTest, an error): its server is gone at once for Hangar,
 	-- and calls waiting on it fail now instead of at their timeout.
 	if serving then

@@ -3157,6 +3157,14 @@ impl Server {
         Some((side("width")?, side("height")?))
     }
 
+    /// Have the Studio a call uses (see `edit_bridge`) play its sound even while another window has
+    /// the focus, for `span` at most, or without one as the user set it again. Studio follows as it
+    /// next gains or loses the focus. Answers whether its bridge could.
+    pub fn hear(&self, id: &TargetId, span: Option<Duration>) -> bool {
+        let args = json!({ "seconds": span.map(|span| span.as_secs_f64()) });
+        self.command(id, "hear", args, COMMAND_TIMEOUT).is_ok()
+    }
+
     /// Open the Luau file a bridge's synced script (`id`, its Hangar id) comes from in the user's
     /// editor, when the host does (see `Host::open_script`). `id` is untrusted: only a file Hangar
     /// sync maps an instance of that bridge's tree to can open, never a path it names.

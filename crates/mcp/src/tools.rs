@@ -317,7 +317,7 @@ fn all() -> Vec<(Offered, Value)> {
                 playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
                 are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
                 cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
-                (default 5), a solo playtest's too; a hidden Studio cannot be recorded.",
+                (default 5) with the sound Studio plays, a solo playtest's too; a hidden Studio cannot be recorded.",
             &[],
             json!({
                 "instance": {"type": "string"},

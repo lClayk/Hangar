@@ -41,7 +41,7 @@ mod platform {
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
         IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
         QS_ALLINPUT, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+        WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, w};
 
@@ -530,6 +530,19 @@ mod platform {
         !window.is_invalid() && visible(window) && owner(window) == pid
     }
 
+    /// Have a Studio the user is not in settle whether it plays sound without the focus, which it does
+    /// only as the focus comes or goes: tell it of both at once. The focus itself stays where it is.
+    pub fn refocus(pid: u32) {
+        if foreground(pid) {
+            return;
+        }
+        let Some(window) = main_window(pid) else { return };
+        for message in [WM_SETFOCUS, WM_KILLFOCUS] {
+            // SAFETY: a plain post; a window closed meanwhile is ignored.
+            let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
     /// Hide the windows a Studio opened hidden shows while it starts, the moment they show: until
     /// `until`, or until it is shown. One that exits just expires. A call while the process is being
     /// hidden does nothing.
@@ -750,7 +763,7 @@ pub fn follow(pid: u32, hidden: bool) {
 }
 
 #[cfg(windows)]
-pub(crate) use platform::muted;
+pub(crate) use platform::{muted, refocus};
 
 /// When this running process started.
 #[cfg(windows)]

@@ -114,6 +114,8 @@ mod studio_sound;
 mod unsaved;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod video_sound;
 
 pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState};
 pub use hangar_core::data_dir;
