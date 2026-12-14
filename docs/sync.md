@@ -967,6 +967,15 @@ on a timer; a notice and that row say once it went in.
   goes the same way on a place file Hangar built, whatever syncs it (`Ending::Saved`); on a
   published place, or a place file a custom command syncs, Hangar asks Studio to close as its close
   button does (`WM_CLOSE`, Quit on macOS), so Studio's own save prompt guards it (`Ending::Asked`).
+- **File previews.** Studio shows that prompt for every place file, an untouched one too, and no agent
+  can answer it. So a preview an agent opened (`places open` with `file` or `baseplate`) is never asked
+  to close: Hangar sends `edits`, which answers `{ "edits", "saved" }`, the same count and the count
+  as `lane save` last saved the file (Hangar sends it back as `saved`), and ends the Studio when the
+  two match, or with `discard`.
+- **Recovery files.** A Studio ended by force leaves the recovery files it saved, and asks about them
+  the next time that file opens, which blocks it. Once a Studio Hangar ended is gone, Hangar deletes
+  the ones that Studio's own log says it saved. Another Studio's, or one from before a crash, stay. So
+  do those of a lane a custom command syncs, where Hangar cannot tell what lived only there.
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
   the previous build, whose reply lacks `accounted` (and its unwritten edits; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain
