@@ -54,8 +54,10 @@ const MULTIPLAYER_BRIDGE: u32 = 3;
 /// What an agent or the window hears when a Studio cannot reach Hangar for want of the bridge.
 const NO_BRIDGE: &str =
     "Hangar's Studio bridge is not installed, so Studio cannot reach Hangar. Install it in Settings > Agents.";
-/// The place `places open` opens for a baseplate: a baseplate and a spawn, as an XML place file.
-const BASEPLATE: &str = include_str!("baseplate.rbxlx");
+/// The place `places open` opens for a baseplate: Studio's own Baseplate template, as Studio saved it
+/// to its AutoSaves folder (open place 95206881, change something, wait for auto-recovery). Written by
+/// hand it would lack what Studio sets for new places, and get Roblox's legacy defaults instead.
+const BASEPLATE: &[u8] = include_bytes!("baseplate.rbxl");
 /// How the engine names the target of an open Studio a session picked that no place has (see
 /// `Hub::studio_lane`): "studio:<place ID>", or "studio:<file name>" for a place file.
 const STUDIO_KEY: &str = "studio:";
@@ -4343,7 +4345,7 @@ impl Hub {
                 std::env::temp_dir()
                     .join("Hangar")
                     .join(format!("baseplate-{stamp}"))
-                    .join(format!("Baseplate-{stamp}.rbxlx"))
+                    .join(format!("Baseplate-{stamp}.rbxl"))
             }
         };
         let owner = caller();
