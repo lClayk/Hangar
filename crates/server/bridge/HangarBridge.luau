@@ -1190,6 +1190,17 @@ local function unsaved(args)
 	}
 end
 
+-- Before Hangar ends a file preview, which nothing syncs: how many edits this Studio made
+-- (Sync.edits), and how many of them its place file holds. `args.saved`: that count as Hangar read
+-- it before it saved the file.
+local savedEdits = 0
+local function editCounts(args)
+	if type(args.saved) == "number" then
+		savedEdits = args.saved
+	end
+	return { edits = Sync.edits(), saved = savedEdits }
+end
+
 -- Select the synced instances `args.ids` names, as far as this Studio has them.
 local function selectIds(args)
 	if type(args.ids) ~= "table" then
@@ -1965,6 +1976,7 @@ local actions = {
 		return { allowed = if ok then allowed == true else nil }
 	end,
 	unsaved = unsaved,
+	edits = editCounts,
 	-- The instances an `unsaved` reply left unhashed, hashed, a page of args.ids at a time
 	-- (Sync.unwrittenStates).
 	unwrittenOf = function(args)
@@ -2747,6 +2759,15 @@ local function startEdit()
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
 	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
 	table.insert(connections, ScriptEditorService.TextDocumentDidOpen:Connect(scriptOpened))
+	-- Typing in a script is no undo step, so it counts as an edit here (see Sync.edits).
+	table.insert(
+		connections,
+		ScriptEditorService.TextDocumentDidChange:Connect(function(document: ScriptDocument)
+			if not document:IsCommandBar() then
+				Sync.edited()
+			end
+		end)
+	)
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
 	table.insert(connections, history.OnRecordingFinished:Connect(noteStep))
 	table.insert(connections, history.OnUndo:Connect(markActive))

@@ -1183,6 +1183,16 @@ pub struct GameInfo {
     pub places: Vec<String>,
 }
 
+/// Adds the Roblox project in `folder` to the app as a game, as an agent starting there does, for
+/// one that started elsewhere, such as a scratch folder it made the project from. It sets no IDs
+/// and reaches nothing on Roblox, so it needs no approval. Replies with the game and how to work
+/// on it, in a sentence.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AddGame {
+    /// Holds a project file, or lies in the git repo that does. Relative to the session's folder.
+    pub folder: PathBuf,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct StudioChoice {
     /// Its number, as `lane open studio` and sync status take it.
@@ -1754,6 +1764,7 @@ calls! {
     /// Waits like a cloud call: `wait` takes a pending one.
     PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
     ListGames => games -> Vec<GameInfo>, 15;
+    AddGame => add_game -> String, 15;
     /// The host's sync barrier, then starting Roblox's Studio MCP, waiting for Studio to join it and a
     /// save to Roblox.
     SaveStudio => save_place -> String, 165;

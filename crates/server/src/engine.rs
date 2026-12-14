@@ -2778,6 +2778,35 @@ impl Server {
         self.ask_unsaved(bridge, since, rules, false).map(|(found, _)| found)
     }
 
+    /// Whether the place file open in the Studio of `bridge`, which nothing syncs, was edited there
+    /// since it opened or `note_saved` last said it was saved. Counts undo steps and typing in
+    /// scripts, not what `run_luau` changed. Fails when its bridge cannot say.
+    pub fn edited(&self, bridge: u64) -> Result<bool, String> {
+        let (edits, saved) = self.edits(bridge, json!({}))?;
+        Ok(edits != saved)
+    }
+
+    /// Save the place file open in the Studio of `bridge` with `save`, and have its bridge count the
+    /// edits made before that as saved (see `edited`).
+    pub fn note_saved<T>(&self, bridge: u64, save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        // Read first, so an edit made while it saves still counts as unsaved. A bridge that cannot
+        // say only leaves closing to ask for `discard`.
+        let before = self.edits(bridge, json!({}));
+        let saved = save()?;
+        if let Ok((edits, _)) = before {
+            let _ = self.edits(bridge, json!({ "saved": edits }));
+        }
+        Ok(saved)
+    }
+
+    /// How many edits the Studio of `bridge` made, and how many its place file holds.
+    fn edits(&self, bridge: u64, args: Value) -> Result<(u64, u64), String> {
+        let reply = self.link.run(bridge, "edits", args, COMMAND_TIMEOUT);
+        let reply = reply.map_err(|error| self.unknown_to_old(bridge, error))?;
+        let count = |key: &str| reply.get(key).and_then(Value::as_u64);
+        count("edits").zip(count("saved")).ok_or_else(|| "Studio did not say what was edited there".into())
+    }
+
     /// Whether the Studio of `bridge` holds anything no file does, or cannot tell, as `studio_only`
     /// would capture it, asked without sending any of it: Hangar installs a waiting bridge update
     /// only while no Studio does (see `hangar_places::Engine::update_bridge`).

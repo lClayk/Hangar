@@ -139,10 +139,40 @@ struct State {
     /// Sessions ended by the agent, the user, or their process going away: every further call is
     /// refused, and HangarMCP must not register again on their behalf.
     ended: HashMap<SessionId, Ended>,
+    /// The file previews sessions that ended left open, each with the folder its session worked in
+    /// (see `State::reclaim`).
+    left: Vec<(PathBuf, FilePreview)>,
     /// Approvals agents wait on, by the id the agent was given.
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
+}
+
+impl State {
+    /// Keeps the previews a session that went left open, for `reclaim`.
+    fn leave(&mut self, cwd: &Path, previews: BTreeMap<Caller, Preview>) {
+        let open = previews.into_values().filter_map(|preview| match preview {
+            Preview::Open(file) if file.is_open() => Some((normalize(cwd), file)),
+            _ => None,
+        });
+        self.left.extend(open);
+    }
+
+    /// Gives `owner` the preview in Studio `bridge` when a session in the same folder left it open:
+    /// an agent's client may restart HangarMCP between its turns, and the agent could not close its
+    /// own window after. Never beside a preview it has.
+    fn reclaim(&mut self, session: SessionId, owner: &Caller, bridge: u64) {
+        self.left.retain(|(_, file)| file.is_open());
+        let Some(s) = self.sessions.get_mut(&session) else { return };
+        if s.previews.get(owner).and_then(Preview::pending).is_some() {
+            return;
+        }
+        let cwd = normalize(&s.cwd);
+        let left = self.left.iter().position(|(from, file)| *from == cwd && file.bridge() == bridge);
+        if let Some(left) = left {
+            s.previews.insert(owner.clone(), Preview::Open(self.left.swap_remove(left).1));
+        }
+    }
 }
 
 /// One HangarMCP process: an agent's MCP client working in `cwd`. From registration it has an
@@ -178,7 +208,7 @@ struct Session {
     agents: Vec<AgentId>,
     /// Its lanes: the session's own, and one for each owner that opened one (see `Caller`).
     lanes: BTreeMap<Caller, SessionLane>,
-    /// Only the caller that launched a standalone preview may ask its window to close.
+    /// Only the caller that launched a standalone preview may close its window.
     previews: BTreeMap<Caller, Preview>,
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
@@ -243,7 +273,7 @@ impl Session {
         self.lanes.get(owner) == Some(lane)
     }
 
-    /// Only the original caller and bridge can ask to close a standalone window.
+    /// Only the original caller (see `State::reclaim`) and bridge can close a standalone window.
     fn preview_bridge(&self, owner: &Caller, lane: &SessionLane) -> Option<u64> {
         let Preview::Open(file) = self.previews.get(owner)? else { return None };
         lane.bridge.filter(|&bridge| lane.target.place.starts_with(STUDIO_KEY) && file.bridge() == bridge)
@@ -489,6 +519,7 @@ impl Hub {
                 settings,
                 sessions: HashMap::new(),
                 ended: HashMap::new(),
+                left: Vec::new(),
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
@@ -2013,6 +2044,7 @@ impl Hub {
             if let Some(joined) = s.joined {
                 self.leave_entries(state, joined, &s.agents);
             }
+            state.leave(&s.cwd, s.previews);
             // Its lanes close as at the end of a session, once the caller lets go of the state.
             let lanes: Vec<TargetId> = s.lanes.into_values().map(|lane| lane.target).collect();
             let hub = self.me.clone();
@@ -3708,6 +3740,38 @@ impl Handler for Hub {
         Ok(state.account.workspaces.iter().filter(|w| w.folder.is_some()).map(info).collect())
     }
 
+    fn add_game(&self, session: SessionId, call: hangar_control::AddGame) -> Result<String, ControlError> {
+        let (cwd, inside) = {
+            let state = self.lock();
+            let s = Self::session(&state, session)?;
+            (s.cwd.clone(), s.workspace.is_some() && s.named.is_none())
+        };
+        let folder = normalize(&cwd.join(call.folder));
+        let known = game_for(&self.lock().account, &folder).is_some();
+        if !known {
+            self.adopt(&folder);
+        }
+        let state = self.lock();
+        let Some((index, _)) = game_for(&state.account, &folder) else {
+            return Err(ControlError::bad(format!(
+                "Found no Roblox project to add in {}. Pass the folder that holds its project file \
+                 (default.project.json), or a folder in its git repo.",
+                folder.display()
+            )));
+        };
+        let w = &state.account.workspaces[index];
+        let places: Vec<&str> = w.places.iter().map(|p| p.name.as_str()).collect();
+        let (name, places) = (&w.name, places.join(", "));
+        let added = match known {
+            true => format!("The game {name} is in Hangar already. Places: {places}."),
+            false => format!("Added the game {name} to Hangar. Places: {places}."),
+        };
+        Ok(match inside {
+            true => format!("{added} Agents started in its folder work on it; you stay in your own game."),
+            false => format!("{added} To work on it, pass game {name} to lane open or task."),
+        })
+    }
+
     fn place_change(&self, session: SessionId, call: PlaceChange) -> Result<ActionReply, ControlError> {
         let mut state = self.lock();
         let (workspace, agent) = self.working(&mut state, session)?;
@@ -4010,7 +4074,7 @@ impl Hub {
             },
             _ if !last => Some("Window stays open. Another agent still uses this Studio. You detached.".into()),
             (_, Some(Preview::Open(preview))) => {
-                let result = self.engine.close_preview(&preview, &lane.target);
+                let result = self.engine.close_preview(&preview, &lane.target, discard);
                 if let Some(s) = self.lock().sessions.get_mut(&session) {
                     if result.is_err() {
                         s.previews.insert(owner.clone(), Preview::Open(preview));
@@ -4166,6 +4230,9 @@ impl Hub {
                      in one game at a time, so its activity stays with that game: close that lane first, or work in \
                      this Studio from a connection of your own."
                 )));
+            }
+            if let Some(bridge) = lane.bridge {
+                state.reclaim(session, &owner, bridge);
             }
             let s = state.sessions.get_mut(&session).expect("checked above");
             // Its own lane on the same target is not shared, as when lane open runs again after the
@@ -4545,6 +4612,7 @@ fn end_sessions(state: &mut State, why: Ended, which: impl Fn(&Session) -> bool)
     let mut lanes = Vec::new();
     for id in ending {
         if let Some(session) = state.sessions.remove(&id) {
+            state.leave(&session.cwd, session.previews);
             lanes.extend(session.lanes.into_values().map(|l| l.target));
         }
         state.ended.insert(id, why);
@@ -4783,8 +4851,8 @@ fn worktree(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 fn unlinked(account: &Account) -> String {
     let named = account.workspaces.iter().filter(|w| w.folder.is_some()).map(|w| w.name.as_str());
     let games: Vec<&str> = named.collect();
-    const NO_GAMES: &str = "No game in Hangar has a folder yet. A folder with a Rojo project file becomes a game on \
-                            its own; otherwise ask the user to set a game's folder on its Game page in Hangar.";
+    const NO_GAMES: &str = "No game in Hangar has a folder yet. places add_game adds one, by the folder with its Rojo \
+                            project file; or the user sets a game's folder on its Game page in Hangar.";
     match games.is_empty() {
         true => NO_GAMES.into(),
         false => format!(
@@ -5978,8 +6046,17 @@ mod tests {
         std::fs::create_dir_all(&loose).unwrap();
         std::fs::write(loose.join("default.project.json"), r#"{"name":"Loose","tree":{"$className":"DataModel"}}"#)
             .unwrap();
-        assert!(register(&hub, &dir.path().join("Downloads")).unwrap().no_game);
+        let outside = register(&hub, &dir.path().join("Downloads")).unwrap();
+        assert!(outside.no_game);
         assert_eq!(hub.lock().account.workspaces.len(), games + 1);
+
+        // An agent that started elsewhere adds the project by its folder, once.
+        let add = |folder: &str| hub.add_game(outside.session, hangar_control::AddGame { folder: folder.into() });
+        assert!(add(".").unwrap_err().message.starts_with("Found no Roblox project"));
+        let added = "Places: Loose. To work on it, pass game Loose to lane open or task.";
+        assert_eq!(add("Loose").unwrap(), format!("Added the game Loose to Hangar. {added}"));
+        assert_eq!(add("Loose").unwrap(), format!("The game Loose is in Hangar already. {added}"));
+        assert_eq!(hub.lock().account.workspaces.len(), games + 2);
     }
 
     /// The entry the session records into now, as (id, title, phase).

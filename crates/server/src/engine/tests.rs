@@ -760,6 +760,42 @@ fn a_bridge_update_waits_for_studios_at_rest_that_hold_nothing_the_files_do_not(
 }
 
 #[test]
+fn an_edit_made_while_a_place_file_saves_still_counts_as_unsaved() {
+    let (_dir, server, _host, _lane) = hangar_lane();
+    server.report_bridge(1, writer(None, crate::plugin::BRIDGE_VERSION), None);
+    // A Studio as its bridge answers `edits`, until `made` is dropped here.
+    let made = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let studio = {
+        let (server, made) = (Arc::clone(&server), Arc::clone(&made));
+        std::thread::spawn(move || {
+            let (mut saved, mut done) = (0, None);
+            while Arc::strong_count(&made) > 1 {
+                let Some(asked) = server.link.poll(1, done.take(), Duration::from_millis(50)) else { continue };
+                assert_eq!(asked.action, "edits");
+                saved = asked.args["saved"].as_u64().unwrap_or(saved);
+                let edits = made.load(std::sync::atomic::Ordering::SeqCst);
+                done = Some((asked.id, Ok(json!({ "edits": edits, "saved": saved }))));
+            }
+        })
+    };
+    let edit = || made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(server.edited(1), Ok(false), "as it opened");
+    edit();
+    assert_eq!(server.edited(1), Ok(true));
+    assert_eq!(server.note_saved(1, || Err::<(), _>("no".into())), Err("no".into()));
+    assert_eq!(server.edited(1), Ok(true), "the save failed");
+    assert_eq!(server.note_saved(1, || Ok(())), Ok(()));
+    assert_eq!(server.edited(1), Ok(false));
+    let saved = server.note_saved(1, || {
+        edit();
+        Ok(())
+    });
+    assert_eq!((saved, server.edited(1)), (Ok(()), Ok(true)));
+    drop(made);
+    studio.join().unwrap();
+}
+
+#[test]
 fn a_bridge_before_21_is_matched_without_states_and_cannot_resolve() {
     let (_dir, server, _host, lane) = hangar_lane();
     server.report_bridge(1, writer(None, STATE_BRIDGE), None);

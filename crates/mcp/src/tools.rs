@@ -119,17 +119,18 @@ fn all() -> Vec<(Offered, Value)> {
                 Pick the returned Studio number with lane open. Before replacing it, use lane close and \
                 verify the window closed. Disconnect leaves it open. Use the same owner throughout. add: add a \
                 place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
-                approve.",
+                approve. add_game: add a Roblox project to Hangar as a new game yourself, by its folder; no \
+                need to ask the user.",
             &[],
             json!({
-                "action": {"type": "string", "enum": ["list", "open", "add", "link"], "description": "Omit to list"},
+                "action": {"type": "string", "enum": ["list", "open", "add", "link", "add_game"], "description": "Omit to list"},
                 "place": {"type": "string", "description": "For open and link: one of the game's places"},
                 "place_id": {"type": "integer", "minimum": 1, "description": "For open: any published place. \
                     For add and link: its ID in env's experience"},
                 "env": {"type": "string", "enum": ["live", "test"], "description": "For add and link"},
                 "name": {"type": "string", "description": "For add: unique in the game"},
                 "folder": {"type": "string", "description": "For add: its project folder; default the game \
-                    folder"},
+                    folder. For add_game: the folder with the project file"},
                 "live_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the live \
                     experience, when the game has none"},
                 "test_universe": {"type": "integer", "minimum": 1, "description": "For add and link: the test \
@@ -146,6 +147,8 @@ fn all() -> Vec<(Offered, Value)> {
                 names. studio picks another open Studio by its number instead. Call open again to change \
                 hidden or keep_cursor. close: close your own unshared lane or preview. Check the reply. \
                 Detaching leaves the window open. Never close another caller's or the user's Studio. \
+                A preview closes unsaved, with no save prompt, and stays open when it was edited; save it first \
+                to keep what your run_luau changed. \
                 A project lane saves instances no file holds to \
                 .hangar/unsaved, and stays open, naming the edit, while a change lives only in Studio: make it \
                 in the files (a service's property or attribute goes in the project file). save: File > Save \
@@ -164,8 +167,7 @@ fn all() -> Vec<(Offered, Value)> {
                     overrule it"},
                 "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
                     mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
-                "discard": {"type": "boolean", "description": "For project lanes only: discard unsaved Studio \
-                    edits on purpose. Cannot bypass a preview's save prompt."},
+                "discard": {"type": "boolean", "description": "For close: lose unsaved Studio edits on purpose"},
                 "notes": {"type": "string", "description": "For save: a version title, only when the user asked \
                     for one"}
             }),
@@ -799,6 +801,7 @@ enum PlacesAction {
     Open,
     Add,
     Link,
+    AddGame,
 }
 
 #[derive(Deserialize)]
@@ -965,6 +968,9 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             PlacesArgs { action: Some(PlacesAction::Add | PlacesAction::Link), .. } => {
                 waited(session, session.call(&parse::<PlaceChange>(args)?)?)
             }
+            PlacesArgs { action: Some(PlacesAction::AddGame), .. } => {
+                session.call(&parse::<hangar_control::AddGame>(args)?)
+            }
             _ => {
                 // Outside every game, until a game comes to hold the folder or the session names one:
                 // the call that finds a game holds it registers the session there again.
@@ -1113,7 +1119,9 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
 /// could not load.
 fn lane(cwd: &Path, lane: Option<Lane>) -> String {
     let Some(lane) = lane else {
-        return "No active lane. This does not confirm that a Studio window closed.".into();
+        return "No active lane. This does not confirm that a Studio window closed. To close a preview you opened \
+                earlier, pick it with lane open and its studio number (sync status lists them) first."
+            .into();
     };
     if lane.studio == Studio::Closed
         && let Some(saved) = lane.saved
@@ -1220,7 +1228,7 @@ fn setup(info: &SetupInfo) -> String {
 /// The games a session outside every game folder can name, as `places` lists them.
 fn games_line(games: &[hangar_control::GameInfo]) -> String {
     if games.is_empty() {
-        return "No game in Hangar has a folder yet.".into();
+        return "No game in Hangar has a folder yet. add_game adds one.".into();
     }
     let mut text = "Games you can work on by passing game (on lane open, task or places open):".to_string();
     for game in games {

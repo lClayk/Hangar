@@ -123,6 +123,8 @@ const NO_GAME: &str = "Your folder is in no game in Hangar.
 - To work on a game, pass game (a name places lists) to lane open, task or places open. You then work as if from \
 that game's folder: relative file paths start there. With one game in Hangar, calls use it unnamed. You work in one \
 game at a time; switching needs your lanes closed.
+- places add_game adds a Roblox project Hangar lacks as a game, by its folder. Do that yourself, also for a project \
+you just made; never ask the user to.
 - Without a game, the Studio tools use a Studio connected to Hangar. With several, pick one with lane open: studio \
 takes its number, place its name or place ID. Your changes live in that place: lane save saves it.
 - Working in a Studio of a game in Hangar joins you to that game, so the user sees your work there and can revert it.

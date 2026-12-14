@@ -17,10 +17,11 @@ mod platform {
     use std::collections::HashMap;
     use std::io;
     use std::sync::{Mutex, MutexGuard};
-    use std::time::Instant;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+        WPARAM,
     };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
     use windows::Win32::System::JobObjects::{
@@ -29,7 +30,8 @@ mod platform {
         JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows::Win32::System::Threading::{
-        GetProcessId, INFINITE, OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE,
     };
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -504,6 +506,22 @@ mod platform {
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 
+    pub fn started(pid: u32) -> Option<SystemTime> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is closed below, and the four times are valid out pointers.
+        let read = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let read = GetProcessTimes(process, created, exited, kernel, user);
+            let _ = CloseHandle(process);
+            read
+        };
+        // Counted in 100 ns from 1601, which is this many seconds before 1970.
+        let ticks = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        let since_1970 = Duration::from_nanos(ticks.checked_mul(100)?).checked_sub(Duration::from_secs(11_644_473_600));
+        read.ok().and(Some(UNIX_EPOCH + since_1970?))
+    }
+
     /// Whether the user is in one of this process's windows. A hidden window can stay the
     /// foreground one, such as a dialog of a Studio opened hidden, and nobody is in that.
     pub fn foreground(pid: u32) -> bool {
@@ -636,6 +654,40 @@ fn refusal(log: &str, pid: u32) -> Option<u32> {
     log.lines().find_map(|line| line.split_once("Running instance count at launch ")?.1.trim().parse().ok())
 }
 
+/// Delete the recovery files Studio saved since `since` for the place file called `file`, once the
+/// Studio that had it open was ended. Studio deletes them itself when it closes normally; a left one
+/// has it ask, the next time that file opens, whether to review it, which blocks that Studio. One
+/// from before `since`, such as after a crash, stays for the user.
+#[cfg(windows)]
+pub fn drop_recovery(file: &str, since: std::time::SystemTime) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let folder = std::path::PathBuf::from(local).join("Roblox").join("RobloxStudio").join("AutoSaves");
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let saved = entry.metadata().and_then(|meta| meta.modified());
+        if is_recovery(&entry.file_name().to_string_lossy(), file) && saved.is_ok_and(|saved| saved >= since) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Off Windows, where Studio keeps them is not known, nor is `started`.
+#[cfg(not(windows))]
+pub fn drop_recovery(_file: &str, _since: std::time::SystemTime) {}
+
+#[cfg(not(windows))]
+pub fn started(_pid: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
+/// Whether `name` is a recovery file of the place file called `file`. Studio names it by what comes
+/// before the first dot: `Lobby_AutoRecovery_0.rbxl` for `Lobby.v2.rbxlx`.
+#[cfg(windows)]
+fn is_recovery(name: &str, file: &str) -> bool {
+    let place = file.split('.').next().unwrap_or(file);
+    let number = name.strip_prefix(place).and_then(|rest| rest.strip_prefix("_AutoRecovery_")?.strip_suffix(".rbxl"));
+    number.is_some_and(|number| number.parse::<u32>().is_ok())
+}
+
 /// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
 /// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The
 /// answer is the process it started, when it is known.
@@ -661,6 +713,10 @@ pub fn follow(pid: u32, hidden: bool) {
 
 #[cfg(windows)]
 pub(crate) use platform::muted;
+
+/// When this running process started.
+#[cfg(windows)]
+pub use platform::started;
 
 /// Studio's main window, as its raw handle, which a video records (see video); None while it has none.
 #[cfg(windows)]
@@ -709,5 +765,21 @@ mod tests {
         let refused = format!("{log}1.4,6,Info Destructing UIThreadNotifier for process '42'\n");
         assert_eq!(refusal(&refused, 42), Some(14));
         assert_eq!(refusal(&refused, 7), None, "another process's log");
+    }
+
+    #[test]
+    fn a_process_says_when_it_started() {
+        let ran = started(std::process::id()).unwrap().elapsed().unwrap();
+        assert!(ran < std::time::Duration::from_secs(600), "{ran:?}");
+        assert_eq!(started(0), None);
+    }
+
+    #[test]
+    fn only_the_recovery_files_of_that_place_are_dropped() {
+        assert!(is_recovery("Lobby_AutoRecovery_0.rbxl", "Lobby.rbxl"));
+        assert!(is_recovery("Lobby_AutoRecovery_12.rbxl", "Lobby.v2.rbxlx"));
+        assert!(!is_recovery("Lobby 2_AutoRecovery_0.rbxl", "Lobby.rbxl"), "another place");
+        assert!(!is_recovery("MyLobby_AutoRecovery_0.rbxl", "Lobby.rbxl"), "another place");
+        assert!(!is_recovery("Lobby_AutoRecovery_0.rbxl.lock", "Lobby.rbxl"));
     }
 }

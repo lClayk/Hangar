@@ -385,6 +385,11 @@ fn local_file(name: &str, folder: &Path) -> String {
     format!("{}-{}.rbxl", file_stem(name), short_hash(key.trim_end_matches('\\')))
 }
 
+/// The place file of `place`'s `lane` in `folder` (see `local_file`).
+fn lane_file(place: &str, lane: &str, folder: &Path) -> String {
+    local_file(&format!("{place}-{lane}"), folder)
+}
+
 /// The project file a target syncs from: `saved` (a place's chosen one) when `folder` has it, else
 /// the one discovery finds.
 fn chosen_project(folder: &Path, saved: Option<&str>) -> Result<String, String> {
@@ -1050,7 +1055,12 @@ impl Engine {
                 None => None,
             };
             if let Some(pid) = pid {
-                let _ = kill_studio(pid);
+                let started = kill_studio(pid).ok().flatten();
+                if let (Some(lane), Some(folder)) = (&id.lane, &restored.folder)
+                    && !matches!(restored.mode, SyncMode::Custom { .. })
+                {
+                    self.drop_recovery(pid, started, &lane_file(&id.place, lane, folder));
+                }
                 closed.push(pid);
             }
             self.lock().restored.remove(&id);
@@ -1252,7 +1262,7 @@ impl Engine {
             return Ok(id);
         }
         let project_file = chosen_project(folder, project)?;
-        let studio_place = StudioPlace::Local { file: local_file(&format!("{place}-{lane}"), folder) };
+        let studio_place = StudioPlace::Local { file: lane_file(place, lane, folder) };
         {
             let mut state = self.lock();
             let opened = state.restored.remove(&id).map(|restored| restored.opened);
@@ -2237,9 +2247,26 @@ impl Engine {
             Ending::Asked if bridge.is_none() && silent == Silent::Unused => None,
             Ending::Asked => return self.ask_to_close(id, pid, &place),
         };
-        kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
+        let started = kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
         self.forget_studio(pid, Exit::Hangar);
+        if let StudioPlace::Local { file } = &place
+            && !matches!(mode, SyncMode::Custom { .. })
+        {
+            self.drop_recovery(pid, started, file);
+        }
         Ok(said)
+    }
+
+    /// Once the Studio `pid`, which Hangar ended, is gone, delete the recovery files it saved since it
+    /// `started` for the place file `file` (see `studio_process::drop_recovery`): what lived only there
+    /// is saved by then, or was let go on purpose. Not for a lane a custom command syncs, where Hangar
+    /// cannot tell. Answers whether it is gone, which takes a moment, and it holds its files until then.
+    fn drop_recovery(&self, pid: u32, started: Option<SystemTime>, file: &str) -> bool {
+        let gone = self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid));
+        if let Some(started) = started.filter(|_| gone) {
+            studio_process::drop_recovery(file, started);
+        }
+        gone
     }
 
     /// Ask the place's own Studio `pid` of `id`, shown first, to close as its own close button does,
@@ -2615,9 +2642,12 @@ impl Engine {
         connected().ok_or_else(unverified)
     }
 
-    /// Only the launching caller can supply this preview, after its last lane has detached.
-    /// A preview contains the original file. Never force it closed, even on discard.
-    pub fn close_preview(&self, preview: &FilePreview, target: &TargetId) -> Result<String, String> {
+    /// Only the launching caller can supply this preview, after its last lane has detached. Asked to
+    /// close, Studio shows a save prompt for every place file, an untouched one too, which waits for
+    /// the user. So Hangar ends the Studio instead, as that prompt's Don't Save does, once its bridge
+    /// says nothing was edited there since it opened or was saved (see `Server::edited`), or with
+    /// `discard`, which an agent asks for on purpose.
+    pub fn close_preview(&self, preview: &FilePreview, target: &TargetId, discard: bool) -> Result<String, String> {
         let pid = preview.pid;
         if !procs::is_studio(pid) {
             return Ok(format!("Preview window closed. Studio {} already exited.", preview.bridge));
@@ -2637,17 +2667,24 @@ impl Engine {
         if hangar_server::aimed(Some(preview.bridge), || self.playtest(target))?.is_some() {
             return Err("The preview is running a playtest. Stop it before closing this lane.".into());
         }
-        if self.server.busy(preview.bridge) || !studio_process::request_close(pid) {
-            return Err("Window still open. Studio is busy or blocked. Check for a save or lighting migration dialog \
-                        before retrying lane close. Do not start another preview."
-                .into());
+        if !discard {
+            let why = match self.server.edited(preview.bridge) {
+                Ok(false) => None,
+                Ok(true) => Some("It was edited since it opened or was last saved, maybe by the user.".into()),
+                Err(error) => Some(format!("Hangar cannot tell whether it was edited: {error}")),
+            };
+            if let Some(why) = why {
+                return Err(format!(
+                    "Window still open. {why} Keep the edits in Studio {} with lane save and close again, or close \
+                     with discard true to lose them.",
+                    preview.bridge
+                ));
+            }
         }
-        if !self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid)) {
-            return Err(format!(
-                "Window still open. Check Studio {} for a save or lighting migration dialog. Ask the user about \
-                 unsaved edits. Retry lane close and confirm the window closed before opening another preview.",
-                preview.bridge
-            ));
+        let started = kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
+        self.forget_studio(pid, Exit::Hangar);
+        if !self.drop_recovery(pid, started, &preview.path.file_name().unwrap_or_default().to_string_lossy()) {
+            return Err(format!("Studio {} is still closing. Close the lane again to check.", preview.bridge));
         }
         Ok(format!("Preview window closed. Studio {} exited.", preview.bridge))
     }
@@ -2717,7 +2754,11 @@ impl Engine {
             Barrier::Synced(_) => None,
             Barrier::Unverified(why) => Some(why),
         };
-        let saved = studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged })?;
+        let save = || studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged });
+        let saved = match place {
+            studio_mcp::Place::File(_) => self.server.note_saved(bridge, save)?,
+            studio_mcp::Place::Published { .. } => save()?,
+        };
         Ok(match unverified {
             Some(why) => format!("{saved} {why}"),
             None => saved,
@@ -3102,12 +3143,14 @@ fn kept_open(id: &TargetId, error: &str) -> String {
 }
 
 /// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's
-/// server and clients), which would otherwise run on unseen.
-fn kill_studio(pid: u32) -> std::io::Result<()> {
+/// server and clients), which would otherwise run on unseen. Answers when it had started, where that
+/// is known.
+fn kill_studio(pid: u32) -> std::io::Result<Option<SystemTime>> {
+    let started = studio_process::started(pid);
     for child in procs::children(pid).into_iter().filter(|child| procs::is_studio(*child)) {
         let _ = procs::kill_process(child);
     }
-    procs::kill_process(pid)
+    procs::kill_process(pid).map(|()| started)
 }
 
 /// Note a crash at `now`; whether the server should start again, or has crashed too often lately.
