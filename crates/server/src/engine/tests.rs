@@ -644,7 +644,8 @@ fn resolve_command(server: &Arc<Server>) -> crate::link::Command {
     }
     server.upload(1, json!({ "entries": [{ "path": ["ServerScriptService", "Main"], "count": 1 }], "data": "AAEC" }));
     let done = Some((command.id, Ok(json!({ "entries": 1 }))));
-    server.link.poll(1, done, Duration::from_secs(5)).expect("a resolve")
+    // A nudge can end that poll before the resolve is queued.
+    server.link.poll(1, done, Duration::from_secs(5)).unwrap_or_else(|| next_command(server))
 }
 
 #[test]

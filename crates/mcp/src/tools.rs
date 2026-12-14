@@ -112,15 +112,12 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "places",
-            "The game's places: IDs, folder, sync state and lanes. Outside a game folder: the \
-                games, and the Studios connected to Hangar. open: show the user a place in Studio (one of the \
-                game's by name, any place_id, or a saved version). For repeated edits, use lane open on a \
-                project for live sync. file and baseplate open standalone snapshots. Reuse one per task. \
-                Pick the returned Studio number with lane open. Before replacing it, use lane close and \
-                verify the window closed. Disconnect leaves it open. Use the same owner throughout. add: add a \
-                place to the game. link: give a place the IDs it lacks. add and link may wait for the user to \
-                approve. add_game: add a Roblox project to Hangar as a new game yourself, by its folder; no \
-                need to ask the user.",
+            "list: the game's places with their IDs, folders, sync state and lanes; outside a game, the games \
+                and connected Studios. open: Studio on a place (place or place_id, with an optional version), a \
+                local file, or baseplate true. Use it instead of launching Studio yourself. A file or baseplate \
+                does not sync; for live sync use lane open. add: add a place to the game. link: give a place the IDs it lacks. \
+                add and link may wait for the user to approve. add_game: add a Roblox project to Hangar as a new \
+                game yourself, by its folder; no need to ask the user.",
             &[],
             json!({
                 "action": {"type": "string", "enum": ["list", "open", "add", "link", "add_game"], "description": "Omit to list"},
@@ -1133,12 +1130,9 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
         let close = if lane.shared > 0 || lane.held {
             "This preview is shared. While others use it, lane close will only detach you."
         } else {
-            "Use lane close before replacing it or finishing. Wait for confirmation that the window closed."
+            "Use lane close when done."
         };
-        format!(
-            "Studio {number} is your preview of {}. Reuse it for this task. File edits do not sync. {close}",
-            lane.place
-        )
+        format!("Studio {number} is your preview of {}. File edits do not sync. {close}", lane.place)
     } else if lane.picked {
         match lane.syncs {
             true => format!("You work in the open Studio of {}; file edits sync into it as before.", lane.place),

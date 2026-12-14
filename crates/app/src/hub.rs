@@ -301,9 +301,8 @@ impl Preview {
     fn pending(&self) -> Option<String> {
         match self {
             Self::Open(file) if file.is_open() => Some(format!(
-                "Your preview is still open. Reuse Studio {0} with lane open studio={0}. Before replacing it, \
-                 use lane close with the same owner and wait for confirmation that the window closed. \
-                 Disconnect leaves it open. If sync status no longer lists {0}, close the original in Studio.",
+                "Your last preview is still open in Studio {0}, and you can have one at a time. Pick it with lane open \
+                 studio={0}, then use it or lane close it.",
                 file.bridge()
             )),
             Self::Open(_) => None,
@@ -4359,9 +4358,8 @@ impl Hub {
         let bridge = preview.bridge();
         s.previews.insert(owner, Preview::Open(preview));
         Ok(format!(
-            "Opened {} in Studio {bridge}. Select it with lane open studio={bridge}. This preview does not sync. \
-             Reuse it for this task. Before opening a rebuild, use lane close with the same owner and wait for \
-             confirmation that the window closed. Disconnect leaves the window open.",
+            "Opened {} in Studio {bridge}. File edits do not sync there. Pick it with lane open studio={bridge} to \
+             work in it, and lane close it when done.",
             path.display()
         ))
     }
