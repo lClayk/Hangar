@@ -1476,8 +1476,8 @@ pub struct SyncLog {
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
 /// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
 /// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
-/// `video` records Studio's window instead (Windows only): an MP4 of its viewport over `seconds`
-/// (5 by default), with a storyboard of `frames` of its frames.
+/// `video` records Studio's window instead (Windows only): an MP4 of its viewport, with the sound
+/// Studio plays, over `seconds` (5 by default), and a storyboard of `frames` of its frames.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     pub instance: Option<String>,
@@ -1549,6 +1549,20 @@ pub struct Video {
     pub drawn: u32,
     pub bytes: u64,
     pub viewport: bool,
+    /// What it holds of what Studio played; None from a Hangar that recorded no sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<VideoSound>,
+}
+
+/// A video's sound: only what its Studio played, never another program.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoSound {
+    Recorded,
+    /// Studio played nothing the whole time.
+    Silent,
+    /// Windows could not record it: why.
+    Missing(String),
 }
 
 /// Whether Studio had the latest file edits, as the sync barrier before a render found.

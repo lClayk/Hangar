@@ -6,6 +6,10 @@
 //! on any Studio. So while that was a hidden Studio's mute, a marker file says so, and a new Studio
 //! that should be heard is unmuted as it starts, even after Hangar restarts.
 //!
+//! A Studio being recorded behind other windows plays `hush`ed: turned down so far in the volume mixer
+//! that the user hears nothing, while the video turns it up again. Windows saves a volume as it does
+//! a mute, so a marker file stands for that too, until it is `lift`ed.
+//!
 //! One thread holds the audio objects and waits for `sync` calls; Windows reports new audio
 //! sessions, such as a playtest client's, to the callback below. It starts when a Studio is first
 //! hidden.
@@ -38,7 +42,13 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 /// The marker file's folder: Hangar's data folder, set by the first engine.
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Keep the marker file in `data_dir`. The first call wins.
+/// How loud a hushed Studio plays, of its volume in the mixer. Nobody sets one so low by hand, so it
+/// also tells a hushed session.
+const HUSHED: f32 = 0.001;
+/// The Studios hushed now, once for each video recording one.
+static HUSHES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Keep the marker files in `data_dir`. The first call wins.
 pub fn set_data_dir(data_dir: &std::path::Path) {
     let _ = DATA_DIR.set(data_dir.to_path_buf());
 }
@@ -48,12 +58,13 @@ pub fn sync() {
     let _ = work().send(None);
 }
 
-/// Unmute every Studio session muted here and stop muting, waiting (2 s at most) until done, so
-/// the last Studio mute Windows records is not a hidden Studio's. Hangar calls it as it quits.
+/// Unmute every Studio session muted or hushed here and stop muting, waiting (2 s at most) until done,
+/// so the last Studio mute Windows records is not a hidden Studio's. Hangar calls it as it quits.
 pub fn release() {
     ENABLED.store(false, Ordering::Relaxed);
     let muted = !MUTED.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
-    if !muted && !marker().exists() {
+    HUSHES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    if !muted && !marker().exists() && !hushed_marker().exists() {
         return;
     }
     let (done, wait) = channel();
@@ -82,9 +93,10 @@ fn work() -> &'static Sender<Option<Sender<()>>> {
 }
 
 /// Turn muting hidden Studios on or off, as Hangar starts and when its setting changes. At the start, while
-/// a hidden Studio's mute would carry over to new Studios, they are watched for.
+/// a hidden Studio's mute, or the hush of a video Hangar never finished, would carry over to new
+/// Studios, they are watched for.
 pub fn set_enabled(on: bool) {
-    if ENABLED.swap(on, Ordering::Relaxed) != on || marker().exists() {
+    if ENABLED.swap(on, Ordering::Relaxed) != on || marker().exists() || hushed_marker().exists() {
         sync();
     }
 }
@@ -99,6 +111,79 @@ fn marker() -> PathBuf {
     DATA_DIR.get().cloned().or_else(crate::data_dir).unwrap_or_default().join("studio-muted")
 }
 
+/// The marker file that is there while a Studio is hushed.
+fn hushed_marker() -> PathBuf {
+    marker().with_file_name("studio-hushed")
+}
+
+/// A hushed Studio, until this drops.
+pub struct Hush(u32);
+
+/// Turn Studio `pid` and the playtest Studios it started down to HUSHED, and what they play first
+/// while this lasts, as Windows starts a Studio's session at the volume last set on one.
+pub fn hush(pid: u32) -> Hush {
+    crate::video::mta();
+    let mut hushes = HUSHES.lock().unwrap_or_else(|p| p.into_inner());
+    hushes.push(pid);
+    let _ = std::fs::write(hushed_marker(), "");
+    let family = crate::procs::children(pid);
+    // SAFETY: plain COM calls; an engine thread is in the multithreaded apartment `mta` keeps.
+    for session in unsafe { managers() }.iter().flatten().flat_map(sessions) {
+        if process(&session).is_ok_and(|of| of == pid || family.contains(&of)) {
+            scale(&session, |volume| (volume > HUSHED).then_some(volume * HUSHED));
+        }
+    }
+    Hush(pid)
+}
+
+impl Hush {
+    /// What to multiply a hushed Studio's sound by to have it as it was.
+    pub const GAIN: f32 = 1.0 / HUSHED;
+
+    /// Whether no other video records this Studio hushed.
+    pub fn last(&self) -> bool {
+        HUSHES.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|pid| **pid == self.0).count() <= 1
+    }
+}
+
+impl Drop for Hush {
+    fn drop(&mut self) {
+        let mut hushes = HUSHES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = hushes.iter().position(|pid| *pid == self.0) {
+            hushes.swap_remove(at);
+        }
+        if hushes.is_empty() {
+            // SAFETY: as in `hush`.
+            lift(unsafe { managers() }.iter().flatten().flat_map(sessions));
+            // That Studio closed, so the next one, which starts hushed, is watched for.
+            if hushed_marker().exists() {
+                sync();
+            }
+        }
+    }
+}
+
+/// Turn the hushed Studio sessions among `sessions` up again, any Studio's, as one opened meanwhile
+/// started hushed too. With HUSHES held and empty.
+fn lift(sessions: impl Iterator<Item = IAudioSessionControl>) {
+    let hushed = |volume: f32| (volume > 0.0 && volume <= HUSHED).then_some((volume / HUSHED).min(1.0));
+    let studios = sessions.filter(|session| process(session).is_ok_and(crate::procs::is_studio));
+    // Until one is lifted, a new Studio would still start hushed.
+    if studios.filter(|session| scale(session, hushed)).count() > 0 {
+        let _ = std::fs::remove_file(hushed_marker());
+    }
+}
+
+/// Set a session's volume in the mixer to what `to` makes of it, if anything; answers whether it did.
+fn scale(session: &IAudioSessionControl, to: impl Fn(f32) -> Option<f32>) -> bool {
+    // SAFETY: plain COM calls on a live session.
+    unsafe {
+        let Ok(volume) = session.cast::<ISimpleAudioVolume>() else { return false };
+        let wanted = volume.GetMasterVolume().ok().and_then(to);
+        wanted.is_some_and(|wanted| volume.SetMasterVolume(wanted, std::ptr::null()).is_ok())
+    }
+}
+
 /// Record the last mute set on a Studio session.
 fn set_last(mute: bool) {
     let _ = match mute {
@@ -111,17 +196,27 @@ fn set_last(mute: bool) {
 unsafe fn start() -> Result<Vec<IAudioSessionManager2>> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let created: IAudioSessionNotification = Creations.into();
+        let managers = managers()?;
+        for manager in &managers {
+            // Windows reports new sessions only to a manager whose sessions were listed once.
+            let _ = manager.GetSessionEnumerator();
+            let _ = manager.RegisterSessionNotification(&created);
+        }
+        Ok(managers)
+    }
+}
+
+/// The session managers of the speakers active now. Needs COM on its thread.
+unsafe fn managers() -> Result<Vec<IAudioSessionManager2>> {
+    unsafe {
         let devices = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let created: IAudioSessionNotification = Creations.into();
         let mut managers = Vec::new();
         for index in 0..devices.GetCount()? {
             let Ok(manager) = devices.Item(index)?.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
                 continue;
             };
-            // Windows reports new sessions only to a manager whose sessions were listed once.
-            let _ = manager.GetSessionEnumerator();
-            let _ = manager.RegisterSessionNotification(&created);
             managers.push(manager);
         }
         Ok(managers)
@@ -179,6 +274,11 @@ fn apply(managers: &[IAudioSessionManager2]) {
     if let Some(mute) = last {
         set_last(mute);
     }
+    // Hushed by a video Hangar never finished.
+    let hushes = HUSHES.lock().unwrap_or_else(|p| p.into_inner());
+    if hushes.is_empty() && hushed_marker().exists() {
+        lift(managers.iter().flat_map(sessions));
+    }
 }
 
 /// A manager's sessions, live or not yet playing.
@@ -209,6 +309,10 @@ impl IAudioSessionNotification_Impl for Creations_Impl {
         }
         if let Some(mute) = settle(session, pid, quiet(pid), &mut muted, true) {
             set_last(mute);
+        }
+        let hushes = HUSHES.lock().unwrap_or_else(|p| p.into_inner());
+        if hushes.is_empty() && hushed_marker().exists() {
+            lift(std::iter::once(session.clone()));
         }
         Ok(())
     }

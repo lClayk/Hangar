@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use hangar_control::{
     FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Render, Rendered, RunLuau,
-    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video,
+    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video, VideoSound,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1751,24 +1751,28 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
     lines.join("\n")
 }
 
-/// What a video holds, and when it shows more than the viewport or Studio drew too few frames for
-/// it, so that some repeat.
+/// What a video holds, whether that includes sound, and when it shows more than the viewport or
+/// Studio drew too few frames for it, so that some repeat.
 fn video_text(video: &Video) -> Vec<String> {
     let seconds = f64::from(video.millis) / 1000.0;
     let megabytes = video.bytes as f64 / 1_000_000.0;
     let (path, width, height, fps) = (video.path.display(), video.width, video.height, video.fps);
-    let held = format!("{width}x{height}, {seconds:.1} s at {fps} fps, {megabytes:.1} MB");
+    let sound = if video.sound == Some(VideoSound::Recorded) { " with sound" } else { "" };
+    let held = format!("{width}x{height}, {seconds:.1} s at {fps} fps{sound}, {megabytes:.1} MB");
     let mut lines = vec![format!("Recorded {path} ({held}), with a storyboard:")];
     if !video.viewport {
         lines.push("It shows all of Studio's window, as Hangar could not find the viewport in it.".to_string());
     }
+    match &video.sound {
+        Some(VideoSound::Silent) => {
+            lines.push("It is silent: Studio played nothing meanwhile, or is muted in Windows' volume mixer.".into())
+        }
+        Some(VideoSound::Missing(why)) => lines.push(format!("It has no sound: {why}.")),
+        Some(VideoSound::Recorded) | None => {}
+    }
     if f64::from(video.drawn) < seconds * f64::from(fps) * 0.8 {
         let rate = f64::from(video.drawn) / seconds.max(0.001);
-        lines.push(format!(
-            "Studio drew {} new frames ({rate:.0} a second), so some repeat: Studio draws slower behind other \
-             windows.",
-            video.drawn
-        ));
+        lines.push(format!("Studio drew only {} new frames ({rate:.0} a second), so some repeat.", video.drawn));
     }
     lines
 }
@@ -2080,14 +2084,21 @@ mod tests {
             drawn: 30,
             bytes: 1_500_000,
             viewport: false,
+            sound: Some(VideoSound::Silent),
         };
         assert_eq!(
             video_text(&video),
             [
                 "Recorded v.mp4 (1280x720, 2.0 s at 30 fps, 1.5 MB), with a storyboard:",
                 "It shows all of Studio's window, as Hangar could not find the viewport in it.",
-                "Studio drew 30 new frames (15 a second), so some repeat: Studio draws slower behind other windows.",
+                "It is silent: Studio played nothing meanwhile, or is muted in Windows' volume mixer.",
+                "Studio drew only 30 new frames (15 a second), so some repeat.",
             ]
+        );
+        let heard = Video { drawn: 60, viewport: true, sound: Some(VideoSound::Recorded), ..video };
+        assert_eq!(
+            video_text(&heard),
+            ["Recorded v.mp4 (1280x720, 2.0 s at 30 fps with sound, 1.5 MB), with a storyboard:"]
         );
     }
 
