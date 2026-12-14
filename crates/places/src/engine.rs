@@ -2264,7 +2264,7 @@ impl Engine {
     fn drop_recovery(&self, pid: u32, started: Option<SystemTime>, file: &str) -> bool {
         let gone = self.server.wait_until(Duration::from_secs(8), || !procs::is_studio(pid));
         if let Some(started) = started.filter(|_| gone) {
-            studio_process::drop_recovery(file, started);
+            studio_process::drop_recovery(pid, file, started);
         }
         gone
     }
@@ -2683,10 +2683,10 @@ impl Engine {
         }
         let started = kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
         self.forget_studio(pid, Exit::Hangar);
-        if !self.drop_recovery(pid, started, &preview.path.file_name().unwrap_or_default().to_string_lossy()) {
-            return Err(format!("Studio {} is still closing. Close the lane again to check.", preview.bridge));
-        }
-        Ok(format!("Preview window closed. Studio {} exited.", preview.bridge))
+        let gone = self.drop_recovery(pid, started, &preview.path.file_name().unwrap_or_default().to_string_lossy());
+        // Ended either way: one with much to let go takes longer to leave.
+        let how = if gone { "exited" } else { "is still exiting; nothing is left to do" };
+        Ok(format!("Preview window closed. Studio {} {how}.", preview.bridge))
     }
 
     /// Save the place open in the target's Studio (the one a call aims at, see `aimed`) through

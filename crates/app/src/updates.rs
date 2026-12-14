@@ -264,7 +264,7 @@ fn offers(newer: &[Release], installed: &str) -> Vec<Offer> {
                 compare: format!("{REPO_URL}/compare/{from}...{}", release.tag_name),
                 since,
                 version,
-                published: release.published_at.as_deref().and_then(parse_time),
+                published: release.published_at.as_deref().and_then(hangar_core::parse_time),
                 notes: release.body.clone().unwrap_or_default(),
                 beta: release.prerelease,
             }
@@ -528,22 +528,6 @@ pub fn unix(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-/// "2026-12-01T17:06:03Z" (GitHub's form) in seconds since 1970.
-fn parse_time(text: &str) -> Option<u64> {
-    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
-    let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let mut t = time.split(':').map(|p| p.split('.').next()?.parse::<i64>().ok());
-    let (h, min, s) = (t.next()??, t.next()??, t.next()??);
-    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from(days * 86_400 + h * 3600 + min * 60 + s).ok()
-}
-
 /// One line of release notes as the update popover shows it: a bullet or a short paragraph, with
 /// its leading bold phrase ("**Faster search.** Jump straight to ...") kept apart.
 #[derive(Debug, PartialEq, Eq)]
@@ -666,13 +650,6 @@ mod tests {
             (offers[1].since.as_str(), offers[1].compare.as_str()),
             ("0.1.0", &*format!("{REPO_URL}/compare/v0.1.0...v0.2.0"))
         );
-    }
-
-    #[test]
-    fn github_times_read_as_unix_seconds() {
-        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_time("2024-02-29T12:30:15Z"), Some(1_709_209_815));
-        assert_eq!(parse_time("yesterday"), None);
     }
 
     #[test]

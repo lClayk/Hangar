@@ -2759,15 +2759,6 @@ local function startEdit()
 	table.insert(connections, Selection.SelectionChanged:Connect(markActive))
 	table.insert(connections, Selection.SelectionChanged:Connect(selectionChanged))
 	table.insert(connections, ScriptEditorService.TextDocumentDidOpen:Connect(scriptOpened))
-	-- Typing in a script is no undo step, so it counts as an edit here (see Sync.edits).
-	table.insert(
-		connections,
-		ScriptEditorService.TextDocumentDidChange:Connect(function(document: ScriptDocument)
-			if not document:IsCommandBar() then
-				Sync.edited()
-			end
-		end)
-	)
 	table.insert(connections, history.OnRecordingFinished:Connect(markActive))
 	table.insert(connections, history.OnRecordingFinished:Connect(noteStep))
 	table.insert(connections, history.OnUndo:Connect(markActive))
@@ -2879,6 +2870,12 @@ history.OnRecordingFinished:Connect(Sync.stepped)
 history.OnRecordingFinished:Connect(Sync.edited)
 history.OnUndo:Connect(Sync.edited)
 history.OnRedo:Connect(Sync.edited)
+-- Typing in a script is no undo step, so it counts by itself.
+ScriptEditorService.TextDocumentDidChange:Connect(function(document: ScriptDocument)
+	if not document:IsCommandBar() then
+		Sync.edited()
+	end
+end)
 history.OnRecordingFinished:Connect(function(_, _, _, operation)
 	if operation == Enum.FinishRecordingOperation.Cancel then
 		restore()

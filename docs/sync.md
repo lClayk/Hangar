@@ -974,8 +974,8 @@ on a timer; a notice and that row say once it went in.
   two match, or with `discard`.
 - **Recovery files.** A Studio ended by force leaves the recovery files it saved, and asks about them
   the next time that file opens, which blocks it. Once a Studio Hangar ended is gone, Hangar deletes
-  those saved for its place file while it ran. One from before, as after a crash, stays. So do those
-  of a lane a custom command syncs, where Hangar cannot tell what lived only there.
+  the ones that Studio's own log says it saved. Another Studio's, or one from before a crash, stay. So
+  do those of a lane a custom command syncs, where Hangar cannot tell what lived only there.
 - **Older builds of 21.** A lane opened while a bridge update waits for every Studio to close runs
   the previous build, whose reply lacks `accounted` (and its unwritten edits; the oldest lack `services`
   too). Closing then goes by what that build reports, as it did (`Unchecked`): its models, Terrain

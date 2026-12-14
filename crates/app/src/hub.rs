@@ -139,38 +139,49 @@ struct State {
     /// Sessions ended by the agent, the user, or their process going away: every further call is
     /// refused, and HangarMCP must not register again on their behalf.
     ended: HashMap<SessionId, Ended>,
-    /// The file previews sessions that ended left open, each with the folder its session worked in
-    /// (see `State::reclaim`).
-    left: Vec<(PathBuf, FilePreview)>,
+    /// The file previews sessions that ended left open (see `State::reclaim`).
+    left: Vec<LeftPreview>,
     /// Approvals agents wait on, by the id the agent was given.
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
 }
 
+/// A file preview left open by a session that ended, with who in it opened the window.
+struct LeftPreview {
+    cwd: PathBuf,
+    client: String,
+    owner: Caller,
+    file: FilePreview,
+}
+
 impl State {
     /// Keeps the previews a session that went left open, for `reclaim`.
-    fn leave(&mut self, cwd: &Path, previews: BTreeMap<Caller, Preview>) {
-        let open = previews.into_values().filter_map(|preview| match preview {
-            Preview::Open(file) if file.is_open() => Some((normalize(cwd), file)),
+    fn leave(&mut self, cwd: &Path, client: &ClientInfo, previews: BTreeMap<Caller, Preview>) {
+        let open = previews.into_iter().filter_map(|(owner, preview)| match preview {
+            Preview::Open(file) if file.is_open() => {
+                Some(LeftPreview { cwd: normalize(cwd), client: client.name.clone(), owner, file })
+            }
             _ => None,
         });
         self.left.extend(open);
     }
 
-    /// Gives `owner` the preview in Studio `bridge` when a session in the same folder left it open:
-    /// an agent's client may restart HangarMCP between its turns, and the agent could not close its
-    /// own window after. Never beside a preview it has.
+    /// Gives `owner` the preview in Studio `bridge` when the same owner left it open in a session of
+    /// the same client and folder: an agent's client may restart HangarMCP between its turns, and
+    /// the agent could not close its own window after. Never beside a preview it has.
     fn reclaim(&mut self, session: SessionId, owner: &Caller, bridge: u64) {
-        self.left.retain(|(_, file)| file.is_open());
+        self.left.retain(|left| left.file.is_open());
         let Some(s) = self.sessions.get_mut(&session) else { return };
         if s.previews.get(owner).and_then(Preview::pending).is_some() {
             return;
         }
         let cwd = normalize(&s.cwd);
-        let left = self.left.iter().position(|(from, file)| *from == cwd && file.bridge() == bridge);
+        let left = self.left.iter().position(|left| {
+            left.file.bridge() == bridge && left.cwd == cwd && left.client == s.client.name && left.owner == *owner
+        });
         if let Some(left) = left {
-            s.previews.insert(owner.clone(), Preview::Open(self.left.swap_remove(left).1));
+            s.previews.insert(owner.clone(), Preview::Open(self.left.swap_remove(left).file));
         }
     }
 }
@@ -1945,19 +1956,21 @@ impl Hub {
             return;
         }
         let mut folders = discover::place_folders(&root);
-        {
+        let games: Vec<String> = {
             let state = self.lock();
             let places: HashSet<String> =
                 state.account.workspaces.iter().flat_map(|w| &w.places).map(|p| lane_key(&p.folder)).collect();
             folders.retain(|folder| !places.contains(&lane_key(folder)));
-        }
+            state.account.workspaces.iter().map(|w| w.name.clone()).collect()
+        };
         if folders.is_empty() {
             return;
         }
         let named = |folder: &Path, found: Option<String>| {
             found.or_else(|| folder.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
         };
-        let name = named(&root, discover::project(&root, None).name);
+        // Agents pick a game by its name.
+        let name = hangar_core::unique_name(&named(&root, discover::project(&root, None).name), &games);
         let folder = Some(root.clone());
         self.command(Command::SaveWorkspace { workspace: None, name, live: None, test: None, folder });
         let (workspace, new_places) = {
@@ -2043,7 +2056,7 @@ impl Hub {
             if let Some(joined) = s.joined {
                 self.leave_entries(state, joined, &s.agents);
             }
-            state.leave(&s.cwd, s.previews);
+            state.leave(&s.cwd, &s.client, s.previews);
             // Its lanes close as at the end of a session, once the caller lets go of the state.
             let lanes: Vec<TargetId> = s.lanes.into_values().map(|lane| lane.target).collect();
             let hub = self.me.clone();
@@ -2089,8 +2102,19 @@ impl Hub {
         }
         let game = match (&call.game, live.and_then(|s| s.named)) {
             (Some(name), _) => {
-                let found = account.workspaces.iter().find(|w| w.name.eq_ignore_ascii_case(name.trim()));
-                found.ok_or_else(|| ControlError::bad(format!("No game named {name}. {}", unlinked(account))))?
+                let mut found = account.workspaces.iter().filter(|w| w.name.eq_ignore_ascii_case(name.trim()));
+                match (found.next(), found.next()) {
+                    (Some(game), None) => game,
+                    (None, _) => {
+                        return Err(ControlError::bad(format!("No game named {name}. {}", unlinked(account))));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(ControlError::bad(format!(
+                            "Several games in Hangar are named {name}. Ask the user to rename one in Hangar, or \
+                             start in the game's folder."
+                        )));
+                    }
+                }
             }
             (None, Some(named)) => match account.workspaces.iter().find(|w| w.id == named) {
                 Some(w) => w,
@@ -4610,7 +4634,7 @@ fn end_sessions(state: &mut State, why: Ended, which: impl Fn(&Session) -> bool)
     let mut lanes = Vec::new();
     for id in ending {
         if let Some(session) = state.sessions.remove(&id) {
-            state.leave(&session.cwd, session.previews);
+            state.leave(&session.cwd, &session.client, session.previews);
             lanes.extend(session.lanes.into_values().map(|l| l.target));
         }
         state.ended.insert(id, why);
@@ -6055,6 +6079,16 @@ mod tests {
         assert_eq!(add("Loose").unwrap(), format!("Added the game Loose to Hangar. {added}"));
         assert_eq!(add("Loose").unwrap(), format!("The game Loose is in Hangar already. {added}"));
         assert_eq!(hub.lock().account.workspaces.len(), games + 2);
+
+        // Another project of that name gets its own, as agents pick a game by name.
+        let twin = dir.path().join("Copies").join("Loose");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::copy(loose.join("default.project.json"), twin.join("default.project.json")).unwrap();
+        let added = add(&twin.to_string_lossy()).unwrap();
+        assert!(added.contains("the game Loose 2 to Hangar") && added.contains("pass game Loose 2 to"), "{added}");
+        hub.lock().account.workspaces.last_mut().unwrap().name = "loose".into();
+        let error = register_as(&hub, &dir.path().join("Downloads"), outside.session, Some("Loose")).unwrap_err();
+        assert!(error.message.starts_with("Several games in Hangar are named Loose."), "{}", error.message);
     }
 
     /// The entry the session records into now, as (id, title, phase).

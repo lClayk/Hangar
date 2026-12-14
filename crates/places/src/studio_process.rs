@@ -627,16 +627,27 @@ const REFUSAL_LOG_BYTES: u64 = 256 * 1024;
 /// once, which one that opens keeps until it closes. None when its log says no such thing.
 #[cfg(windows)]
 pub fn refused(pid: u32) -> Option<u32> {
-    let logs = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Roblox").join("logs");
-    let since = std::time::SystemTime::now().checked_sub(REFUSAL_LOGS)?;
-    std::fs::read_dir(logs).ok()?.flatten().find_map(|entry| {
-        let meta = entry.metadata().ok()?;
-        let studio = entry.file_name().to_string_lossy().contains("_Studio_");
-        if !studio || meta.len() > REFUSAL_LOG_BYTES || meta.created().ok()? < since {
-            return None;
-        }
-        refusal(&String::from_utf8_lossy(&std::fs::read(entry.path()).ok()?), pid)
+    let now = std::time::SystemTime::now();
+    studio_logs(now.checked_sub(REFUSAL_LOGS)?, now)
+        .filter(|log| log.metadata().is_ok_and(|meta| meta.len() <= REFUSAL_LOG_BYTES))
+        .find_map(|log| refusal(&read_log(&log)?, pid))
+}
+
+/// The logs of the Studios that started between `from` and `to`: each Studio writes one of its own,
+/// made as it starts.
+#[cfg(windows)]
+fn studio_logs(from: std::time::SystemTime, to: std::time::SystemTime) -> impl Iterator<Item = std::fs::DirEntry> {
+    let logs = std::env::var_os("LOCALAPPDATA").map(|local| std::path::Path::new(&local).join("Roblox").join("logs"));
+    let entries = logs.and_then(|logs| std::fs::read_dir(logs).ok()).into_iter().flatten().flatten();
+    entries.filter(move |entry| {
+        let made = entry.metadata().and_then(|meta| meta.created());
+        entry.file_name().to_string_lossy().contains("_Studio_") && made.is_ok_and(|made| from <= made && made <= to)
     })
+}
+
+#[cfg(windows)]
+fn read_log(log: &std::fs::DirEntry) -> Option<String> {
+    Some(String::from_utf8_lossy(&std::fs::read(log.path()).ok()?).into_owned())
 }
 
 /// Off Windows, where Studio's logs are not read, never known.
@@ -654,25 +665,52 @@ fn refusal(log: &str, pid: u32) -> Option<u32> {
     log.lines().find_map(|line| line.split_once("Running instance count at launch ")?.1.trim().parse().ok())
 }
 
-/// Delete the recovery files Studio saved since `since` for the place file called `file`, once the
-/// Studio that had it open was ended. Studio deletes them itself when it closes normally; a left one
-/// has it ask, the next time that file opens, whether to review it, which blocks that Studio. One
-/// from before `since`, such as after a crash, stays for the user.
+/// How long after its process a Studio's log may appear.
 #[cfg(windows)]
-pub fn drop_recovery(file: &str, since: std::time::SystemTime) {
+const LOG_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Delete the recovery files that Studio process `pid`, ended since, saved for its place file called
+/// `file`; it started at `started`. Studio deletes them itself when it closes normally; a left one
+/// has it ask, the next time that file opens, whether to review it, which blocks that Studio. Their
+/// names leave out part of the place file's (see `is_recovery`), so only one written as this Studio's
+/// log says it saved goes: another Studio's, or one from before a crash, stays for the user.
+#[cfg(windows)]
+pub fn drop_recovery(pid: u32, file: &str, started: std::time::SystemTime) {
     let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
-    let folder = std::path::PathBuf::from(local).join("Roblox").join("RobloxStudio").join("AutoSaves");
+    let saves = studio_logs(started, started + LOG_DELAY).find_map(|log| autosaves(&read_log(&log)?, pid));
+    let folder = std::path::Path::new(&local).join("Roblox").join("RobloxStudio").join("AutoSaves");
+    drop_saved(&folder, file, &saves.unwrap_or_default());
+}
+
+/// Delete the recovery files in `folder` of the place file called `file` written at one of `saves`,
+/// in seconds since 1970.
+#[cfg(windows)]
+fn drop_saved(folder: &std::path::Path, file: &str, saves: &[u64]) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let saved = entry.metadata().and_then(|meta| meta.modified());
-        if is_recovery(&entry.file_name().to_string_lossy(), file) && saved.is_ok_and(|saved| saved >= since) {
+        let written = entry.metadata().and_then(|meta| meta.modified()).ok();
+        let written = written.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|at| at.as_secs());
+        // Studio logs a save within a moment of writing the file.
+        let saved = written.is_some_and(|written| saves.iter().any(|save| save.abs_diff(written) <= 1));
+        if saved && is_recovery(&entry.file_name().to_string_lossy(), file) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
+/// When the Studio whose log this is saved a recovery file, in seconds since 1970. None when the log
+/// is not of process `pid`.
+#[cfg(windows)]
+fn autosaves(log: &str, pid: u32) -> Option<Vec<u64>> {
+    if !log.contains(&format!("UIThreadNotifier for process '{pid}'")) {
+        return None;
+    }
+    let saves = log.lines().filter(|line| line.contains("[FLog::DataModelAutoSaver] Auto-saving finished"));
+    Some(saves.filter_map(|line| hangar_core::parse_time(line.split(',').next()?)).collect())
+}
+
 /// Off Windows, where Studio keeps them is not known, nor is `started`.
 #[cfg(not(windows))]
-pub fn drop_recovery(_file: &str, _since: std::time::SystemTime) {}
+pub fn drop_recovery(_pid: u32, _file: &str, _started: std::time::SystemTime) {}
 
 #[cfg(not(windows))]
 pub fn started(_pid: u32) -> Option<std::time::SystemTime> {
@@ -781,5 +819,29 @@ mod tests {
         assert!(!is_recovery("Lobby 2_AutoRecovery_0.rbxl", "Lobby.rbxl"), "another place");
         assert!(!is_recovery("MyLobby_AutoRecovery_0.rbxl", "Lobby.rbxl"), "another place");
         assert!(!is_recovery("Lobby_AutoRecovery_0.rbxl.lock", "Lobby.rbxl"));
+    }
+
+    #[test]
+    fn a_recovery_file_goes_only_when_the_log_of_the_ended_studio_says_it_saved_it() {
+        let log = "2026-12-01T17:00:00.100Z,1.2,a,6,Info Constructing UIThreadNotifier for process '42' with id 'S'\n\
+                   2026-12-01T17:05:00.904Z,300.9,a,6,Info [FLog::DataModelAutoSaver] Start auto-save\n\
+                   2026-12-01T17:05:02.020Z,302.0,b,6,Info [FLog::DataModelAutoSaver] Auto-saving finished in 1116 ms\n";
+        assert_eq!(autosaves(log, 7), None, "another process's log");
+        let saves = autosaves(log, 42).unwrap();
+        let at = hangar_core::parse_time("2026-12-01T17:05:02Z").unwrap();
+        assert_eq!(saves, [at]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, at: u64| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(at * 1000 + 950)).unwrap();
+        };
+        write("Lobby_AutoRecovery_0.rbxl", at - 1);
+        write("Lobby_AutoRecovery_1.rbxl", at + 40);
+        write("Arena_AutoRecovery_0.rbxl", at - 1);
+        drop_saved(dir.path(), "Lobby.preview.rbxl", &saves);
+        let mut left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["Arena_AutoRecovery_0.rbxl", "Lobby_AutoRecovery_1.rbxl"], "another Studio's stay");
     }
 }
