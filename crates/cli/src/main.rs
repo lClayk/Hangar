@@ -20,9 +20,12 @@ use hangar_core::discover::{project_file, project_files};
 use hangar_core::{Env, Level};
 use hangar_server::{
     Attach, BRIDGE_PORT, Connection, Event, Host, Opened, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect,
-    plugin,
+    journal_folder, plugin,
 };
-use hangar_sync::{FileError, Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
+use hangar_sync::{
+    FileAction, FileError, Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info,
+    read_syncback_input,
+};
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +63,9 @@ Commands:
   playtest run [CODE|FILE] [--players N] [--port N] [--timeout S]
                                    Start a playtest, run the code in its server, stop it, and
                                    print its Output
+  syncback [project] --input FILE [--dry-run]
+                                   Write what a .rbxl, .rbxlx, .rbxm or .rbxmx holds that the
+                                   files do not, without Studio (--dry-run lists it only)
   upload PLACE --replace [--env live|test] [--saved]
                                    Build the place from its files and publish it, as rojo
                                    upload does, through the Hangar app: its keys and this game's
@@ -102,6 +108,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "import" => import(Args::parse(rest, &["--port", "--name", "--studio"], &[])?),
         "run" => run_luau(Args::parse(rest, &["--port", "--context", "--timeout"], &[])?),
         "playtest" => playtest(rest),
+        "syncback" => syncback(Args::parse(rest, &["--input"], &["--dry-run"])?),
         "upload" => upload(Args::parse(rest, &["--env"], &["--replace", "--saved"])?),
         "plugin" if rest.first().is_some_and(|sub| sub == "install") => install_plugin(),
         "plugin" => Err("Usage: hangar-sync plugin install".into()),
@@ -1013,6 +1020,61 @@ fn output_line(line: &OutputLine) -> String {
         Level::Error => "error: ",
     };
     format!("[{context}] {level}{}", line.text)
+}
+
+/// Write what a place or model file holds that the project's files do not, as Keep Studio writes a
+/// Studio's version (see `Tree::syncback`), journaled where `serve` journals this project; with
+/// `--dry-run`, list what it would write and write nothing. A project that does not load cleanly
+/// is refused: what it fails to read would look missing, and its files be written over.
+fn syncback(args: Args) -> Result<(), String> {
+    let (folder, file) = args.project()?;
+    let input = args.values.get("--input").ok_or("syncback needs --input FILE (.rbxl, .rbxlx, .rbxm or .rbxmx)")?;
+    let dry_run = args.switches.contains("--dry-run");
+    let (dom, place) = read_syncback_input(Path::new(input))?;
+    let project_file = folder.join(&file);
+    let mut tree = Tree::open_as(&project_file, hangar_dialect(&folder))?;
+    let errors = tree.errors();
+    if !errors.is_empty() {
+        let lines: Vec<String> = errors.iter().map(|e| format!("  {}: {}", e.path.display(), e.message)).collect();
+        return Err(format!("{file} does not load cleanly; fix these first:\n{}", lines.join("\n")));
+    }
+    let journal = match dry_run {
+        true => None,
+        false => Some(journal_folder(&server_dir()?, &TargetId::place(&project_info(&project_file)?.name), &folder)),
+    };
+    let report = tree.syncback(&dom, place, journal.as_deref(), dry_run)?;
+    if report.differences == 0 {
+        println!("The files already hold {input}; nothing to write");
+        return Ok(());
+    }
+    for change in &report.files {
+        let path = change.path.strip_prefix(&folder).unwrap_or(&change.path).display();
+        let what = match (&change.action, dry_run) {
+            (FileAction::Wrote, false) => "Wrote",
+            (FileAction::Wrote, true) => "Would write",
+            (FileAction::Created, false) => "Created",
+            (FileAction::Created, true) => "Would create",
+            (FileAction::Deleted, false) => "Deleted",
+            (FileAction::Deleted, true) => "Would delete",
+            (FileAction::Moved { .. }, false) => "Moved to",
+            (FileAction::Moved { .. }, true) => "Would move to",
+        };
+        println!("{what} {path}");
+    }
+    for skipped in &report.skipped {
+        println!("Skipped {}: {}", skipped.instance, skipped.reason);
+    }
+    let (files, differences) = (report.files.len(), report.differences);
+    match &journal {
+        None => println!("{differences} differences; {files} files would change. Nothing was written."),
+        Some(journal) => {
+            println!("{differences} differences; {files} files changed. Earlier versions are in {}", journal.display())
+        }
+    }
+    if report.failed {
+        return Err("some files could not be written; run syncback again once they can be".into());
+    }
+    Ok(())
 }
 
 fn install_plugin() -> Result<(), String> {

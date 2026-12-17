@@ -28,7 +28,8 @@ connects.
   as its replacement (`Image` as `ImageContent`, `Font` as `FontFace`; the new key wins when a file
   sets both); any other is a file error, as are attribute names and types Roblox refuses. A service's properties are kept as they are, since
   the bridge sets them one by one. Turns Studio's edits into file writes
-  (`Tree::write_back`), journaling what they overwrite. Its watcher never loses a burst: when the OS
+  (`Tree::write_back`), journaling what they overwrite, and a place or model file's differences the
+  same way without Studio (`Tree::syncback`). Its watcher never loses a burst: when the OS
   reports it dropped changes (a `git checkout`, `wally install`) or a watch fails, the next batch is
   every root, so everything under them is read again, a failed watch is made again, and a line is
   logged.
@@ -560,6 +561,30 @@ rules. A service's own properties a plugin can set travel as its root's `propert
 and go as writeback writes Studio's edit of one: those not at their default, in its folder's
 `init.meta.json`, or its node's `$properties` without one. Terrain stays in Studio. Rules do not
 gate it: it reads a Studio and writes only inside the session's working directory, like build.
+
+### Syncback
+
+`Tree::syncback` (`crates/sync/src/syncback.rs`, `hangar-sync syncback`) takes a place or model
+file (`read_syncback_input`, a WeakDom) where Keep Studio takes a Studio. It matches the file
+against the tree as a hydrate matches a Studio: children by name and class, siblings alike paired
+by an exact state first (the hydrate's keys and hashes, `dom::compared` and `dom::state`), the
+rest in order. Then it sends `Tree::write_back` the differences, as Keep Studio sends them:
+
+- removals of what the files hold and the file lacks (never a service: Studio makes them all);
+- additions of what only the file holds, where the files own the children (not under
+  `$ignoreUnknownInstances`, nor Workspace's Terrain and Camera);
+- each matched script's Source where it differs, and each matched instance's properties where
+  `write_back` would find one changed, as a copy of the instance alone; of a service or Terrain only
+  what a plugin can set (saved and scriptable, not `ShowDevelopmentGui`), with attributes and tags,
+  as bridge 25 sends a service's, so voxels and inner state never reach files;
+- references that differ from what the files resolve, or that the file sets to a synced instance
+  where the files set none. One into an instance this adds waits for a second batch, once it has
+  an id.
+
+So ownership, the project's syncback rules (`ignoreTrees`, `ignorePaths`, `ignoreProperties`,
+Argon's `syncback`) and the journal hold as for an edit in Studio, and what cannot be written is
+listed with why. A place the files built syncs back to nothing. `Tree::plan_back` plans the same
+batch without writing (`--dry-run`): each file it would write, create or delete.
 
 ### Check
 
@@ -1184,6 +1209,13 @@ with no `windows` crate in its tree.
   happened, then print how it ended, its Output since the start (`[server]` and `[client]` lines,
   other plugins' left out) and the code's result. It fails when the playtest does not start or
   stop or the code fails; a game that ends the playtest itself (StudioTestService:EndTest) is fine.
+- `syncback [project] --input FILE [--dry-run]`: write what a place or model file holds that the
+  files do not, without Studio, as Rojo 7.7's `rojo syncback` does (see Syncback). `.rbxl` or
+  `.rbxlx` for a project rooted at a DataModel, `.rbxm` or `.rbxmx` (one instance at its root) for
+  any other. It prints each file it wrote, created or deleted, what it left out and why, and the
+  journal folder (`serve`'s for that project). `--dry-run` prints what it would write and writes
+  nothing. A project with load errors is refused, since what it fails to read would look missing;
+  a file that could not be written exits nonzero.
 - `upload PLACE --replace [--env live|test] [--saved]`: builds a place of the game the current
   folder is in from its files alone and publishes it (`--saved`: a new version, unpublished), as
   `rojo upload` does, but through the Hangar app: a session of its own sends the same gated

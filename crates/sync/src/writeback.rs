@@ -254,6 +254,24 @@ impl Tree {
         journal: Option<&Path>,
         before_write: &dyn Fn(&Path),
     ) -> WriteBack {
+        self.back(changes, journal, before_write, false)
+    }
+
+    /// What [`Tree::write_back`] would do with `changes`, writing nothing: the files it would
+    /// change and what it would leave out, and why. The tree stays as it is, so `patch`, `remap`
+    /// and `adopted` stay empty.
+    pub fn plan_back(&mut self, changes: &[Change]) -> WriteBack {
+        self.back(changes, None, &|_| {}, true)
+    }
+
+    /// `write_back`, or with `dry` its plan alone (see `plan_back`).
+    fn back(
+        &mut self,
+        changes: &[Change],
+        journal: Option<&Path>,
+        before_write: &dyn Fn(&Path),
+        dry: bool,
+    ) -> WriteBack {
         let mut plan = Plan::new(self);
         let mut unwritten = Vec::new();
         let mut studio_only = Vec::new();
@@ -274,10 +292,11 @@ impl Tree {
         let Plan { follows, siblings, mut skipped, in_project: declared, forgotten, mut retry, .. } = plan;
         let base = self.project_file.parent().unwrap_or(Path::new("")).to_path_buf();
         let mut run = Run {
-            journal: journal.map(|root| Journal::new(root, &base)),
+            journal: journal.filter(|_| !dry).map(|root| Journal::new(root, &base)),
             base,
             before: before_write,
             vfs: &self.vfs,
+            dry,
             written_text: HashMap::new(),
             moves: Vec::new(),
             files: Vec::new(),
@@ -303,6 +322,10 @@ impl Tree {
         }
         let Run { journal, files, touched, rewritten, .. } = run;
         self.rewritten = rewritten;
+        if dry {
+            let (patch, remap, adopted) = (None, Vec::new(), Vec::new());
+            return WriteBack { patch, remap, adopted, files, skipped, declared, studio_only, unwritten };
+        }
         self.formers.extend(forgotten);
         let past = self.formers.len().saturating_sub(FORMERS_KEPT);
         self.formers.drain(..past);
@@ -1019,7 +1042,7 @@ impl<'a> Plan<'a> {
         let mut changes = changed(node, values.iter().map(|(key, value)| (*key, value)));
         // One with no known default counts once Studio has it and the files do not.
         for (key, value) in &values {
-            let unknown = default(&node.class, key).is_none() && !node.props.contains_key(*key);
+            let unknown = default(&node.class, key).is_none() && !node.props.contains_key(key);
             if unknown && written(&node.class, key, false) && !changes.iter().any(|(k, _)| k == key) {
                 changes.push((key.to_string(), Some(value.clone())));
             }
@@ -2188,6 +2211,8 @@ struct Run<'a> {
     base: PathBuf,
     before: &'a dyn Fn(&Path),
     vfs: &'a crate::vfs::Vfs,
+    /// Only note what each operation would change (see `Tree::plan_back`).
+    dry: bool,
     /// Repeated changes to one script see this batch's earlier write, not the cached source.
     written_text: HashMap<PathBuf, u64>,
     moves: Vec<(PathBuf, PathBuf)>,
@@ -2274,6 +2299,16 @@ impl Run<'_> {
                     Ok(old) => keep_line_endings(&path, old, bytes),
                     Err(_) => bytes,
                 };
+                if self.dry {
+                    let action = match old {
+                        Ok(old) if old == bytes => return Ok(()),
+                        Ok(_) => FileAction::Wrote,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileAction::Created,
+                        Err(error) => return Err(failed(&path)(error)),
+                    };
+                    self.files.push(FileChange { path, action });
+                    return Ok(());
+                }
                 let action = match old {
                     Ok(old) if old == bytes => return Ok(()),
                     Ok(old) => {
@@ -2314,6 +2349,10 @@ impl Run<'_> {
                 if path.is_dir() {
                     return Ok(());
                 }
+                if self.dry {
+                    self.files.push(FileChange { path, action: FileAction::Created });
+                    return Ok(());
+                }
                 (self.before)(&path);
                 std::fs::create_dir_all(&path).map_err(failed(&path))?;
                 self.note(format!("created {}", shown(&self.base, &path)));
@@ -2322,6 +2361,10 @@ impl Run<'_> {
             Op::Delete { path } => {
                 let path = self.now(&path);
                 if !path.exists() {
+                    return Ok(());
+                }
+                if self.dry {
+                    self.files.push(FileChange { path, action: FileAction::Deleted });
                     return Ok(());
                 }
                 self.save(&path)?;
@@ -2343,6 +2386,12 @@ impl Run<'_> {
                 };
                 if taken(&from, &to) {
                     return Err((to, "already exists".into()));
+                }
+                if self.dry {
+                    // Later operations name paths inside it as the move leaves them.
+                    self.moves.push((from.clone(), to.clone()));
+                    self.files.push(FileChange { path: to, action: FileAction::Moved { from } });
+                    return Ok(());
                 }
                 if let Some(parent) = to.parent() {
                     std::fs::create_dir_all(parent).map_err(failed(&to))?;
@@ -2577,7 +2626,10 @@ fn same(a: &Variant, b: &Variant) -> bool {
 /// The properties Studio's copy of an instance changed against its files: (name, value), None
 /// when it went back to the class default. Source, refs and properties files do not hold are left
 /// out. One newer than the reflection database counts where the files hold it.
-fn changed<'v>(node: &Node, copy: impl Iterator<Item = (&'v str, &'v Variant)>) -> Vec<(String, Option<Variant>)> {
+pub(crate) fn changed<'v>(
+    node: &Node,
+    copy: impl Iterator<Item = (&'v str, &'v Variant)>,
+) -> Vec<(String, Option<Variant>)> {
     let class = node.class.as_str();
     let mut out = Vec::new();
     for (key, studio) in copy {

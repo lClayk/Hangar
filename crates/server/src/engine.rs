@@ -1220,6 +1220,14 @@ pub fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
 }
 
+/// The journal folder of the target `id` in `folder` under the data folder `data_dir`: one per
+/// target folder, so `hangar-sync syncback` journals where `hangar-sync serve` does.
+pub fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
+    let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
+    let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
+    data_dir.join("journal").join(name)
+}
+
 /// The place file (rbxl) the project in `folder` builds when synced in `mode`, in process and with
 /// no token or `HangarId`s, for publishing or for an agent.
 pub fn place_file(folder: &Path, mode: &SyncMode) -> Result<Vec<u8>, String> {
@@ -2112,11 +2120,9 @@ impl Server {
         Ok(done)
     }
 
-    /// The journal folder for a target's writeback, in the data folder: one per target folder.
+    /// The journal folder for a target's writeback (see `journal_folder`).
     fn journal(&self, id: &TargetId, target: &Target) -> PathBuf {
-        let key = target.folder.to_string_lossy().to_lowercase().replace('/', "\\");
-        let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
-        self.data_dir.join("journal").join(name)
+        journal_folder(&self.data_dir, id, &target.folder)
     }
 
     /// Resolve divergences (by `Divergence::key`, see `Status::sync`) in favor of the files,

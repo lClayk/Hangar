@@ -567,7 +567,7 @@ const STUDIO_SET: [&str; 5] = ["Velocity", "RotVelocity", "CollisionGroupId", "T
 /// property, those place files save, but [`STUDIO_SET`]), a Model's saved pivot as "WorldPivot"
 /// (see [`pivot`]), then "@" for its attributes and tags. A shared instance's (see `Node::shared`)
 /// count only where the files set them.
-fn compared(node: &Node) -> Vec<String> {
+pub(crate) fn compared(node: &Node) -> Vec<String> {
     let model = node.is_model_file();
     let class = node.class.as_str();
     let studio_set =
@@ -608,7 +608,7 @@ fn pivot(node: &Node) -> Option<CFrame> {
 
 /// Whether Luau can read `class.property`, looked up through its superclasses; `unknown` when the
 /// reflection database does not know it.
-fn readable(class: &str, property: &str, unknown: bool) -> bool {
+pub(crate) fn readable(class: &str, property: &str, unknown: bool) -> bool {
     let found = crate::value::descriptor(class, property);
     found.map_or(unknown, |(_, prop)| matches!(prop.scriptability, Scriptability::ReadWrite | Scriptability::Read))
 }
@@ -620,7 +620,7 @@ fn readable(class: &str, property: &str, unknown: bool) -> bool {
 /// markers and reference attributes ("?" for a type [`canonical`] skips) and one "t<tag>" per tag.
 /// A sum of their hashes would let swapped values of the same width cancel out. The bridge (21)
 /// hashes the instance in Studio the same way.
-fn state(node: &Node, keys: &[String]) -> Vec<u32> {
+pub(crate) fn state(node: &Node, keys: &[String]) -> Vec<u32> {
     let mut hashes = Vec::with_capacity(keys.len());
     for key in keys {
         if key != "@" {
