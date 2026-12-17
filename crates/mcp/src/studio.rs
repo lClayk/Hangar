@@ -1169,12 +1169,15 @@ pub fn search(cwd: &Path, result: &Value) -> String {
     for item in found {
         let _ = write!(out, "\n{}", line(cwd, text(&item["path"]), item));
         let lines = item["lines"].as_array().map(Vec::as_slice).unwrap_or_default();
-        for hit in lines {
-            let _ = write!(out, "\n  {}: {}", hit["line"], text(&hit["text"]).trim());
+        // A line shown around a match (bridge 23) reads "12-", as grep writes it.
+        let around = |line: &Value| line["context"] == true;
+        for line in lines {
+            let mark = if around(line) { '-' } else { ':' };
+            let _ = write!(out, "\n  {}{mark} {}", line["line"], text(&line["text"]).trim_end());
         }
-        let hits = item["hits"].as_u64().unwrap_or(0);
-        if hits > lines.len() as u64 {
-            let _ = write!(out, "\n  ... {} more lines", hits - lines.len() as u64);
+        let (hits, shown) = (item["hits"].as_u64().unwrap_or(0), lines.iter().filter(|line| !around(line)).count());
+        if hits > shown as u64 {
+            let _ = write!(out, "\n  ... {} more lines", hits - shown as u64);
         }
     }
     out
@@ -1561,8 +1564,30 @@ pub enum ScriptCall {
         start: usize,
         end: Option<usize>,
     },
+    /// Several replace and lines edits, each made to the text the one before left, written once.
+    Edits {
+        path: String,
+        edits: Vec<Edit>,
+    },
     /// Find and replace in every script (see `find_replace`).
     FindReplace(FindReplace),
+}
+
+/// One of `ScriptCall::Edits`: a replace or a lines edit, as those actions take them.
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+pub enum Edit {
+    Replace {
+        old: String,
+        new: String,
+        #[serde(default)]
+        all: bool,
+    },
+    Lines {
+        start: usize,
+        end: Option<usize>,
+        text: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1585,7 +1610,8 @@ impl ScriptCall {
             | ScriptCall::Replace { path, .. }
             | ScriptCall::Lines { path, .. }
             | ScriptCall::Insert { path, .. }
-            | ScriptCall::Delete { path, .. } => path,
+            | ScriptCall::Delete { path, .. }
+            | ScriptCall::Edits { path, .. } => path,
             ScriptCall::FindReplace(_) => "",
         }
     }
@@ -1692,7 +1718,8 @@ fn swap(cwd: &Path, edits: &[(&Path, &str, &str)]) -> Result<(), String> {
 /// The `script` tool. A read shows the text edits apply to (a synced script's file) and its version;
 /// an edit given a `version` is refused when that text has changed since, so it never lands on lines
 /// that moved.
-pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Result<String, String> {
+/// With `preview`, an edit's changed lines, without making it.
+pub fn script(session: &Session, call: ScriptCall, version: Option<&str>, preview: bool) -> Result<String, String> {
     if let ScriptCall::FindReplace(find) = call {
         return find_replace(session, find);
     }
@@ -1710,8 +1737,15 @@ pub fn script(session: &Session, call: ScriptCall, version: Option<&str>) -> Res
             script.head
         ));
     }
-    script.editable()?;
     let after = edited(&before, &call)?;
+    if preview {
+        let changed = line_diff(&before.replace("\r\n", "\n"), &after.replace("\r\n", "\n"), PREVIEW_LINES);
+        return Ok(match changed.is_empty() {
+            true => format!("{} would not change.", script.head),
+            false => format!("{} would change:\n{}", script.head, changed.join("\n")),
+        });
+    }
+    script.editable()?;
     let Some(file) = &script.file else {
         // The bridge refuses it when the source is no longer what the edit started from.
         let write = json!({ "path": call.path(), "source": after, "expect": before });
@@ -1848,6 +1882,11 @@ fn video_text(video: &Video) -> Vec<String> {
 
 /// The most scripts one find_replace changes.
 const MAX_REPLACED_SCRIPTS: u64 = 200;
+/// The changed lines a find_replace preview shows of each script, and a one-script preview.
+const DIFF_LINES: usize = 12;
+const PREVIEW_LINES: usize = 200;
+/// The most edits one `edits` call makes.
+const MAX_EDITS: usize = 100;
 
 /// Find and replace across scripts: the bridge finds those with a matching line (as search does)
 /// and does the replacing (Lua's gsub, so patterns mean what they mean in Luau); each script is then
@@ -1885,8 +1924,8 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     let results = replaced["results"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut lines = Vec::new();
     let mut count = 0;
-    // Files first, all at once and only if none changed meanwhile; then Studio's scripts, each
-    // refused by the bridge when its source changed.
+    // Files first, all at once and only if none changed meanwhile; then Studio's scripts, all in one
+    // undo step or none, refused by the bridge when one's source changed.
     let (mut in_files, mut in_studio) = (Vec::new(), Vec::new());
     for (((script, path), before), result) in scripts.iter().zip(&paths).zip(&befores).zip(results) {
         let hits = result["count"].as_u64().unwrap_or(0);
@@ -1899,6 +1938,9 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
         let after = if crlf { after.replace('\n', "\r\n") } else { after.to_string() };
         let name = script.file.as_ref().map_or_else(|| script.head.clone(), |f| shown(cwd, &f.to_string_lossy()));
         lines.push(format!("{name}: {hits}"));
+        if args.preview {
+            lines.extend(line_diff(&before.replace("\r\n", "\n"), text(&result["text"]), DIFF_LINES));
+        }
         match &script.file {
             Some(file) => in_files.push((file.as_path(), before.as_str(), after)),
             None => in_studio.push((path, before, after)),
@@ -1909,9 +1951,11 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
         let edits: Vec<(&Path, &str, &str)> =
             in_files.iter().map(|(file, before, after)| (*file, *before, after.as_str())).collect();
         swap(cwd, &edits)?;
-        for (path, before, after) in in_studio {
-            let write = json!({ "path": path, "source": after, "expect": before });
-            call(session, StudioTool::Write, write, LuauContext::Edit)?;
+        if !in_studio.is_empty() {
+            write_all(session, &in_studio).map_err(|error| match in_files.len() {
+                0 => error,
+                n => format!("The {n} scripts in files were edited, but none that lives only in Studio: {error}"),
+            })?;
         }
     }
     let verb = if args.preview { "Would replace" } else { "Replaced" };
@@ -1928,6 +1972,54 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
         }
     }
     Ok(out)
+}
+
+/// Write Studio's scripts, each `(path, before, after)`, as one batch: one undo step, all or none
+/// (bridge 23). An older bridge batches no writes, so it takes them one by one.
+fn write_all(session: &Session, writes: &[(&String, &String, String)]) -> Result<(), String> {
+    let ops: Vec<Value> = writes
+        .iter()
+        .map(|(path, before, after)| json!({ "action": "write", "path": path, "source": after, "expect": before }))
+        .collect();
+    match call(session, StudioTool::Batch, json!({ "ops": ops }), LuauContext::Edit) {
+        Err(error) if error.contains("action must be set, create, delete, clone, move or insert") => {
+            for op in ops {
+                call(session, StudioTool::Write, op, LuauContext::Edit)?;
+            }
+            Ok(())
+        }
+        result => result.map(drop),
+    }
+}
+
+/// The lines `after` changes in `before`, numbered, `-` the old and `+` the new, at most `max` (each
+/// cut to 200 characters): line by line while the line count stays, else the one span from the
+/// first changed line to the last.
+fn line_diff(before: &str, after: &str, max: usize) -> Vec<String> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let line = |sign: char, number: usize, text: &str| {
+        let cut = text.char_indices().nth(200).map_or(text, |(end, _)| &text[..end]);
+        format!("{number:>6} {sign} {cut}")
+    };
+    let mut out = Vec::new();
+    if old.len() == new.len() {
+        for (index, (was, is)) in old.iter().zip(&new).enumerate().filter(|(_, (was, is))| was != is) {
+            out.push(line('-', index + 1, was));
+            out.push(line('+', index + 1, is));
+        }
+    } else {
+        let start = old.iter().zip(&new).take_while(|(was, is)| was == is).count();
+        let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(was, is)| was == is).count();
+        let gone = old[start..old.len() - end].iter().enumerate().map(|(index, was)| line('-', start + index + 1, was));
+        let came = new[start..new.len() - end].iter().enumerate().map(|(index, is)| line('+', start + index + 1, is));
+        out.extend(gone.chain(came));
+    }
+    if out.len() > max {
+        let more = out.len() - max;
+        out.truncate(max);
+        out.push(format!("       ... {more} more changed lines"));
+    }
+    out
 }
 
 /// `source` with lines numbered, `from` to `to` (1-based, inclusive), at most MAX_READ_LINES.
@@ -1976,6 +2068,21 @@ fn edited(before: &str, call: &ScriptCall) -> Result<String, String> {
             return edited(before, &lines);
         }
         ScriptCall::Write { source, .. } => lf(source),
+        ScriptCall::Edits { path, edits } => {
+            if edits.is_empty() || edits.len() > MAX_EDITS {
+                return Err(format!("edits takes 1 to {MAX_EDITS} edits"));
+            }
+            let mut text = before.to_string();
+            for (index, edit) in edits.iter().enumerate() {
+                let path = path.clone();
+                let call = match edit.clone() {
+                    Edit::Replace { old, new, all } => ScriptCall::Replace { path, old, new, all },
+                    Edit::Lines { start, end, text } => ScriptCall::Lines { path, start, end, text },
+                };
+                text = edited(&text, &call).map_err(|error| format!("Edit {}: {error}", index + 1))?;
+            }
+            return Ok(text);
+        }
         ScriptCall::Replace { old, new, all, .. } => {
             let (old, new) = (lf(old), lf(new));
             match (text.matches(old.as_str()).count(), all) {
@@ -2029,6 +2136,32 @@ fn invalid(error: serde_json::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_shows_lines_around_a_match_as_grep_does() {
+        let result = json!({"total": 1, "results": [{"path": "ServerScriptService/Main", "class": "Script", "hits": 2,
+            "lines": [{"line": 3, "text": "local a = 1", "context": true}, {"line": 4, "text": "\tfind()"}]}]});
+        let out = search(Path::new("C:/MyGame"), &result);
+        assert!(out.ends_with("\n  3- local a = 1\n  4: \tfind()\n  ... 1 more lines"), "{out}");
+    }
+
+    #[test]
+    fn a_preview_shows_the_lines_a_replace_changes() {
+        let before = "local a = old()\nprint(a)\nreturn old";
+        assert_eq!(
+            line_diff(before, "local a = new()\nprint(a)\nreturn new", 12),
+            ["     1 - local a = old()", "     1 + local a = new()", "     3 - return old", "     3 + return new"]
+        );
+        // A replace that adds a line shows the span between the first and last change.
+        assert_eq!(
+            line_diff(before, "local a = new()\nlocal b = 1\nprint(a)\nreturn old", 12),
+            ["     1 - local a = old()", "     1 + local a = new()", "     2 + local b = 1"]
+        );
+        assert_eq!(
+            line_diff(before, "x\ny\nz", 2),
+            ["     1 - local a = old()", "     1 + x", "       ... 4 more changed lines"]
+        );
+    }
 
     #[test]
     fn a_scene_report_reads_as_indented_sizes() {
@@ -2099,6 +2232,18 @@ mod tests {
 
     fn replace(old: &str, new: &str, all: bool) -> ScriptCall {
         ScriptCall::Replace { path: "x".into(), old: old.into(), new: new.into(), all }
+    }
+
+    #[test]
+    fn several_edits_apply_in_order_or_not_at_all() {
+        let source = "local a = 1\r\nlocal b = 2\r\nreturn a\r\n";
+        let edits =
+            |edits: Value| ScriptCall::Edits { path: "x".into(), edits: serde_json::from_value(edits).unwrap() };
+        // Bottom up keeps the numbers read gave; a replace sees what the lines edit left.
+        let both = edits(json!([{"start": 3, "text": "return a + b"}, {"old": "b = 2", "new": "b = 3"}]));
+        assert_eq!(edited(source, &both).unwrap(), "local a = 1\r\nlocal b = 3\r\nreturn a + b\r\n");
+        let missing = edits(json!([{"old": "a = 1", "new": "a = 0"}, {"old": "zzz", "new": "d"}]));
+        assert!(edited(source, &missing).unwrap_err().starts_with("Edit 2: old was not found"));
     }
 
     #[test]

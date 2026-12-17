@@ -735,6 +735,17 @@ end
 -- Terrain's digest for Sync.collect and Sync.studioOnly, defined after terrainTiles.
 local terrainSum: Sync.Digest
 
+-- Make what Luau changed in Edit mode one undo step ("Hangar Luau"). The user can undo it, and a
+-- Hangar change that fails later, which Studio cancels back to its last undo step, can no longer
+-- take it along (run_luau records nothing as it runs, so a long one never holds Studio's recording).
+local function luauStep()
+	if RunService:IsEdit() then
+		pcall(function()
+			game:GetService("ChangeHistoryService"):SetWaypoint("Hangar Luau")
+		end)
+	end
+end
+
 -- Run args.code with plugin permissions (or with args.game among the game's scripts). Returns what
 -- it printed and returned.
 local function luau(args)
@@ -762,6 +773,7 @@ local function luau(args)
 	setfenv(chunk, env :: any)
 	local since = lastLogged()
 	local results = table.pack(pcall(chunk))
+	luauStep()
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
 		error(withModuleError(codeLines(tostring(results[2])), since) .. printed, 0)
@@ -1609,7 +1621,15 @@ local function render(args)
 			error(`{Tools.pathOf(target)} holds no parts to frame; render a part, a model, or what holds them`, 0)
 		end
 		local distance = (size.Magnitude / 2) / math.sin(math.rad(camera.FieldOfView / 2))
-		local direction = frame:VectorToWorldSpace(Vector3.new(0.6, 0.5, -1)).Unit
+		-- From the front and above, or from args.angle (bridge 23): degrees around from the front
+		-- (90 the right side) and above.
+		local from = Vector3.new(0.6, 0.5, -1)
+		local angle = args.angle
+		if type(angle) == "table" and type(angle[1]) == "number" and type(angle[2]) == "number" then
+			local around, above = math.rad(angle[1]), math.rad(math.clamp(angle[2], -89, 89))
+			from = Vector3.new(math.sin(around) * math.cos(above), math.sin(above), -math.cos(around) * math.cos(above))
+		end
+		local direction = frame:VectorToWorldSpace(from).Unit
 		camera.CFrame = CFrame.lookAt(frame.Position + direction * distance, frame.Position)
 		camera.Focus = CFrame.new(frame.Position)
 		Selection:Set({})
@@ -2235,6 +2255,9 @@ local function runWithin(handlers, command)
 			pcall(task.cancel, worker)
 			pcall(Sync.cancelBatch, worker)
 			pcall(Tools.cancel)
+			if command.action == "luau" then
+				luauStep()
+			end
 			task.spawn(caller)
 		end
 	end)

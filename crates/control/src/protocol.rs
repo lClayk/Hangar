@@ -1507,6 +1507,10 @@ pub struct Render {
     pub video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Record>,
+    /// With `instance`, where the camera looks from: degrees around it from its front (90 its
+    /// right side) and above it (bridge 23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<[f64; 2]>,
 }
 
 impl Render {

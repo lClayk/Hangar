@@ -250,6 +250,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "source": {"type": "string"},
                 "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "How source \
                     matches; default exact. pattern: a Lua pattern"},
+                "around": {"type": "integer", "minimum": 0, "maximum": 10, "description": "With source: lines \
+                    shown before and after each matching line; default 0"},
                 "under": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
                 "context": context,
@@ -311,14 +313,15 @@ fn all() -> Vec<(Offered, Value)> {
             "Read or edit a script. One synced from a file is edited in that file. read: \
                 numbered lines (from, to) and the script's version. write: the whole source. replace: old with \
                 new (old must match once, or pass all). lines: lines start to end become text. insert: text \
-                before line (one past the end appends). delete: lines start to end. find_replace: find in every \
-                script, narrowed by under, class and match as in search, and put replace there (%1 is a \
-                pattern's capture); preview lists the changes first. Pass the version read gave to refuse an \
-                edit when the script changed since.",
+                before line (one past the end appends). delete: lines start to end. edits: several of these \
+                in one script, in order, written together or not at all. find_replace: find in every script, \
+                narrowed by under, class and match as in search, and put replace there (%1 is a pattern's \
+                capture). preview shows the changed lines without making them. Pass the version read gave to \
+                refuse an edit when the script changed since.",
             &["action"],
             json!({
                 "action": {"type": "string", "enum":
-                    ["read", "write", "replace", "lines", "insert", "delete", "find_replace"]},
+                    ["read", "write", "replace", "lines", "insert", "delete", "edits", "find_replace"]},
                 "path": {"type": "string"},
                 "from": {"type": "integer", "minimum": 1},
                 "to": {"type": "integer", "minimum": 1},
@@ -336,6 +339,9 @@ fn all() -> Vec<(Offered, Value)> {
                 "under": {"type": "string"},
                 "class": {"type": "string", "description": "For find_replace: Script, LocalScript or \
                     ModuleScript"},
+                "edits": {"type": "array", "maxItems": 100, "items": {"type": "object"}, "description": "For \
+                    edits: each {old, new, all} or {start, end, text}, made to the text the one before left, so \
+                    list line edits from the bottom up to keep the numbers read gave"},
                 "preview": {"type": "boolean"},
                 "version": {"type": "string"}
             }),
@@ -344,10 +350,11 @@ fn all() -> Vec<(Offered, Value)> {
             "selection",
             Effect::Adds,
             "What is selected in Studio, with each synced instance's file. set: select paths, or \
-                the instances a file makes (file, in your folder).",
+                the instances a file makes (file, in your folder). add and remove: paths to or from the \
+                selection.",
             &[],
             json!({
-                "action": {"type": "string", "enum": ["get", "set"], "default": "get"},
+                "action": {"type": "string", "enum": ["get", "set", "add", "remove"], "default": "get"},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "file": {"type": "string"}
             }),
@@ -366,6 +373,9 @@ fn all() -> Vec<(Offered, Value)> {
             &[],
             json!({
                 "instance": {"type": "string"},
+                "angle": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+                    "description": "With instance: [around, above] in degrees, where the camera looks from; \
+                    0 around is its front, 90 its right side, 90 above straight down. Default [31, 23]"},
                 "width": {"type": "integer", "minimum": 16, "maximum": 1600, "description": "Default 768; a \
                     storyboard's 1200"},
                 "context": {"type": "string", "enum": ["edit", "client"], "description": "Default edit"},
@@ -524,6 +534,8 @@ fn all() -> Vec<(Offered, Value)> {
                 "image": {"type": "integer", "description": "For generate: an image asset id"},
                 "name": {"type": "string"},
                 "schema": {"type": "string", "enum": ["Body1", "Car5"]},
+                "groups": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "For \
+                    generate: the parts to make, by name (Body, Left Wing), instead of schema"},
                 "studs": {"type": "array", "items": {"type": "number"}, "description": "For generate: size [x, y, z]"},
                 "triangles": {"type": "integer", "minimum": 1},
                 "textures": {"type": "boolean"},
@@ -881,6 +893,8 @@ struct ContextArgs {
 enum SelectionCall {
     Get,
     Set { paths: Option<Vec<String>>, file: Option<PathBuf> },
+    Add { paths: Vec<String> },
+    Remove { paths: Vec<String> },
 }
 
 #[derive(Deserialize)]
@@ -1061,7 +1075,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "search" => Ok(studio::search(cwd, &read(StudioTool::Search)?)),
         "inspect" => Ok(studio::inspect(cwd, &read(StudioTool::Inspect)?)),
         "instance" => studio::instance(session, value),
-        "script" => studio::script(session, parse(args)?, args.get("version").and_then(Value::as_str)),
+        "script" => {
+            let preview = args.get("preview").and_then(Value::as_bool).unwrap_or(false);
+            studio::script(session, parse(args)?, args.get("version").and_then(Value::as_str), preview)
+        }
         "selection" => match parse::<SelectionCall>(&with_default_action(args))? {
             SelectionCall::Set { file: Some(file), .. } => match session.call(&SyncCall::Select { path: file })? {
                 SyncReply::Selected { selected } => Ok(format!("Selected {}", selected.join(", "))),
@@ -1074,6 +1091,12 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
             }
             SelectionCall::Get => {
                 let reply = studio::call(session, StudioTool::Selection, json!({}), LuauContext::Edit)?;
+                Ok(studio::selection(cwd, &reply.result))
+            }
+            SelectionCall::Add { paths } | SelectionCall::Remove { paths } => {
+                let mode = if args.get("action").is_some_and(|action| action == "add") { "add" } else { "remove" };
+                let changed = json!({ "paths": paths, "mode": mode });
+                let reply = studio::call(session, StudioTool::Selection, changed, LuauContext::Edit)?;
                 Ok(studio::selection(cwd, &reply.result))
             }
         },
