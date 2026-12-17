@@ -18,7 +18,8 @@ connects.
   whatever `emitLegacyScripts` says), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
   project without `name` taking its folder's (a default project) or file's name. A `.model.json`,
   `.json` or meta file holding no JSON value (empty, whitespace or comments only) makes no instance
-  or sets nothing, rather than failing. `.rbxmx` files keep
+  or sets nothing, rather than failing. A YAML data file's mapping keys keep their type (`1:` is
+  the key `[1]`, not `["1"]`), and `.inf`, `-.inf` and `.nan` read as those numbers. `.rbxmx` files keep
   properties newer than its reflection database, and binary models keep an `AssetContentMap` (Terrain's
   `VoxelGridAssetContentMap` with Expanded Terrain) as they hold it; JSON never holds one. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,

@@ -4,8 +4,8 @@
 
 use yaml_rust2::Yaml;
 
-/// A data file's value. Map keys keep the order they should be written in; only MessagePack has
-/// keys that are not strings.
+/// A data file's value. Map keys keep the order they should be written in; MessagePack and YAML
+/// have keys that are not strings.
 pub(crate) enum Data {
     Nil,
     Bool(bool),
@@ -42,10 +42,11 @@ pub(crate) fn from_toml(value: &toml::Value) -> Data {
     }
 }
 
-/// YAML mappings keep the file's order.
+/// YAML mappings keep the file's order, and their keys their type: `1:` is `[1]`, not `["1"]`.
+/// `.inf`, `-.inf` and `.nan` are those numbers.
 pub(crate) fn from_yaml(value: &Yaml) -> Data {
     match value {
-        Yaml::Real(r) => Data::Number(r.parse().unwrap_or_default()),
+        Yaml::Real(_) => Data::Number(value.as_f64().unwrap_or_default()),
         Yaml::Integer(i) => Data::Number(*i as f64),
         Yaml::String(s) => Data::String(s.clone()),
         Yaml::Boolean(b) => Data::Bool(*b),
@@ -53,13 +54,12 @@ pub(crate) fn from_yaml(value: &Yaml) -> Data {
         Yaml::Hash(h) => Data::Map(
             h.iter()
                 .map(|(k, v)| {
+                    // A table key cannot be nil, nor a table here.
                     let key = match k {
-                        Yaml::String(s) | Yaml::Real(s) => s.clone(),
-                        Yaml::Integer(i) => i.to_string(),
-                        Yaml::Boolean(b) => b.to_string(),
-                        _ => String::new(),
+                        Yaml::String(_) | Yaml::Real(_) | Yaml::Integer(_) | Yaml::Boolean(_) => from_yaml(k),
+                        _ => Data::String(String::new()),
                     };
-                    (Data::String(key), from_yaml(v))
+                    (key, from_yaml(v))
                 })
                 .collect(),
         ),
@@ -196,5 +196,16 @@ mod tests {
     fn yaml_keeps_its_order() {
         let docs = yaml_rust2::YamlLoader::load_from_str("z: 1.0\na: ~\n").unwrap();
         assert_eq!(module_source(&from_yaml(&docs[0])), "return {\n\tz = 1,\n\ta = nil,\n}");
+    }
+
+    #[test]
+    fn yaml_keys_keep_their_type_and_special_reals_read_as_numbers() {
+        let text = "1: one\n\"2\": two\n1.5: half\ntrue: false\nhigh: .inf\nlow: -.inf\nodd: .nan\n";
+        let docs = yaml_rust2::YamlLoader::load_from_str(text).unwrap();
+        assert_eq!(
+            module_source(&from_yaml(&docs[0])),
+            "return {\n\t[1] = \"one\",\n\t[\"2\"] = \"two\",\n\t[1.5] = \"half\",\n\t[true] = false,\n\
+             \thigh = math.huge,\n\tlow = -math.huge,\n\todd = 0/0,\n}"
+        );
     }
 }
