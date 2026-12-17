@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use hangar_control::{
-    Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, Level,
-    ListPlaces, ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync,
+    Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, LateCommand,
+    Level, ListPlaces, ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync,
     RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply,
     SyncState, TargetSync, WaitApproval, studio_lines,
 };
@@ -654,16 +654,19 @@ fn all() -> Vec<(Offered, Value)> {
                 "params": cloud_params()
             }),
         ),
-        Offered::App.tool(
+        Offered::All.tool(
             "wait",
             Effect::Reads,
-            "Keep waiting for a cloud action or place change that replied waiting or running. \
-                Without approval: wait for Hangar itself to come back, such as after the user quit it.",
+            "Keep waiting for a cloud action or place change that replied waiting or running \
+                (approval), or collect the answer to a Studio command that ran past your wait (command, as its \
+                error names it). Without either: wait for Hangar itself to come back, such as after the user quit \
+                it.",
             &[],
             json!({
                 "approval": {"type": "integer"},
+                "command": {"type": "integer"},
                 "seconds": {"type": "integer", "minimum": 1, "maximum": 600,
-                    "description": "Without approval: how long; default 45"}
+                    "description": "Without approval: how long; default 45, at most 300 for command"}
             }),
         ),
         Offered::All.tool(
@@ -924,6 +927,7 @@ struct OutputArgs {
 #[derive(Deserialize)]
 struct WaitArgs {
     approval: Option<ApprovalId>,
+    command: Option<u64>,
     seconds: Option<u64>,
 }
 
@@ -1157,7 +1161,10 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "cloud" => waited(session, session.call(&parse::<ActionRequest>(&with_params(args))?)?),
         "wait" => match parse::<WaitArgs>(args)? {
             WaitArgs { approval: Some(approval), .. } => settled(session.call(&WaitApproval { approval })?),
-            WaitArgs { approval: None, seconds } => {
+            WaitArgs { command: Some(command), seconds, .. } => {
+                studio::late(session, session.call(&LateCommand { command, seconds })?)
+            }
+            WaitArgs { seconds, .. } => {
                 let limit = std::time::Duration::from_secs(seconds.unwrap_or(45).clamp(1, 600));
                 session.wait_for_host(limit, crate::rpc::cancelled)
             }

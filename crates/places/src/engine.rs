@@ -2629,6 +2629,11 @@ impl Engine {
         Ok((result, wrote))
     }
 
+    /// The answer to a Studio command its caller stopped waiting for (see `Server::late`).
+    pub fn late(&self, id: &TargetId, command: u64, wait: Duration) -> Result<Value, String> {
+        self.server.late(id, command, wait)
+    }
+
     /// Start a playtest in the target's Studio once every file change has synced. Returns once its
     /// server's bridge reports, so Luau can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {

@@ -29,7 +29,7 @@ use crate::bridge::{
     self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Removed, Reported, RojoLink, Selection,
     SyncTool,
 };
-use crate::link::{Held, Link};
+use crate::link::{Held, KEPT, Late, Link};
 use crate::noise;
 use crate::sourcemap::WatchedTree;
 
@@ -2471,6 +2471,42 @@ impl Server {
         let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
         files_for_ids(&mut reply, sync.as_ref().map(|sync| sync.tree()).as_deref());
         Ok((note(reply), wrote))
+    }
+
+    /// The answer to a command whose caller stopped waiting while Studio ran it (see `Link::collect`),
+    /// once Studio gives it within `wait`: {"action", "tool", "result"}, the result as `run_luau`
+    /// (a `LuauResult`) or `studio` answer it, without what two-way sync wrote for it.
+    pub fn late(&self, id: &TargetId, command: u64, wait: Duration) -> Result<Value, String> {
+        let (ran, result) = match self.link.collect(command, wait) {
+            Some(Late::Answered(ran, result)) => (ran, result),
+            Some(Late::Running) => {
+                return Err(format!(
+                    "Studio has not answered command {command} yet. Call wait with command {command} again to keep \
+                     waiting."
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Hangar keeps no answer for command {command}: it was collected already, or its caller stopped \
+                     waiting more than {} minutes ago.",
+                    KEPT.as_secs() / 60
+                ));
+            }
+        };
+        let (mut result, mut uploads) = result?;
+        // A large result was posted (see `run_for_upload`).
+        if let Some(upload) = uploads.pop() {
+            result = upload;
+        }
+        let result = match ran.action.as_str() {
+            "luau" => json!(crate::luau_result(Ok(result))),
+            _ => {
+                let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
+                files_for_ids(&mut result, sync.as_ref().map(|sync| sync.tree()).as_deref());
+                result
+            }
+        };
+        Ok(json!({ "action": ran.action, "tool": ran.args.get("tool"), "result": result }))
     }
 
     /// The bridge Luau and Studio tools run on: the target's Edit Studio, once every file change has

@@ -176,6 +176,22 @@ pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
     }
 }
 
+/// The answer to a Studio command that ran past its caller's wait (see `LateCommand`), as that
+/// tool's reply where it reads from the result alone, else the result itself.
+pub fn late(session: &Session, late: Value) -> Result<String, String> {
+    let cwd = &session.folder();
+    let result = &late["result"];
+    let text = match (text(&late["action"]), text(&late["tool"])) {
+        ("luau", _) => return luau(session, serde_json::from_value(result.clone()).map_err(|e| e.to_string())?),
+        (_, "tree") => tree(cwd, result),
+        (_, "search") => search(cwd, result),
+        (_, "inspect") => inspect(cwd, result),
+        (_, "selection") => selection(cwd, result),
+        _ => crate::tools::capped(result.to_string(), MAX_VALUE, "Read what it changed with inspect."),
+    };
+    Ok(format!("Studio finished it:\n{text}"))
+}
+
 /// What sync does with a property scripts cannot read, for Luau that failed reading one: Roblox
 /// says only "RejectCharacterDeletions is not a valid member of Workspace "Workspace"". Empty
 /// for any other error.

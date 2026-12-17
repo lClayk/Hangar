@@ -17,11 +17,11 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, ListStudios,
-    LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync, Playtest,
-    PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange,
-    Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply, SyncCall,
-    SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
+    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, LateCommand, ListPlaces, ListSkills,
+    ListStudios, LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync,
+    Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask,
+    SettingsChange, Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply,
+    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -3243,6 +3243,11 @@ impl Handler for Hub {
         self.record(session, EventKind::StudioTool { tool: tool.into(), change });
         let (result, wrote) = ran.map_err(ControlError::bad)?;
         Ok(StudioReply { result, wrote, unverified: self.unverified(&lane.target, call.context) })
+    }
+
+    fn late(&self, session: SessionId, call: LateCommand) -> Result<Value, ControlError> {
+        let lane = self.lane_of(session)?;
+        lane.run(|target| self.engine.late(target, call.command, call.limit())).map_err(ControlError::bad)
     }
 
     fn used_tool(&self, session: SessionId, call: UsedTool) -> Result<(), ControlError> {
