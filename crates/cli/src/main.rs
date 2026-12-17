@@ -12,11 +12,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use hangar_control::{
-    Call, Client, ClientError, ClientInfo, ControlServer, EndSession, ImportFolder, LuauContext, LuauResult,
-    OutputLine, Playtest, ReadOutput, Register, RunLuau, SessionId, StudioCall, StudioTool, SyncCall, SyncReply,
+    ActionReply, ActionRequest, Call, Client, ClientError, ClientInfo, CloudCall, ControlServer, EndSession,
+    ImportFolder, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Register, RunLuau, SessionId, StudioCall,
+    StudioTool, SyncCall, SyncReply, VersionType, WaitApproval,
 };
-use hangar_core::Level;
 use hangar_core::discover::{project_file, project_files};
+use hangar_core::{Env, Level};
 use hangar_server::{
     Attach, BRIDGE_PORT, Connection, Event, Host, Opened, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect,
     plugin,
@@ -59,6 +60,11 @@ Commands:
   playtest run [CODE|FILE] [--players N] [--port N] [--timeout S]
                                    Start a playtest, run the code in its server, stop it, and
                                    print its Output
+  upload PLACE --replace [--env live|test] [--saved]
+                                   Build the place from its files and publish it, as rojo
+                                   upload does, through the Hangar app: its keys and this game's
+                                   Publish rule (Ask waits for you in its window); --saved keeps
+                                   the new version unpublished
   plugin install                   Install the Hangar bridge plugin into Studio
 
   [project] is a folder with a *.project.json, or the file itself; the current folder by default.
@@ -96,6 +102,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "import" => import(Args::parse(rest, &["--port", "--name", "--studio"], &[])?),
         "run" => run_luau(Args::parse(rest, &["--port", "--context", "--timeout"], &[])?),
         "playtest" => playtest(rest),
+        "upload" => upload(Args::parse(rest, &["--env"], &["--replace", "--saved"])?),
         "plugin" if rest.first().is_some_and(|sub| sub == "install") => install_plugin(),
         "plugin" => Err("Usage: hangar-sync plugin install".into()),
         "-h" | "--help" | "help" => {
@@ -728,19 +735,32 @@ fn register(client: &Client, cwd: PathBuf) -> Result<SessionId, ClientError> {
 struct Session {
     client: Client,
     id: SessionId,
-    port: u16,
+    /// What to say when nothing answers (`ClientError::NotRunning`).
+    nobody: String,
 }
 
 impl Session {
     fn open(port: u16) -> Result<Session, String> {
         let client = Client::for_bridge(port).ok_or_else(|| nobody_serves(port))?;
+        Session::with(client, nobody_serves(port))
+    }
+
+    /// A session with the Hangar app, which holds the Open Cloud keys and the game's rules.
+    fn app() -> Result<Session, String> {
+        let nobody = "upload publishes through the Hangar app, which holds your Open Cloud keys, and it is not \
+                      running. Open Hangar, then try again.";
+        Session::with(Client::locate(), nobody.into())
+    }
+
+    /// A session in the current folder with the host `client` calls.
+    fn with(client: Client, nobody: String) -> Result<Session, String> {
         let cwd = std::env::current_dir().map_err(|e| format!("No current folder: {e}"))?;
-        let id = register(&client, cwd).map_err(|error| said(error, port))?;
-        Ok(Session { client, id, port })
+        let id = register(&client, cwd).map_err(|error| said(error, &nobody))?;
+        Ok(Session { client, id, nobody })
     }
 
     fn call<C: Call>(&self, call: &C) -> Result<C::Reply, String> {
-        self.client.call(Some(self.id), call).map_err(|error| said(error, self.port))
+        self.client.call(Some(self.id), call).map_err(|error| said(error, &self.nobody))
     }
 }
 
@@ -757,10 +777,69 @@ fn nobody_serves(port: u16) -> String {
 }
 
 /// A control API error: `NotRunning` otherwise asks an agent to open the app.
-fn said(error: ClientError, port: u16) -> String {
+fn said(error: ClientError, nobody: &str) -> String {
     match error {
-        ClientError::NotRunning => nobody_serves(port),
+        ClientError::NotRunning => nobody.into(),
         error => error.to_string(),
+    }
+}
+
+/// Build a place of the game the current folder is in from its files alone and publish it (or with
+/// --saved save it unpublished), as `rojo upload` does. It goes through the Hangar app as an agent's
+/// publish does: the key stays in the app, and the game's Publish rule decides, so Ask waits for
+/// you in its window. The place becomes only what the files hold, hence --replace.
+fn upload(args: Args) -> Result<(), String> {
+    let place = args.positional.first().ok_or("upload needs the place's name, as Hangar lists it")?;
+    if !args.switches.contains("--replace") {
+        return Err(format!(
+            "upload replaces all of {place} with a build of its files alone: anything kept only in the published \
+             place (map, terrain, lighting, UI made in Studio) is lost. Pass --replace if the files hold all of it."
+        ));
+    }
+    let env = match args.values.get("--env").map(String::as_str) {
+        None => None,
+        Some("live") => Some(Env::Live),
+        Some("test") => Some(Env::Test),
+        Some(other) => return Err(format!("--env takes live or test, not {other}")),
+    };
+    let version_type = if args.switches.contains("--saved") { VersionType::Saved } else { VersionType::Published };
+    let session = Session::app()?;
+    let (env, result) = publish(&session, place, env, version_type, || {
+        println!("Waiting for your approval in Hangar's Inbox...");
+    })?;
+    let version = result.get("version").map_or_else(String::new, |version| format!(" as version {version}"));
+    let how = match version_type {
+        VersionType::Published => "Published",
+        VersionType::Saved => "Saved",
+    };
+    println!("{how} {place} on {}{version}", env.label().to_lowercase());
+    Ok(())
+}
+
+/// Ask the app to publish `place`, then wait for the user's answer when its rule asks them first
+/// (`asked` says so once) and for Roblox: the experience it went to and Open Cloud's result.
+fn publish(
+    session: &Session,
+    place: &str,
+    env: Option<Env>,
+    version_type: VersionType,
+    mut asked: impl FnMut(),
+) -> Result<(Env, Value), String> {
+    let call = CloudCall::Publish { place: place.into(), version_type, replace: true };
+    let mut reply = session.call(&ActionRequest { env, call })?;
+    let mut told = false;
+    loop {
+        reply = match reply {
+            ActionReply::Done { env, result } => return Ok((env, result)),
+            ActionReply::Denied { reason } => return Err(reason),
+            ActionReply::Pending { approval } => {
+                if !std::mem::replace(&mut told, true) {
+                    asked();
+                }
+                session.call(&WaitApproval { approval })?
+            }
+            ActionReply::Running { approval } => session.call(&WaitApproval { approval })?,
+        };
     }
 }
 
@@ -1072,5 +1151,47 @@ mod tests {
         };
         let error = listen(&Server::new(dir.path().to_path_buf(), cli), port, None).unwrap_err();
         assert!(error.starts_with(&format!("Port {port} is taken")), "{error}");
+    }
+
+    /// A fake app at a control file of its own, answering `request` to a publish.
+    fn app(request: ActionReply) -> (tempfile::TempDir, Arc<hangar_control::fake::Fake>, ControlServer, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.json");
+        let fake = Arc::new(hangar_control::fake::Fake { request, ..Default::default() });
+        let notifier = hangar_control::Notifier::default();
+        let server = ControlServer::start_at(fake.clone(), notifier, path.clone(), Duration::from_millis(50)).unwrap();
+        let session = Session::with(Client::new(path), "closed".into()).unwrap();
+        (dir, fake, server, session)
+    }
+
+    #[test]
+    fn upload_publishes_through_the_app_waiting_for_the_users_answer() {
+        let pending = ActionReply::Pending { approval: hangar_control::ApprovalId(1) };
+        let (_dir, fake, _server, session) = app(pending);
+        let decide = {
+            let fake = Arc::clone(&fake);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let done = ActionReply::Done { env: Env::Test, result: json!({"version": 7}) };
+                *fake.decided.lock().unwrap() = Some(done);
+            })
+        };
+        let mut asked = 0;
+        let published = publish(&session, "Lobby", None, VersionType::Saved, || asked += 1);
+        decide.join().unwrap();
+        assert_eq!(published, Ok((Env::Test, json!({"version": 7}))));
+        assert_eq!(asked, 1, "said once, however long it waits");
+        let calls = fake.calls.lock().unwrap();
+        let request = calls.iter().find(|call| call[0] == "request").unwrap();
+        assert_eq!(request[2]["action"], "publish");
+        assert_eq!(request[2]["params"], json!({"place": "Lobby", "version_type": "saved", "replace": true}));
+    }
+
+    #[test]
+    fn upload_says_why_the_app_refused() {
+        let denied = ActionReply::Denied { reason: "This game's rule denies Publish places on live.".into() };
+        let (_dir, _fake, _server, session) = app(denied);
+        let refused = publish(&session, "Lobby", Some(Env::Live), VersionType::Published, || {});
+        assert_eq!(refused, Err("This game's rule denies Publish places on live.".into()));
     }
 }
