@@ -1239,7 +1239,12 @@ impl Server {
 
     /// Serve the bridges on `port` at localhost (see `bridge::serve`). Fails when another program holds it.
     pub fn listen(self: &Arc<Self>, port: u16) -> std::io::Result<()> {
-        let port = bridge::serve(Arc::clone(self), port)?;
+        self.listen_opened(port, None)
+    }
+
+    /// `listen`, opened to other machines as `opened` says (`hangar-sync serve --address`).
+    pub fn listen_opened(self: &Arc<Self>, port: u16, opened: Option<bridge::Opened>) -> std::io::Result<()> {
+        let port = bridge::serve(Arc::clone(self), port, opened)?;
         self.lock().bridge_port = Some(port);
         Ok(())
     }

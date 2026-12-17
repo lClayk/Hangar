@@ -18,7 +18,8 @@ use hangar_control::{
 use hangar_core::Level;
 use hangar_core::discover::{project_file, project_files};
 use hangar_server::{
-    Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect, plugin,
+    Attach, BRIDGE_PORT, Connection, Event, Host, Opened, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect,
+    plugin,
 };
 use hangar_sync::{FileError, Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 use serde_json::{Value, json};
@@ -31,11 +32,13 @@ hangar-sync: Hangar Sync without the Hangar app
 Usage: hangar-sync <command> [options]
 
 Commands:
-  serve [project] [--port N] [--one-way] [--open-scripts]
+  serve [project] [--port N] [--one-way] [--open-scripts] [--address IP]
                                    Sync a Rojo project with Studio, both ways (files to Studio
                                    only with --one-way), and keep sourcemap.json current (port
                                    34881 by default); --open-scripts opens a synced script you
-                                   open in Studio in your default editor instead
+                                   open in Studio in your default editor instead; --address
+                                   also listens at this IPv4 address (0.0.0.0: all) for Studio
+                                   on another machine, which needs the code it prints
   build [project] -o FILE [--watch]
                                    Build a .rbxl, .rbxlx, .rbxm or .rbxmx, again on every change
                                    with --watch
@@ -84,7 +87,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     match command.as_str() {
-        "serve" => serve(Args::parse(rest, &["--port"], &["--one-way", "--open-scripts"])?),
+        "serve" => serve(Args::parse(rest, &["--port", "--address"], &["--one-way", "--open-scripts"])?),
         "build" => build(Args::parse(rest, &["--output", "--plugin"], &["--watch"])?),
         "sourcemap" => {
             sourcemap(Args::parse(rest, &["--output"], &["--watch", "--include-non-scripts", "--absolute"])?)
@@ -297,14 +300,14 @@ fn in_use(port: u16, error: impl std::fmt::Display) -> String {
 /// address: listening on 127.0.0.1 succeeds beside one on 0.0.0.0 or ::1, and Studio may reach
 /// that one instead. A listener answers at once; Windows takes seconds to refuse a closed port,
 /// hence the short wait.
-fn listen(server: &Arc<Server>, port: u16) -> Result<(), String> {
+fn listen(server: &Arc<Server>, port: u16, opened: Option<Opened>) -> Result<(), String> {
     let taken = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))]
         .into_iter()
         .find(|address| TcpStream::connect_timeout(address, Duration::from_millis(100)).is_ok());
     if let Some(address) = taken {
         return Err(in_use(port, format!("something answers on {address}")));
     }
-    server.listen(port).map_err(|e| in_use(port, e))
+    server.listen_opened(port, opened).map_err(|e| in_use(port, e))
 }
 
 /// Serve the project until Ctrl+C: two-way sync (files to Studio only with --one-way), a live
@@ -322,9 +325,17 @@ fn serve(args: Args) -> Result<(), String> {
         ));
     }
     let open_scripts = args.switches.contains("--open-scripts");
+    // Opened to other machines only on request, never by a project file a clone brought along.
+    let address = args.values.get("--address").map(|address| {
+        address
+            .parse::<Ipv4Addr>()
+            .map_err(|_| format!("--address takes an IPv4 address such as 0.0.0.0, not {address}"))
+    });
+    let address = address.transpose()?.filter(|address| !address.is_loopback());
+    let opened = address.map(Opened::new).transpose().map_err(|e| format!("Could not make a pairing code: {e}"))?;
     let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default(), open_scripts };
     let server = Server::new(server_dir()?, cli);
-    listen(&server, port)?;
+    listen(&server, port, opened.clone())?;
     server.add_target(&id, &folder, Some(file.clone()));
     if !two_way {
         // Before the sync starts, so no Studio ever watches for edits to send.
@@ -346,6 +357,13 @@ fn serve(args: Args) -> Result<(), String> {
 
     println!("Serving {name} ({file}) on port {port}");
     println!("In Studio: click Hangar in the toolbar, then Connect on port {port}.");
+    if let Some(Opened { address, code }) = &opened {
+        // Studio refuses IP addresses, so another machine goes by this one's name.
+        let host = std::env::var("COMPUTERNAME").map(|name| name.to_lowercase()).unwrap_or("this-machine".into());
+        println!("Also open to other machines at {address}. Their Studio connects with this machine's name:");
+        println!("  {host}:{port} {code}    (or {port} {code} through a port forwarded to localhost)");
+        println!("Anyone with the code who reaches this port can read and change the project.");
+    }
     if !two_way {
         println!("One-way: Studio edits stay in Studio.");
     } else if let Some(journal) = server.status(&id).and_then(|s| s.sync.journal) {
@@ -652,7 +670,7 @@ fn import(args: Args) -> Result<(), String> {
         open_scripts: false,
     };
     let server = Server::new(server_dir()?, cli);
-    listen(&server, port)?;
+    listen(&server, port, None)?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
     server.wait_until(Duration::from_secs(24 * 3600), || call.pick(&server.studios()).is_ok());
     let studio = call.pick(&server.studios())?;
@@ -1052,7 +1070,7 @@ mod tests {
             refused: Mutex::default(),
             open_scripts: false,
         };
-        let error = listen(&Server::new(dir.path().to_path_buf(), cli), port).unwrap_err();
+        let error = listen(&Server::new(dir.path().to_path_buf(), cli), port, None).unwrap_err();
         assert!(error.starts_with(&format!("Port {port} is taken")), "{error}");
     }
 }

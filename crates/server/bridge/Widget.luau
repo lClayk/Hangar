@@ -27,7 +27,7 @@ export type Handlers = {
 export type Widget = {
 	gui: DockWidgetPluginGui,
 	show: (view: View) -> (),
-	setPort: (port: number) -> (),
+	setPort: (text: string) -> (),
 }
 
 local REGULAR = Font.new("rbxasset://fonts/families/BuilderSans.json")
@@ -220,6 +220,8 @@ function Widget.new(plugin: Plugin, handlers: Handlers): Widget
 	local port = Instance.new("TextBox")
 	port.LayoutOrder = 1
 	port.Size = UDim2.new(0, 64, 1, 0)
+	-- Wider for another machine's name and code.
+	port.AutomaticSize = Enum.AutomaticSize.X
 	port.FontFace = REGULAR
 	port.TextSize = TEXT_SIZE
 	port.ClearTextOnFocus = false
@@ -301,8 +303,8 @@ function Widget.new(plugin: Plugin, handlers: Handlers): Widget
 		footer.Visible = view.controls ~= "connect"
 		stop.Text = view.stop or "Disconnect"
 	end
-	function widget.setPort(value: number)
-		port.Text = tostring(value)
+	function widget.setPort(text: string)
+		port.Text = text
 	end
 	return widget
 end

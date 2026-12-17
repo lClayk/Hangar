@@ -51,7 +51,7 @@ pub mod rojo;
 mod sourcemap;
 
 pub use attach::{Attach, context, luau_result};
-pub use bridge::{BRIDGE_PORT, Context, OutputBatch, Poll, Removed, RojoLink, RojoState, SyncTool};
+pub use bridge::{BRIDGE_PORT, Context, Opened, OutputBatch, Poll, Removed, RojoLink, RojoState, SyncTool};
 pub use engine::{
     BRIDGE_TTL, CHOOSE_BRIDGE, CLIENT_BRIDGE, Capture, CaptureEntry, Connection, Divergence, DivergenceKind, Event,
     Exit, Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, RojoOffer, Route,

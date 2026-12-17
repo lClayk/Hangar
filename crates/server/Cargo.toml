@@ -13,6 +13,8 @@ hangar-control.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
+# Pairing codes for a bridge port opened to other machines.
+getrandom = "0.4"
 # Saves renders of Studio's viewport.
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
