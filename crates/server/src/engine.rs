@@ -140,7 +140,7 @@ const CAPTURE_BRIDGE: u32 = 21;
 /// selection (`mode`) and generates custom parts (`groups`); an older one ignores each.
 const ANGLE_BRIDGE: u32 = 23;
 /// The first bridge whose MicroProfiler records across calls (`record`), for up to 30 s, and
-/// describes the slowest frames.
+/// describes the slowest frames, and whose input acts on a GUI element by `path`.
 const SPIKES_BRIDGE: u32 = 24;
 /// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
 /// (`seconds`); an older one would call the tool unknown and take one image.
@@ -3798,6 +3798,8 @@ fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     } else if (tool == "selection" && args.contains_key("mode")) || (tool == "generate" && args.contains_key("groups"))
     {
         return ANGLE_BRIDGE;
+    } else if tool == "input" && args.contains_key("path") {
+        return SPIKES_BRIDGE;
     }
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
     let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);

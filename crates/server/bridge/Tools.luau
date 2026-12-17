@@ -668,6 +668,29 @@ local function grouped(children: { Instance }): { { first: Instance, count: numb
 	return groups
 end
 
+-- A script's source: what its editor holds, else its Source.
+local function sourceOf(instance: Instance): string
+	if not instance:IsA("LuaSourceContainer") then
+		error(`{pathOf(instance)} is a {instance.ClassName}, not a script`, 0)
+	end
+	local ok, text = pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, instance)
+	if ok and type(text) == "string" then
+		return text
+	end
+	return (instance :: any).Source
+end
+
+-- Whether `instance` is switched off where it matters to a player: a script not Enabled, a GUI
+-- element not Visible, a ScreenGui (or other layer) not Enabled.
+local function switchedOff(instance: Instance): boolean
+	if instance:IsA("BaseScript") or instance:IsA("LayerCollector") then
+		return not (instance :: any).Enabled
+	elseif instance:IsA("GuiObject") then
+		return not instance.Visible
+	end
+	return false
+end
+
 -- The tree under `path` (the main services without one), `depth` levels down, at most `limit`
 -- nodes. A node whose children are not shown counts them in `more`. Siblings of the same name and
 -- class show once with their `count`, not opened. Where siblings of other classes share a name, each
@@ -680,6 +703,7 @@ function handlers.tree(args)
 		local entry = brief(instance)
 		entry.path = nil
 		entry.name = escaped(instance.Name)
+		entry.off = if switchedOff(instance) then true else nil
 		local children = instance:GetChildren()
 		if level >= depth or budget <= 0 then
 			entry.more = if #children > 0 then #children else nil
@@ -792,7 +816,8 @@ function handlers.search(args)
 			if not instance:IsA("LuaSourceContainer") then
 				return
 			end
-			local ok, text = read(instance, "Source")
+			-- What its editor holds, as script read gives it.
+			local ok, text = pcall(sourceOf, instance)
 			-- A quick look at the whole text first; a pattern's anchors only mean something per line.
 			if not ok or type(text) ~= "string" or (args.match ~= "pattern" and not string.find(text, source)) then
 				return
@@ -989,18 +1014,6 @@ function handlers.inspect(args)
 		result.place = placeInfo()
 	end
 	return result
-end
-
--- A script's source: what its editor holds, else its Source.
-local function sourceOf(instance: Instance): string
-	if not instance:IsA("LuaSourceContainer") then
-		error(`{pathOf(instance)} is a {instance.ClassName}, not a script`, 0)
-	end
-	local ok, text = pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, instance)
-	if ok and type(text) == "string" then
-		return text
-	end
-	return (instance :: any).Source
 end
 
 function handlers.source(args)
@@ -1962,6 +1975,67 @@ local function at(args): Vector2
 	return Vector2.new(args.x * scale, args.y * scale)
 end
 
+-- Wait up to a second for this client to draw a frame: a client that is not drawing (its Studio
+-- hidden after a playtest, or minimized) takes virtual input without doing anything with it.
+local function drawing()
+	local drawn = false
+	local connection = RunService.RenderStepped:Connect(function()
+		drawn = true
+	end)
+	local started = os.clock()
+	while not drawn and os.clock() - started < 1 do
+		task.wait()
+	end
+	connection:Disconnect()
+	if not drawn then
+		error(
+			"This client is not drawing frames (its Studio is hidden or minimized), so input would do nothing. "
+				.. "Show the Studio (lane open with hidden false), then try again.",
+			0
+		)
+	end
+end
+
+-- The middle of the GuiObject at `path`, in the pixels VirtualInput takes: a path in the client's
+-- PlayerGui, given in full or from PlayerGui ("Shop/Buy"); one in StarterGui means the player's copy.
+-- Fails when it, an ancestor or its ScreenGui is not showing.
+local function guiCenter(path: string): Vector2
+	local playerGui = (Players.LocalPlayer :: Player):FindFirstChildOfClass("PlayerGui")
+	local ok, found = pcall(resolve, path)
+	if (not ok or not found:IsDescendantOf(playerGui :: any)) and playerGui then
+		-- From PlayerGui, or the same names under StarterGui.
+		local relative = if ok and found:IsDescendantOf(game:GetService("StarterGui"))
+			then string.sub(pathOf(found), #"StarterGui/" + 1)
+			else path
+		ok, found = pcall(resolve, `{pathOf(playerGui)}/{relative}`)
+	end
+	if not ok then
+		error(`{found} (path names a GUI in this player's PlayerGui)`, 0)
+	elseif not found:IsA("GuiObject") then
+		error(`{pathOf(found)} is a {found.ClassName}, not a GUI element to click`, 0)
+	end
+	local layer = found:FindFirstAncestorWhichIsA("LayerCollector")
+	local at: Instance? = found
+	while at and at ~= layer do
+		if at:IsA("GuiObject") and not at.Visible then
+			error(`{pathOf(at)} is not Visible, so a player could not click it`, 0)
+		end
+		at = at.Parent
+	end
+	if not layer or not layer:IsA("ScreenGui") then
+		error(`{pathOf(found)} is not in a ScreenGui; input by path takes screen GUIs`, 0)
+	elseif not layer.Enabled then
+		error(`{pathOf(layer)} is not Enabled, so a player could not click it`, 0)
+	end
+	local inset = if layer.IgnoreGuiInset then Vector2.zero else (game:GetService("GuiService"):GetGuiInset())
+	return found.AbsolutePosition + found.AbsoluteSize / 2 + inset
+end
+
+-- Where input at a position goes: the middle of the GUI at args.path, or x and y in the last render.
+local function target(args): Vector2
+	return if type(args.path) == "string" then guiCenter(args.path) else at(args)
+end
+
 local function character(): (Humanoid, BasePart)
 	local player = Players.LocalPlayer
 	local model = player and player.Character
@@ -1982,14 +2056,18 @@ end
 -- Input in a playtest's client, as if from its keyboard and mouse, through Roblox's virtual input:
 -- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
 -- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
--- (`button` left, right or middle at x, y), move (the mouse to x, y), scroll (`wheel` notches at x,
--- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
+-- (`button` left, right or middle at x, y, or at the GUI element at `path`, bridge 24), move (the
+-- mouse there), scroll (`wheel` notches there), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
 -- W, A, S and D as a player would, steering each frame, so it moves a character the game's own
 -- controls drive: Humanoid:MoveTo is overridden by any controller that sets Move every frame.
 function handlers.input(args)
 	inPlaytest("client")
 	local action = args.action
 	local input = virtual()
+	-- Releasing what is held always goes through.
+	if action ~= "key_up" and action ~= "mouse_up" then
+		drawing()
+	end
 	if action == "walk" then
 		local _, root = character()
 		local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0, 30) else nil
@@ -2040,7 +2118,7 @@ function handlers.input(args)
 		if not button then
 			error("button is left, right or middle", 0)
 		end
-		local position = at(args)
+		local position = target(args)
 		local function send(down: boolean)
 			input:SendMouseButton(position, button, down)
 		end
@@ -2054,13 +2132,13 @@ function handlers.input(args)
 			sendState(button.Name, false, send)
 		end
 	elseif action == "move" then
-		input:SendMousePosition(at(args))
+		input:SendMousePosition(target(args))
 	elseif action == "scroll" then
 		local wheel = if type(args.wheel) == "number" then args.wheel else 0
 		if wheel == 0 then
 			error("scroll needs wheel, notches (negative scrolls down)", 0)
 		end
-		input:SendPointerAction(at(args), { Wheel = wheel })
+		input:SendPointerAction(target(args), { Wheel = wheel })
 	else
 		error("action is key, key_down, key_up, text, click, mouse_down, mouse_up, move, scroll or walk", 0)
 	end

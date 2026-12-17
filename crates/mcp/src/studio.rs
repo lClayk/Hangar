@@ -1246,6 +1246,10 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
         // A file shows where it starts, not on everything inside it.
         let shown = item["file"].as_str().filter(|file| Some(*file) != parent);
         let _ = write!(out, "{}{}", "  ".repeat(depth), line_with(cwd, &name, text(&item["class"]), shown));
+        // A script that will not run, or a GUI a player cannot see (bridge 24).
+        if item["off"] == true {
+            out.push_str(if text(&item["class"]).ends_with("Script") { "  (disabled)" } else { "  (hidden)" });
+        }
         if let Some(count) = item["count"].as_u64() {
             let _ = write!(out, "  x{count}");
             if let Some(named) = item["named"].as_u64() {
@@ -2218,8 +2222,15 @@ fn edited(before: &str, call: &ScriptCall) -> Result<String, String> {
                 }
                 (1, _) | (_, true) => text.replace(old.as_str(), &new),
                 (count, false) => {
+                    let lines: Vec<String> = text
+                        .match_indices(old.as_str())
+                        .take(10)
+                        .map(|(at, _)| (text[..at].matches('\n').count() + 1).to_string())
+                        .collect();
                     return Err(format!(
-                        "old matches {count} places; add surrounding lines so it matches once, or pass all"
+                        "old matches {count} places, starting on lines {}; add surrounding lines so it matches \
+                         once, or pass all",
+                        lines.join(", ")
                     ));
                 }
             }
@@ -2496,7 +2507,8 @@ mod tests {
     #[test]
     fn a_replace_must_match_once_unless_all() {
         let source = "x = 1\nx = 1\n";
-        assert!(edited(source, &replace("x = 1", "y", false)).unwrap_err().starts_with("old matches 2 places"));
+        let twice = edited(source, &replace("x = 1", "y", false)).unwrap_err();
+        assert!(twice.starts_with("old matches 2 places, starting on lines 1, 2;"), "{twice}");
         assert_eq!(edited(source, &replace("x = 1", "y", true)).unwrap(), "y\ny\n");
         assert!(edited(source, &replace("z", "y", false)).unwrap_err().starts_with("old was not found"));
     }
@@ -2506,12 +2518,14 @@ mod tests {
         let result = json!({"roots": [{"name": "ServerScriptService", "class": "ServerScriptService", "children": [
             {"name": "Main", "class": "Script", "file": "/game/src/Main", "children": [
                 {"name": "Util", "class": "ModuleScript", "file": "/game/src/Main"}]},
-            {"name": "Map", "class": "Model", "more": 12},
+            {"name": "Map", "class": "Model", "more": 12, "off": false},
+            {"name": "Old", "class": "Script", "off": true}, {"name": "Shop", "class": "ScreenGui", "off": true},
             {"name": "Door", "class": "Model", "nth": 1}, {"name": "Door", "class": "Part", "nth": 2},
             {"name": "Crate", "class": "Part", "count": 3, "named": 3}]}]});
         assert_eq!(
             tree(Path::new("/game"), &result),
             "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n  \
+             Old [Script]  (disabled)\n  Shop [ScreenGui]  (hidden)\n  \
              Door[1] [Model]\n  Door[2] [Part]\n  Crate [Part]  x3 (Crate[1] to Crate[3])\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
         );

@@ -3267,8 +3267,23 @@ fn kept_open(id: &TargetId, error: &str) -> String {
 fn kill_studio(pid: u32) -> std::io::Result<Option<SystemTime>> {
     let started = studio_process::started(pid);
     studio_process::settle_sign_in(pid);
-    let children: Vec<u32> = procs::children(pid).into_iter().filter(|child| procs::is_studio(*child)).collect();
-    procs::end_studios(pid, &children).map(|()| started)
+    procs::end_studios(pid, &studios_under(pid)).map(|()| started)
+}
+
+/// The Studios under `pid`, at any depth: a playtest's Studios are its children, and a multiplayer
+/// test's clients are children of its server, one level further down.
+fn studios_under(pid: u32) -> Vec<u32> {
+    let mut found: Vec<u32> = Vec::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for child in procs::children(parent) {
+            if child != pid && !found.contains(&child) && procs::is_studio(child) {
+                found.push(child);
+                parents.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// Note a crash at `now`; whether the server should start again, or has crashed too often lately.

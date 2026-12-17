@@ -440,7 +440,8 @@ fn all() -> Vec<(Offered, Value)> {
             Effect::Adds,
             "Keyboard and mouse in a playtest's client; the user's cursor never moves. key: tap \
                 key (hold: how long). key_down, key_up. text: type into the focused TextBox. click, mouse_down, \
-                mouse_up, move and scroll: at x, y, pixels in this client's last render. walk: the character \
+                mouse_up, move and scroll: at x, y, pixels in this client's last render, or at the middle of the \
+                GUI element at path (PlayerGui/Shop/Buy, or Shop/Buy). walk: the character \
                 to [x, y, z], or along direction [x, z] for seconds, as a player walks. Roblox keeps Escape, \
                 and the number keys while its default hotbar is on.",
             &["action"],
@@ -452,6 +453,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "text": {"type": "string"},
                 "x": {"type": "number"},
                 "y": {"type": "number"},
+                "path": {"type": "string", "description": "A GUI element to act on instead of x, y"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "wheel": {"type": "number", "description": "Notches"},
                 "to": {"type": "array", "items": {"type": "number"}},

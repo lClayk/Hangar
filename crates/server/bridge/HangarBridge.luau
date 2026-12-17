@@ -512,10 +512,33 @@ end)()
 -- module's first line wraps the code.
 local function codeLines(message: string): string
 	return (
-		string.gsub(message, "HangarLuau:(%d+):", function(line)
-			return `execute_luau:{(tonumber(line) or 1) - 1}:`
+		string.gsub(message, "HangarLuau:(%d+)", function(line)
+			return `execute_luau:{(tonumber(line) or 1) - 1}`
 		end)
 	)
+end
+
+-- An xpcall handler for agent code: the error, with the stack that led to it when it passed through
+-- more than one function of the agent's code or its modules (`skip` names the runner's frames to
+-- leave out, as the bridge's own).
+local function stackOf(skip: string): (any) -> any
+	return function(problem: any): any
+		local frames = {}
+		for line in string.gmatch(debug.traceback("", 2), "[^\n]+") do
+			if not string.find(line, skip, 1, true) then
+				table.insert(frames, line)
+			end
+		end
+		return { message = tostring(problem), stack = if #frames > 1 then table.concat(frames, "\n") else nil }
+	end
+end
+
+-- An error from `stackOf`, as the agent reads it: the message, then its stack.
+local function failure(caught: any): string
+	if type(caught) ~= "table" then
+		return tostring(caught)
+	end
+	return if caught.stack then `{caught.message}\nStack:\n{caught.stack}` else tostring(caught.message)
 end
 
 -- The newest line of the Output now, to tell later lines from it (see compileFailed).
@@ -620,8 +643,13 @@ run.OnInvoke = function(module)
 		return { ok = false, error = tostring(chunk), compile = true }
 	end
 	local output = {}
-	local function capture(prefix)
+	local returned = false
+	local function capture(prefix, after)
 		return function(...)
+			if returned then
+				after(...)
+				return
+			end
 			local parts = {}
 			for index = 1, select("#", ...) do
 				parts[index] = tostring((select(index, ...)))
@@ -629,7 +657,18 @@ run.OnInvoke = function(module)
 			table.insert(output, prefix .. table.concat(parts, " "))
 		end
 	end
-	local results = table.pack(pcall(chunk, capture(""), capture("warning: ")))
+	local function stacked(problem)
+		local frames = {}
+		for line in string.gmatch(debug.traceback("", 2), "[^\n]+") do
+			if not string.find(line, "HangarGameLuau", 1, true) then
+				table.insert(frames, line)
+			end
+		end
+		local message = tostring(problem)
+		return if #frames > 1 then message .. "\nStack:\n" .. table.concat(frames, "\n") else message
+	end
+	local results = table.pack(xpcall(chunk, stacked, capture("", print), capture("warning: ", warn)))
+	returned = true
 	if not results[1] then
 		return { ok = false, error = tostring(results[2]), output = output }
 	end
@@ -754,8 +793,15 @@ local function luau(args)
 	end
 	local chunk = compile(args.code)
 	local output = {}
-	local function capture(prefix: string)
+	-- Once the call returned, what a thread it started prints goes to Studio's Output, where
+	-- studio_output reads it, instead of a reply that has gone.
+	local returned = false
+	local function capture(prefix: string, after: (...any) -> ())
 		return function(...)
+			if returned then
+				after(...)
+				return
+			end
 			local parts = {}
 			for index = 1, select("#", ...) do
 				parts[index] = tostring((select(index, ...)))
@@ -763,7 +809,7 @@ local function luau(args)
 			table.insert(output, prefix .. table.concat(parts, " "))
 		end
 	end
-	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
+	local env = setmetatable({ print = capture("", print), warn = capture("warning: ", warn) }, { __index = getfenv() })
 	if RunService:IsEdit() then
 		-- Its Luau may repaint Terrain, which records no undo step: closing compares Terrain with
 		-- how it was as the place opened, or counts it changed if that is not known yet.
@@ -772,19 +818,20 @@ local function luau(args)
 	end
 	setfenv(chunk, env :: any)
 	local since = lastLogged()
-	local results = table.pack(pcall(chunk))
+	local results = table.pack(xpcall(chunk, stackOf("HangarBridge")))
+	returned = true
 	luauStep()
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
-		error(withModuleError(codeLines(tostring(results[2])), since) .. printed, 0)
+		error(withModuleError(codeLines(failure(results[2])), since) .. printed, 0)
 	end
-	local returned = {}
+	local values = {}
 	for index = 2, results.n do
-		returned[index - 1] = encodable(results[index])
+		values[index - 1] = encodable(results[index])
 	end
 	-- Its edits to synced instances reach Hangar first, so Hangar can say which files they wrote.
 	Sync.flushNow()
-	return { success = true, returnValue = if results.n <= 2 then returned[1] else returned, output = output }
+	return { success = true, returnValue = if results.n <= 2 then values[1] else values, output = output }
 end
 
 -- This bridge's id for Hangar, picked when it loads, and the last sync revision it applied since
