@@ -903,7 +903,15 @@ fn a_studio_with_the_widget_holds_sync_until_a_side_is_picked() {
     let started = Instant::now();
     let answer = server.poll_bridge(1, diverged_hydrate(&server, &lane, STATE_BRIDGE), None);
     assert!(started.elapsed() < Duration::from_secs(1), "the widget hears at once, not after a held poll");
-    assert_eq!(answer["pending"], json!({ "differs": 1, "filesOnly": 0, "studioOnly": 1 }));
+    let pending = &answer["pending"];
+    let counts = (&pending["differs"], &pending["filesOnly"], &pending["studioOnly"]);
+    assert_eq!(counts, (&json!(1), &json!(0), &json!(1)));
+    // And which they are, by kind and path (bridge 24).
+    let examples = pending["examples"].as_array().unwrap();
+    let mut kinds: Vec<&str> = examples.iter().filter_map(|e| e["kind"].as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["differs", "studioOnly"]);
+    assert!(examples.iter().all(|e| e["instance"].is_string()), "{examples:?}");
     assert_eq!((answer["host"].as_str(), answer["project"].as_str()), (Some("test"), Some("Lobby/a1")));
 
     // No file change, no Studio edit, and the barrier says why at once.
@@ -1414,6 +1422,10 @@ fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
     // The lane's Studio opened a place file Hangar built (PlaceId 0): it still syncs.
     server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
     assert_eq!(server.writeback_for(1), Some(true));
+    // A Studio on a place servePlaceIds lists connects on its own; others wait for Connect.
+    assert!(server.connects(111));
+    assert!(!server.connects(123456), "blocked");
+    assert!(!server.connects(222) && !server.connects(0));
 
     let place = TargetId::place("Lobby");
     host.places.lock().unwrap().push((123456, None, place.clone()));

@@ -1011,6 +1011,29 @@ pub struct PlaytestStatus {
     pub unverified: Option<String>,
 }
 
+/// Collects the answer to a Studio command whose caller stopped waiting while Studio ran it: the
+/// error that said so names it ("command 12"). The host waits up to `seconds` (45 by default) for
+/// it, and answers {"action", "tool", "result"}: "luau" with a `LuauResult`, or "tool" with that
+/// Studio tool's result.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LateCommand {
+    pub command: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u64>,
+}
+
+impl LateCommand {
+    /// How long the host waits for Studio's answer.
+    pub fn limit(&self) -> Duration {
+        Duration::from_secs(self.seconds.unwrap_or(45).clamp(1, 300))
+    }
+
+    /// How long a client waits: the host's limit and a little more for the reply.
+    fn wait(&self) -> Duration {
+        self.limit() + Duration::from_secs(15)
+    }
+}
+
 /// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`, the
 /// newest unless `oldest`, and only those at least as severe as `level` and holding `contains`
 /// (ignoring case) when given. Warnings and errors stay longer than other lines, so a chatty game
@@ -1804,6 +1827,8 @@ calls! {
     RunLuau => run_luau -> LuauResult, 90, RunLuau::wait;
     /// Generating a model can take Roblox two minutes, after the host's sync barrier (10 s).
     StudioCall => studio -> StudioReply, 200;
+    /// Its own limit decides (`LateCommand::wait`).
+    LateCommand => late -> Value, 60, LateCommand::wait;
     /// Starting one can take the host 100 s: its barrier, the command and the server reporting.
     Playtest => playtest -> PlaytestStatus, 120;
     ReadOutput => output -> Output, 15;

@@ -125,7 +125,8 @@ true }` (`Host::connects_studios`). The app answers true for every Studio, so ag
 user's Studio of a place whether or not it syncs: the Studio belongs to the place whose place ID it
 reports (a place file by its file name), and that place's sync decides whether it gets `hydrate`
 and patches. Connecting never starts a sync. `hangar-sync serve` and Hangar MCP's own host answer
-false; there a Studio connects from the widget. While nothing answers, the bridge asks again after
+true only for a Studio on a place a served project lists in `servePlaceIds` (and does not block), as
+Argon connects to its project's places; every other Studio connects from the widget. While nothing answers, the bridge asks again after
 5 s, then 10 s apart, and a connected bridge's polls back off the same way while Hangar is closed.
 A connected bridge polls `/bridge/<id>` again as soon as each poll is answered. Hangar holds a poll
 until it has a command or a patch for that Studio, or 50 s (5 s for a bridge older than its own
@@ -564,7 +565,8 @@ applied). `POST /disconnect/<bridgeId>` (Disconnect) forgets the bridge at once;
 
 After a hydrate that found Studio and the files apart, a bridge 7 Studio waits for the user instead
 of syncing (`Applied::choosing`): the answer carries `"pending": { "differs": 1, "filesOnly": 0,
-"studioOnly": 2 }`, the widget shows the counts with Use files and Keep Studio, and until one is
+"studioOnly": 2, "examples": [...] }` (from bridge 24 the first 6 divergences, each `kind`, `instance`
+and `detail`), the widget shows the counts and those with Use files and Keep Studio, and until one is
 picked no patch is sent, no edit is written back, and the barrier fails at once naming the choice.
 Either button posts `POST /resolve/<bridgeId>` with `{ "keep": "files" | "studio" }`, which resolves
 every divergence of that Studio (as `Server::resolve`) and answers `{ "ok", "message" }` once
@@ -602,8 +604,8 @@ plugin ...".
   (`settings().Studio.Theme`, repainted on `ThemeChanged`): a status dot (green synced or tools
   only, amber connecting, syncing, a lost host or a choice, red a failed patch or a bad port, gray
   not connected), the project, what the connection is doing, and the host, port and revision. The
-  first-connect choice names its counts ("2 changed · 1 only in Studio") above Use files and Keep
-  Studio. Hover and press shade buttons; nothing animates.
+  first-connect choice names its counts ("2 changed · 1 only in Studio") and the first few
+  differences ("Changed: Workspace/Door, Color") above Use files and Keep Studio. Hover and press shade buttons; nothing animates.
 - `batch` (`{ "ops": [{ "action": "set", ... }] }`) runs `set`, `create`, `delete`, `clone`, `move`
   and `insert` in order in one ChangeHistory recording; a later op can name what an earlier one
   made. When an op fails the recording is cancelled, so nothing changed, and the error names the op.

@@ -431,7 +431,7 @@ fn route(engine: &Arc<Server>, port: u16, request: &Request, stream: &TcpStream)
                 Serves { context: Context::Server, place_id } => {
                     engine.studios().iter().any(|studio| studio.place_id == place_id)
                 }
-                _ => engine.host().connects_studios(),
+                Serves { place_id, .. } => engine.connects(place_id),
             };
             (200, json!({ "serves": serves }))
         }

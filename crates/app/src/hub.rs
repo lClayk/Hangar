@@ -17,11 +17,11 @@ use std::time::{Duration, Instant, SystemTime};
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
     Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, ListPlaces, ListSkills, ListStudios,
-    LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync, Playtest,
-    PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange,
-    Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply, SyncCall,
-    SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
+    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, LateCommand, ListPlaces, ListSkills,
+    ListStudios, LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync,
+    Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask,
+    SettingsChange, Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply,
+    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -3245,6 +3245,11 @@ impl Handler for Hub {
         Ok(StudioReply { result, wrote, unverified: self.unverified(&lane.target, call.context) })
     }
 
+    fn late(&self, session: SessionId, call: LateCommand) -> Result<Value, ControlError> {
+        let lane = self.lane_of(session)?;
+        lane.run(|target| self.engine.late(target, call.command, call.limit())).map_err(ControlError::bad)
+    }
+
     fn used_tool(&self, session: SessionId, call: UsedTool) -> Result<(), ControlError> {
         self.refresh_diff_soon(session);
         self.record(session, EventKind::StudioTool { tool: call.tool, change: None });
@@ -5825,6 +5830,19 @@ fn execute(
         }
         CloudCall::CreateProduct { fields } | CloudCall::CreatePass { fields } => {
             let kind = if matches!(call, CloudCall::CreateProduct { .. }) { ItemKind::Product } else { ItemKind::Pass };
+            // Roblox deletes neither, so a second of the same name would stay for good. A key that may
+            // create but not list skips the check.
+            if let Some(name) = &fields.name
+                && let Ok(Some(same)) = cloud.item_named(&secret, universe, kind, name)
+            {
+                let what = if kind == ItemKind::Product { "developer product" } else { "game pass" };
+                return Err(format!(
+                    "This experience already has a {what} named {} (ID {}). Roblox can't delete one, so give this \
+                     one another name, or edit that one.",
+                    same.name, same.id
+                )
+                .into());
+            }
             let icon = icon(fields)?;
             let created = cloud.create_item(&secret, universe, kind, &item_update(fields, &icon)).map_err(fail)?;
             Ok(item_json(&created))

@@ -54,6 +54,8 @@ local SERVICES = {
 	"LocalizationService",
 }
 local MAX_NODES, MAX_RESULTS, MAX_LINES = 1000, 200, 5
+-- The most scripts a search for source lists with `files` (bridge 24), each a path and a count.
+local MAX_FILES = 1000
 -- Seconds a search works before it yields a frame.
 local SEARCH_SLICE = 0.008
 -- Children named in an error about a path that does not exist.
@@ -668,6 +670,29 @@ local function grouped(children: { Instance }): { { first: Instance, count: numb
 	return groups
 end
 
+-- A script's source: what its editor holds, else its Source.
+local function sourceOf(instance: Instance): string
+	if not instance:IsA("LuaSourceContainer") then
+		error(`{pathOf(instance)} is a {instance.ClassName}, not a script`, 0)
+	end
+	local ok, text = pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, instance)
+	if ok and type(text) == "string" then
+		return text
+	end
+	return (instance :: any).Source
+end
+
+-- Whether `instance` is switched off where it matters to a player: a script not Enabled, a GUI
+-- element not Visible, a ScreenGui (or other layer) not Enabled.
+local function switchedOff(instance: Instance): boolean
+	if instance:IsA("BaseScript") or instance:IsA("LayerCollector") then
+		return not (instance :: any).Enabled
+	elseif instance:IsA("GuiObject") then
+		return not instance.Visible
+	end
+	return false
+end
+
 -- The tree under `path` (the main services without one), `depth` levels down, at most `limit`
 -- nodes. A node whose children are not shown counts them in `more`. Siblings of the same name and
 -- class show once with their `count`, not opened. Where siblings of other classes share a name, each
@@ -680,6 +705,7 @@ function handlers.tree(args)
 		local entry = brief(instance)
 		entry.path = nil
 		entry.name = escaped(instance.Name)
+		entry.off = if switchedOff(instance) then true else nil
 		local children = instance:GetChildren()
 		if level >= depth or budget <= 0 then
 			entry.more = if #children > 0 then #children else nil
@@ -761,20 +787,41 @@ local function knownClass(name: string): boolean
 	return has(name) or not has("Part")
 end
 
+-- Whether a property's value is `wanted` (bridge 24): text holds it (any case), anything else
+-- reads as `wanted` does in the form inspect shows (any case, so "plastic" finds Plastic).
+local function valueIs(value: any, wanted: any): boolean
+	if wanted == nil then
+		return true
+	elseif type(value) == "string" and type(wanted) == "string" then
+		return string.find(string.lower(value), string.lower(wanted), 1, true) ~= nil
+	elseif type(value) == "number" and type(wanted) == "number" then
+		return math.abs(value - wanted) < 1e-6
+	end
+	local wantedText = if type(wanted) == "string" then wanted else encodedText(wanted)
+	return string.lower(encodedText(value)) == string.lower(wantedText)
+end
+
 -- Instances under `under` (the main services without it) whose name contains `name` (any case),
--- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, and, for
--- scripts, whose Source has a line matching `source` (see patternOf: plain text unless `match`
--- says otherwise); with `source`, the matching lines. At most `limit`; `total` counts them all.
+-- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, have the
+-- `property` (with `value`, see valueIs; bridge 24) and, for scripts, whose Source has a line
+-- matching `source` (see patternOf: plain text unless `match` says otherwise); with `source`, the
+-- matching lines, or with `files` only how many (up to MAX_FILES scripts). At most `limit`;
+-- `total` counts them all.
 function handlers.search(args)
 	local name = if type(args.name) == "string" then string.lower(args.name) else nil
 	local class = if type(args.class) == "string" then args.class else nil
 	local tag = if type(args.tag) == "string" and args.tag ~= "" then args.tag else nil
 	local attribute = if type(args.attribute) == "string" and args.attribute ~= "" then args.attribute else nil
+	local property = if type(args.property) == "string" and args.property ~= "" then args.property else nil
 	local source = if type(args.source) == "string" and args.source ~= "" then patternOf(args.source, args.match) else nil
-	if not name and not class and not tag and not attribute and not source then
-		error("search needs name, class, tag, attribute or source", 0)
+	if not name and not class and not tag and not attribute and not property and not source then
+		error("search needs name, class, tag, attribute, property or source", 0)
 	end
-	local limit = bounded(args.limit, 50, MAX_RESULTS)
+	if args.value ~= nil and not property then
+		error("value goes with property: the property whose value to match", 0)
+	end
+	local files = source ~= nil and args.files == true
+	local limit = if files then bounded(args.limit, MAX_FILES, MAX_FILES) else bounded(args.limit, 50, MAX_RESULTS)
 	local around = if type(args.around) == "number" then math.clamp(math.floor(args.around), 0, 10) else 0
 	local found, total = {}, 0
 	local function visit(instance: Instance)
@@ -787,12 +834,21 @@ function handlers.search(args)
 		if (tag and not instance:HasTag(tag)) or (attribute and instance:GetAttribute(attribute) == nil) then
 			return
 		end
+		local shown = nil
+		if property then
+			local ok, value = read(instance, property)
+			if not ok or not valueIs(value, args.value) then
+				return
+			end
+			shown = string.sub(encodedText(value), 1, 200)
+		end
 		local lines = nil
 		if source then
 			if not instance:IsA("LuaSourceContainer") then
 				return
 			end
-			local ok, text = read(instance, "Source")
+			-- What its editor holds, as script read gives it.
+			local ok, text = pcall(sourceOf, instance)
 			-- A quick look at the whole text first; a pattern's anchors only mean something per line.
 			if not ok or type(text) ~= "string" or (args.match ~= "pattern" and not string.find(text, source)) then
 				return
@@ -802,7 +858,7 @@ function handlers.search(args)
 				table.insert(all, line)
 				if string.find(line, source) then
 					hits += 1
-					if #matched < MAX_LINES then
+					if #matched < MAX_LINES and not files then
 						table.insert(matched, #all)
 					end
 				end
@@ -829,6 +885,7 @@ function handlers.search(args)
 			if lines then
 				entry.lines, entry.hits = lines.shown, lines.hits
 			end
+			entry.value = shown
 			table.insert(found, entry)
 		end
 	end
@@ -991,19 +1048,18 @@ function handlers.inspect(args)
 	return result
 end
 
--- A script's source: what its editor holds, else its Source.
-local function sourceOf(instance: Instance): string
-	if not instance:IsA("LuaSourceContainer") then
-		error(`{pathOf(instance)} is a {instance.ClassName}, not a script`, 0)
-	end
-	local ok, text = pcall(ScriptEditorService.GetEditorSource, ScriptEditorService, instance)
-	if ok and type(text) == "string" then
-		return text
-	end
-	return (instance :: any).Source
-end
-
 function handlers.source(args)
+	-- Several at once (bridge 24), as a find and replace reads every script it changes.
+	if type(args.paths) == "table" then
+		local scripts = {}
+		for _, path in args.paths do
+			local instance = resolve(path)
+			local entry = brief(instance)
+			entry.source = sourceOf(instance)
+			table.insert(scripts, entry)
+		end
+		return { scripts = scripts }
+	end
 	local instance = resolve(args.path)
 	local result = brief(instance)
 	result.source = sourceOf(instance)
@@ -1469,15 +1525,22 @@ function handlers.preview(args)
 		return entry
 	end
 	local roots = {}
+	-- How many of each class, over every instance, not only those the tree shows (bridge 24).
+	local classes = {}
 	for _, object in objects do
-		total += #object:GetDescendants() + 1
+		local all = object:GetDescendants()
+		table.insert(all, object)
+		total += #all
+		for _, each in all do
+			classes[each.ClassName] = (classes[each.ClassName] or 0) + 1
+		end
 		table.insert(roots, node(object, 0))
 	end
 	local scripts = scriptList(scriptsIn(objects))
 	for _, object in objects do
 		object:Destroy()
 	end
-	return { roots = roots, total = total, scripts = scripts }
+	return { roots = roots, total = total, scripts = scripts, classes = classes }
 end
 
 -- Insert a Creator Store asset under `parent` (Workspace by default). Its scripts are taken out
@@ -1962,6 +2025,67 @@ local function at(args): Vector2
 	return Vector2.new(args.x * scale, args.y * scale)
 end
 
+-- Wait up to a second for this client to draw a frame: a client that is not drawing (its Studio
+-- hidden after a playtest, or minimized) takes virtual input without doing anything with it.
+local function drawing()
+	local drawn = false
+	local connection = RunService.RenderStepped:Connect(function()
+		drawn = true
+	end)
+	local started = os.clock()
+	while not drawn and os.clock() - started < 1 do
+		task.wait()
+	end
+	connection:Disconnect()
+	if not drawn then
+		error(
+			"This client is not drawing frames (its Studio is hidden or minimized), so input would do nothing. "
+				.. "Show the Studio (lane open with hidden false), then try again.",
+			0
+		)
+	end
+end
+
+-- The middle of the GuiObject at `path`, in the pixels VirtualInput takes: a path in the client's
+-- PlayerGui, given in full or from PlayerGui ("Shop/Buy"); one in StarterGui means the player's copy.
+-- Fails when it, an ancestor or its ScreenGui is not showing.
+local function guiCenter(path: string): Vector2
+	local playerGui = (Players.LocalPlayer :: Player):FindFirstChildOfClass("PlayerGui")
+	local ok, found = pcall(resolve, path)
+	if (not ok or not found:IsDescendantOf(playerGui :: any)) and playerGui then
+		-- From PlayerGui, or the same names under StarterGui.
+		local relative = if ok and found:IsDescendantOf(game:GetService("StarterGui"))
+			then string.sub(pathOf(found), #"StarterGui/" + 1)
+			else path
+		ok, found = pcall(resolve, `{pathOf(playerGui)}/{relative}`)
+	end
+	if not ok then
+		error(`{found} (path names a GUI in this player's PlayerGui)`, 0)
+	elseif not found:IsA("GuiObject") then
+		error(`{pathOf(found)} is a {found.ClassName}, not a GUI element to click`, 0)
+	end
+	local layer = found:FindFirstAncestorWhichIsA("LayerCollector")
+	local at: Instance? = found
+	while at and at ~= layer do
+		if at:IsA("GuiObject") and not at.Visible then
+			error(`{pathOf(at)} is not Visible, so a player could not click it`, 0)
+		end
+		at = at.Parent
+	end
+	if not layer or not layer:IsA("ScreenGui") then
+		error(`{pathOf(found)} is not in a ScreenGui; input by path takes screen GUIs`, 0)
+	elseif not layer.Enabled then
+		error(`{pathOf(layer)} is not Enabled, so a player could not click it`, 0)
+	end
+	local inset = if layer.IgnoreGuiInset then Vector2.zero else (game:GetService("GuiService"):GetGuiInset())
+	return found.AbsolutePosition + found.AbsoluteSize / 2 + inset
+end
+
+-- Where input at a position goes: the middle of the GUI at args.path, or x and y in the last render.
+local function target(args): Vector2
+	return if type(args.path) == "string" then guiCenter(args.path) else at(args)
+end
+
 local function character(): (Humanoid, BasePart)
 	local player = Players.LocalPlayer
 	local model = player and player.Character
@@ -1982,14 +2106,18 @@ end
 -- Input in a playtest's client, as if from its keyboard and mouse, through Roblox's virtual input:
 -- the user's own cursor never moves. `action`: key (tap `key`, held `hold` seconds, 0.1 by
 -- default), key_down, key_up, text (typed into the focused TextBox), click, mouse_down, mouse_up
--- (`button` left, right or middle at x, y), move (the mouse to x, y), scroll (`wheel` notches at x,
--- y), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
+-- (`button` left, right or middle at x, y, or at the GUI element at `path`, bridge 24), move (the
+-- mouse there), scroll (`wheel` notches there), walk (the character to `to` [x, y, z], or along `direction` [x, z] for `seconds`). walk holds
 -- W, A, S and D as a player would, steering each frame, so it moves a character the game's own
 -- controls drive: Humanoid:MoveTo is overridden by any controller that sets Move every frame.
 function handlers.input(args)
 	inPlaytest("client")
 	local action = args.action
 	local input = virtual()
+	-- Releasing what is held always goes through.
+	if action ~= "key_up" and action ~= "mouse_up" then
+		drawing()
+	end
 	if action == "walk" then
 		local _, root = character()
 		local seconds = if type(args.seconds) == "number" then math.clamp(args.seconds, 0, 30) else nil
@@ -2040,7 +2168,7 @@ function handlers.input(args)
 		if not button then
 			error("button is left, right or middle", 0)
 		end
-		local position = at(args)
+		local position = target(args)
 		local function send(down: boolean)
 			input:SendMouseButton(position, button, down)
 		end
@@ -2054,13 +2182,13 @@ function handlers.input(args)
 			sendState(button.Name, false, send)
 		end
 	elseif action == "move" then
-		input:SendMousePosition(at(args))
+		input:SendMousePosition(target(args))
 	elseif action == "scroll" then
 		local wheel = if type(args.wheel) == "number" then args.wheel else 0
 		if wheel == 0 then
 			error("scroll needs wheel, notches (negative scrolls down)", 0)
 		end
-		input:SendPointerAction(at(args), { Wheel = wheel })
+		input:SendPointerAction(target(args), { Wheel = wheel })
 	else
 		error("action is key, key_down, key_up, text, click, mouse_down, mouse_up, move, scroll or walk", 0)
 	end
@@ -2221,7 +2349,13 @@ local function deviceState(list: boolean?): { [string]: any }
 	local id = tostring(service:GetDeviceAsync())
 	local state: { [string]: any } = { device = id }
 	if id ~= "default" then
-		for key, read in { resolution = "GetResolutionAsync", orientation = "GetOrientationAsync" } do
+		-- Pixel density from bridge 24.
+		local reads = {
+			resolution = "GetResolutionAsync",
+			orientation = "GetOrientationAsync",
+			density = "GetPixelDensityAsync",
+		}
+		for key, read in reads do
 			local ok, value = pcall(function()
 				return service[read](service)
 			end)
@@ -2230,6 +2364,14 @@ local function deviceState(list: boolean?): { [string]: any }
 			elseif ok then
 				state[key] = encode(value)
 			end
+		end
+		-- What the device is (bridge 24): its name and form, as the simulator lists them.
+		local ok, info = pcall(function()
+			return service:GetDeviceInfoAsync(id)
+		end)
+		if ok and type(info) == "table" then
+			state.name = if type(info.Name) == "string" then info.Name else nil
+			state.form = if typeof(info.DeviceForm) == "EnumItem" then info.DeviceForm.Name else nil
 		end
 	end
 	if list then

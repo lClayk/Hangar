@@ -188,6 +188,18 @@ fn products_and_passes_share_one_shape() {
 }
 
 #[test]
+fn a_name_is_looked_for_on_every_page() {
+    let first = json!({ "developerProducts": [{ "productId": 1, "name": "Coins" }], "nextPageToken": "p2" });
+    let second = json!({ "developerProducts": [{ "productId": 2, "name": "Gems" }] });
+    let (client, seen) = serve(vec![(200, vec![], first.to_string()), (200, vec![], second.to_string())]);
+    let key = ApiKey::new(FAKE_KEY);
+
+    let found = client.item_named(&key, 123456, ItemKind::Product, "gems").unwrap();
+    assert_eq!(found.map(|item| item.id), Some(2));
+    assert!(seen.iter().nth(1).unwrap().url.ends_with("&pageToken=p2"));
+}
+
+#[test]
 fn settings_patches_name_cleared_fields_in_the_mask() {
     let (client, seen) = serve(vec![
         (200, vec![], json!({ "voiceChatEnabled": true }).to_string()),

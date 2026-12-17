@@ -29,7 +29,7 @@ use crate::bridge::{
     self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Removed, Reported, RojoLink, Selection,
     SyncTool,
 };
-use crate::link::{Held, Link};
+use crate::link::{Held, KEPT, Late, Link};
 use crate::noise;
 use crate::sourcemap::WatchedTree;
 
@@ -140,8 +140,11 @@ const CAPTURE_BRIDGE: u32 = 21;
 /// selection (`mode`) and generates custom parts (`groups`); an older one ignores each.
 const ANGLE_BRIDGE: u32 = 23;
 /// The first bridge whose MicroProfiler records across calls (`record`), for up to 30 s, and
-/// describes the slowest frames.
+/// describes the slowest frames, and whose input acts on a GUI element by `path`.
 const SPIKES_BRIDGE: u32 = 24;
+/// How many of a Studio's differences from the files its widget lists beside the first-connect
+/// choice, after their counts.
+const PENDING_EXAMPLES: usize = 6;
 /// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
 /// (`seconds`); an older one would call the tool unknown and take one image.
 pub const PROFILER_BRIDGE: u32 = 21;
@@ -1232,6 +1235,17 @@ impl Server {
         self.bump();
     }
 
+    /// Whether an Edit Studio open on `place_id` connects here on its own as it loads: every one
+    /// where the host connects them all (the app), else one whose place a target's project lists in
+    /// `servePlaceIds` and does not block, as Argon connects Studios to its project's places. Its
+    /// first sync still waits on the first-connect choice when Studio and the files differ.
+    pub(crate) fn connects(&self, place_id: u64) -> bool {
+        let listed = |rules: &hangar_sync::PlaceRules| {
+            rules.serve.as_ref().is_some_and(|ids| ids.contains(&place_id)) && rules.refusal(place_id).is_none()
+        };
+        self.host().connects_studios() || (place_id != 0 && self.lock().targets.values().any(|t| listed(&t.places)))
+    }
+
     pub(crate) fn host(&self) -> &dyn Host {
         &*self.host
     }
@@ -1797,9 +1811,16 @@ impl Server {
             let takes = target.hangar.is_some() && b.takes_sync(target);
             let revision = takes.then_some((target.revision, b.sync.at));
             let count = |kind: DivergenceKind| b.diverged.iter().filter(|d| d.kind == kind).count();
+            // The first few, so the widget shows what the choice changes (bridge 24).
+            let examples: Vec<Value> = b
+                .diverged
+                .iter()
+                .take(PENDING_EXAMPLES)
+                .map(|d| json!({ "kind": d.kind, "instance": d.instance, "detail": d.detail }))
+                .collect();
             let pending = b.sync.choosing.then(|| {
                 json!({ "differs": count(DivergenceKind::Differs), "filesOnly": count(DivergenceKind::FilesOnly),
-                    "studioOnly": count(DivergenceKind::StudioOnly) })
+                    "studioOnly": count(DivergenceKind::StudioOnly), "examples": examples })
             });
             (id, revision, pending)
         };
@@ -2462,6 +2483,42 @@ impl Server {
         Ok((note(reply), wrote))
     }
 
+    /// The answer to a command whose caller stopped waiting while Studio ran it (see `Link::collect`),
+    /// once Studio gives it within `wait`: {"action", "tool", "result"}, the result as `run_luau`
+    /// (a `LuauResult`) or `studio` answer it, without what two-way sync wrote for it.
+    pub fn late(&self, id: &TargetId, command: u64, wait: Duration) -> Result<Value, String> {
+        let (ran, result) = match self.link.collect(command, wait) {
+            Some(Late::Answered(ran, result)) => (ran, result),
+            Some(Late::Running) => {
+                return Err(format!(
+                    "Studio has not answered command {command} yet. Call wait with command {command} again to keep \
+                     waiting."
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "Hangar keeps no answer for command {command}: it was collected already, or its caller stopped \
+                     waiting more than {} minutes ago.",
+                    KEPT.as_secs() / 60
+                ));
+            }
+        };
+        let (mut result, mut uploads) = result?;
+        // A large result was posted (see `run_for_upload`).
+        if let Some(upload) = uploads.pop() {
+            result = upload;
+        }
+        let result = match ran.action.as_str() {
+            "luau" => json!(crate::luau_result(Ok(result))),
+            _ => {
+                let sync = self.lock().targets.get(id).and_then(|t| t.hangar.clone());
+                files_for_ids(&mut result, sync.as_ref().map(|sync| sync.tree()).as_deref());
+                result
+            }
+        };
+        Ok(json!({ "action": ran.action, "tool": ran.args.get("tool"), "result": result }))
+    }
+
     /// The bridge Luau and Studio tools run on: the target's Edit Studio, once every file change has
     /// synced, or the server of the playtest running in it, which passes a client's on. Fails at
     /// once when that bridge is older than `version`, which `what` needs. In Edit mode a change
@@ -2601,7 +2658,8 @@ impl Server {
         stopped.then_some(()).ok_or_else(|| {
             format!(
                 "{id}'s Studio was told to stop its playtest but is not back in Edit mode after {} seconds. It may \
-                 still be ending: playtest status shows when it is over.",
+                 still be ending: playtest status shows when it is over. A game:BindToClose handler that yields \
+                 holds a playtest open until it returns.",
                 STOP_TIMEOUT.as_secs()
             )
         })
@@ -3798,6 +3856,11 @@ fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     } else if (tool == "selection" && args.contains_key("mode")) || (tool == "generate" && args.contains_key("groups"))
     {
         return ANGLE_BRIDGE;
+    } else if (tool == "input" && args.contains_key("path"))
+        || (tool == "search" && (args.contains_key("property") || args.contains_key("files")))
+        || (tool == "source" && args.contains_key("paths"))
+    {
+        return SPIKES_BRIDGE;
     }
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
     let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);

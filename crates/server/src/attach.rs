@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hangar_control::{
-    ControlError, Handler, HostKind, LuauContext, LuauResult, Output, Playtest as PlaytestCall, PlaytestStatus,
-    ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, StudioCall, StudioReply, SyncCall,
-    SyncMode, SyncReply, TargetSync,
+    ControlError, Handler, HostKind, LateCommand, LuauContext, LuauResult, Output, Playtest as PlaytestCall,
+    PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, StudioCall, StudioReply,
+    SyncCall, SyncMode, SyncReply, TargetSync,
 };
 use hangar_core::{Level, StudioWrite, SyncState};
 use serde_json::Value;
@@ -127,6 +127,11 @@ impl Handler for Attach {
             .studio(&self.target, call.tool.name(), call.args, context(call.context))
             .map_err(ControlError::bad)?;
         Ok(StudioReply { result, wrote, unverified: None })
+    }
+
+    fn late(&self, session: SessionId, call: LateCommand) -> Result<Value, ControlError> {
+        self.cwd(session)?;
+        self.server.late(&self.target, call.command, call.limit()).map_err(ControlError::bad)
     }
 
     fn playtest(&self, session: SessionId, call: PlaytestCall) -> Result<PlaytestStatus, ControlError> {

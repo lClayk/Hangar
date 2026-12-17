@@ -512,10 +512,33 @@ end)()
 -- module's first line wraps the code.
 local function codeLines(message: string): string
 	return (
-		string.gsub(message, "HangarLuau:(%d+):", function(line)
-			return `execute_luau:{(tonumber(line) or 1) - 1}:`
+		string.gsub(message, "HangarLuau:(%d+)", function(line)
+			return `execute_luau:{(tonumber(line) or 1) - 1}`
 		end)
 	)
+end
+
+-- An xpcall handler for agent code: the error, with the stack that led to it when it passed through
+-- more than one function of the agent's code or its modules (`skip` names the runner's frames to
+-- leave out, as the bridge's own).
+local function stackOf(skip: string): (any) -> any
+	return function(problem: any): any
+		local frames = {}
+		for line in string.gmatch(debug.traceback("", 2), "[^\n]+") do
+			if not string.find(line, skip, 1, true) then
+				table.insert(frames, line)
+			end
+		end
+		return { message = tostring(problem), stack = if #frames > 1 then table.concat(frames, "\n") else nil }
+	end
+end
+
+-- An error from `stackOf`, as the agent reads it: the message, then its stack.
+local function failure(caught: any): string
+	if type(caught) ~= "table" then
+		return tostring(caught)
+	end
+	return if caught.stack then `{caught.message}\nStack:\n{caught.stack}` else tostring(caught.message)
 end
 
 -- The newest line of the Output now, to tell later lines from it (see compileFailed).
@@ -620,8 +643,13 @@ run.OnInvoke = function(module)
 		return { ok = false, error = tostring(chunk), compile = true }
 	end
 	local output = {}
-	local function capture(prefix)
+	local returned = false
+	local function capture(prefix, after)
 		return function(...)
+			if returned then
+				after(...)
+				return
+			end
 			local parts = {}
 			for index = 1, select("#", ...) do
 				parts[index] = tostring((select(index, ...)))
@@ -629,7 +657,18 @@ run.OnInvoke = function(module)
 			table.insert(output, prefix .. table.concat(parts, " "))
 		end
 	end
-	local results = table.pack(pcall(chunk, capture(""), capture("warning: ")))
+	local function stacked(problem)
+		local frames = {}
+		for line in string.gmatch(debug.traceback("", 2), "[^\n]+") do
+			if not string.find(line, "HangarGameLuau", 1, true) then
+				table.insert(frames, line)
+			end
+		end
+		local message = tostring(problem)
+		return if #frames > 1 then message .. "\nStack:\n" .. table.concat(frames, "\n") else message
+	end
+	local results = table.pack(xpcall(chunk, stacked, capture("", print), capture("warning: ", warn)))
+	returned = true
 	if not results[1] then
 		return { ok = false, error = tostring(results[2]), output = output }
 	end
@@ -754,8 +793,15 @@ local function luau(args)
 	end
 	local chunk = compile(args.code)
 	local output = {}
-	local function capture(prefix: string)
+	-- Once the call returned, what a thread it started prints goes to Studio's Output, where
+	-- studio_output reads it, instead of a reply that has gone.
+	local returned = false
+	local function capture(prefix: string, after: (...any) -> ())
 		return function(...)
+			if returned then
+				after(...)
+				return
+			end
 			local parts = {}
 			for index = 1, select("#", ...) do
 				parts[index] = tostring((select(index, ...)))
@@ -763,7 +809,7 @@ local function luau(args)
 			table.insert(output, prefix .. table.concat(parts, " "))
 		end
 	end
-	local env = setmetatable({ print = capture(""), warn = capture("warning: ") }, { __index = getfenv() })
+	local env = setmetatable({ print = capture("", print), warn = capture("warning: ", warn) }, { __index = getfenv() })
 	if RunService:IsEdit() then
 		-- Its Luau may repaint Terrain, which records no undo step: closing compares Terrain with
 		-- how it was as the place opened, or counts it changed if that is not known yet.
@@ -772,19 +818,20 @@ local function luau(args)
 	end
 	setfenv(chunk, env :: any)
 	local since = lastLogged()
-	local results = table.pack(pcall(chunk))
+	local results = table.pack(xpcall(chunk, stackOf("HangarBridge")))
+	returned = true
 	luauStep()
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
-		error(withModuleError(codeLines(tostring(results[2])), since) .. printed, 0)
+		error(withModuleError(codeLines(failure(results[2])), since) .. printed, 0)
 	end
-	local returned = {}
+	local values = {}
 	for index = 2, results.n do
-		returned[index - 1] = encodable(results[index])
+		values[index - 1] = encodable(results[index])
 	end
 	-- Its edits to synced instances reach Hangar first, so Hangar can say which files they wrote.
 	Sync.flushNow()
-	return { success = true, returnValue = if results.n <= 2 then returned[1] else returned, output = output }
+	return { success = true, returnValue = if results.n <= 2 then values[1] else values, output = output }
 end
 
 -- This bridge's id for Hangar, picked when it loads, and the last sync revision it applied since
@@ -1784,11 +1831,26 @@ local function clientOf(who: any): Player
 	end
 end
 
+-- When each client last said it is there (bridge 24), through the Output remote once a second.
+local clientBeats: { [Player]: number } = {}
+-- How long a client may go without a beat before calls to it are refused.
+local CLIENT_SILENT = 10
+
 -- Run `action` with `args` in `player`'s client and answer its value; errors with the client's.
 local function invokeClient(player: Player, action: string, args: any, timeout: number?): any
 	local remote = clientRemote
 	if not remote then
 		error("This bridge does not pass commands to clients", 0)
+	end
+	-- A client whose window closed keeps its Player a while; its calls would only time out. Only
+	-- checked before the call: one this call keeps busy stops beating too.
+	local beat = clientBeats[player]
+	if beat and os.clock() - beat > CLIENT_SILENT then
+		error(
+			`{player.Name}'s client has not been heard from for {math.floor(os.clock() - beat)} seconds: its window `
+				.. "closed, or a script that never yields froze it.",
+			0
+		)
 	end
 	local done, ok, value = false, false, nil :: any
 	task.spawn(function()
@@ -2577,6 +2639,7 @@ local function relayClientOutput()
 	remote.Name = OUTPUT_REMOTE
 	remote.Archivable = false
 	remote.OnServerEvent:Connect(function(player: Player, lines: any)
+		clientBeats[player] = os.clock()
 		if type(lines) ~= "table" then
 			return
 		end
@@ -2610,6 +2673,13 @@ local function forwardClientOutput()
 		local remote = child :: RemoteEvent
 		collectOutput("client", function(lines)
 			remote:FireServer(lines)
+		end)
+		-- So the server can tell a client that is gone from one that is busy (see invokeClient).
+		task.spawn(function()
+			while remote.Parent do
+				remote:FireServer({})
+				task.wait(1)
+			end
 		end)
 	end
 	added = storage.ChildAdded:Connect(found)
@@ -2798,6 +2868,9 @@ local overPublished = false
 
 -- Whether the Output has said why a request to Hangar failed, which it says once a session.
 local warnedRefused = false
+-- Why the last request to Hangar failed, when Studio refused it rather than finding nothing on the
+-- port (bridge 24): the widget shows it while it waits for an answer.
+local refusedWhy: string? = nil
 
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
@@ -2809,12 +2882,17 @@ local function ask(path: string, body: any): { [string]: any }?
 	})
 	-- While Hangar is not running the connection fails, as expected. Anything else (Studio refusing
 	-- the request) would leave the bridge asking in silence.
-	if not ok and not warnedRefused then
+	if not ok then
 		local problem = tostring(response)
 		if not string.find(problem, "ConnectFail", 1, true) and not string.find(problem, "NetFail", 1, true) then
-			warnedRefused = true
-			warn(`Hangar Sync could not reach Hangar: {problem}`)
+			refusedWhy = problem
+			if not warnedRefused then
+				warnedRefused = true
+				warn(`Hangar Sync could not reach Hangar: {problem}`)
+			end
 		end
+	else
+		refusedWhy = nil
 	end
 	if not ok or not response.Success then
 		return nil
@@ -3031,6 +3109,13 @@ local function count(value: any): number
 	return if type(value) == "number" then value else 0
 end
 
+-- The first line of `text`, at most `most` characters.
+local function firstLine(text: string, most: number): string
+	local line = string.match(text, "^[^\n]*") or text
+	local cut = utf8.offset(line, most + 1)
+	return if cut then string.sub(line, 1, cut - 1) .. "..." else line
+end
+
 -- "3 changed · 1 only in Studio": the first-connect differences, leaving out what is none.
 local function differences(pending: { [string]: any }): string
 	local parts = {}
@@ -3044,14 +3129,21 @@ local function differences(pending: { [string]: any }): string
 			table.insert(parts, `{count(part[1])} {part[2]}`)
 		end
 	end
-	return table.concat(parts, " · ")
-end
-
--- The first line of `text`, at most `most` characters.
-local function firstLine(text: string, most: number): string
-	local line = string.match(text, "^[^\n]*") or text
-	local cut = utf8.offset(line, most + 1)
-	return if cut then string.sub(line, 1, cut - 1) .. "..." else line
+	-- The first few (bridge 24): where each is, and what differs.
+	local lines = { table.concat(parts, " · ") }
+	local marks = { differs = "Changed", filesOnly = "Only in files", studioOnly = "Only in Studio" }
+	if type(pending.examples) == "table" then
+		for _, example in pending.examples do
+			if type(example) == "table" and type(example.instance) == "string" then
+				local line = `{marks[example.kind] or "Differs"}: {example.instance}`
+				if type(example.detail) == "string" then
+					line ..= `, {firstLine(example.detail, 80)}`
+				end
+				table.insert(lines, line)
+			end
+		end
+	end
+	return table.concat(lines, "\n")
 end
 
 -- What the widget shows for the connection as it is now.
@@ -3065,6 +3157,15 @@ local function view(): Widget.View
 		}
 	end
 	if answer == nil then
+		if refusedWhy then
+			return {
+				tone = "error",
+				title = lastProject or lastHost or "Connecting",
+				state = `Studio refused the request, retrying: {firstLine(refusedWhy, 140)}`,
+				detail = `port {hangarPort}`,
+				controls = "stop",
+			}
+		end
 		if lastHost then
 			return {
 				tone = "busy",

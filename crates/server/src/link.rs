@@ -52,6 +52,9 @@ const MAX_UPLOADS: usize = 16;
 /// way. A bridge that keeps polling without its result past that (one answering the wrong command,
 /// or two Studios sharing a bridge id) fails it rather than running it over and over.
 const MAX_HANDOUTS: u32 = 3;
+/// How long Hangar keeps a command its caller stopped waiting for while Studio ran it, so its answer
+/// can still be collected (see `Link::collect`).
+pub const KEPT: Duration = Duration::from_secs(300);
 const CANCELLED_BEFORE: &str = "Cancelled before Studio got the command, so it never ran.";
 const CLOSING: &str = "Hangar is closing. A command Studio already received may still have run.";
 
@@ -108,17 +111,42 @@ struct Inner {
 
 struct Waiting {
     bridge: u64,
+    command: Arc<Command>,
     result: Option<Result<Value, String>>,
     handouts: u32,
     deadline: Instant,
     cancelled: Option<Arc<AtomicBool>>,
+    /// Until when it is kept for `Link::collect`, once its caller stopped waiting while Studio ran it.
+    kept: Option<Instant>,
+}
+
+/// A kept command (see `Link::collect`).
+#[derive(Debug, PartialEq)]
+pub enum Late {
+    /// Studio has not answered it yet.
+    Running,
+    /// Its answer, with what the bridge posted to /upload for it (see `Link::run_uploading`).
+    Answered(Arc<Command>, Result<(Value, Vec<Value>), String>),
 }
 
 impl Inner {
     /// See `Link::busy`.
     fn busy(&self, bridge: u64) -> bool {
         self.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
-            || self.results.values().any(|call| call.bridge == bridge && call.result.is_none())
+            || self.results.values().any(|call| call.bridge == bridge && call.result.is_none() && call.kept.is_none())
+    }
+
+    /// Forget kept commands no one collected in time.
+    fn expire(&mut self) {
+        let now = Instant::now();
+        let Inner { results, uploads, .. } = self;
+        results.retain(|id, call| {
+            let keep = call.kept.is_none_or(|until| now < until);
+            if !keep {
+                uploads.remove(id);
+            }
+            keep
+        });
     }
 }
 
@@ -163,12 +191,15 @@ impl Link {
         if inner.closed {
             return Err(CLOSING.into());
         }
+        inner.expire();
         inner.last_id += 1;
         let id = inner.last_id;
         let seconds = timeout.as_secs().max(1);
         let command = Arc::new(Command { id, action: action.into(), args, seconds });
-        inner.queued.entry(bridge).or_default().push_back(command);
-        inner.results.insert(id, Waiting { bridge, result: None, handouts: 0, deadline, cancelled: cancelled.clone() });
+        inner.queued.entry(bridge).or_default().push_back(command.clone());
+        let call =
+            Waiting { bridge, command, result: None, handouts: 0, deadline, cancelled: cancelled.clone(), kept: None };
+        inner.results.insert(id, call);
         self.wake.notify_all();
         loop {
             if let Some(result) = inner.results.get_mut(&id).and_then(|call| call.result.take()) {
@@ -186,6 +217,15 @@ impl Link {
             let stalled = waiting && !busy && lost && quiet >= self.stalled;
             let gave_up = waiting && cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
             if now >= deadline || stalled || gave_up {
+                // A command Studio is running stays kept, so its answer can still be collected.
+                if !waiting && let Some(call) = inner.results.get_mut(&id) {
+                    call.kept = Some(now + KEPT);
+                    let waited = timeout.as_secs();
+                    return Err(format!(
+                        "Studio did not answer within {waited} seconds and may still be running it (command {id}). \
+                         Collect its answer with wait command {id} before you run it again."
+                    ));
+                }
                 let retry = inner.results.remove(&id).is_some_and(|call| call.handouts > 0);
                 inner.uploads.remove(&id);
                 if let Some(queue) = inner.queued.get_mut(&bridge) {
@@ -285,11 +325,16 @@ impl Link {
         // A bridge runs the command it was handed before it polls again, and brings its result, so a
         // poll without it means the answer that handed it was lost (Studio gave up on that poll, or
         // the bridge reconnected): it is handed again while someone still waits on it, up to
-        // MAX_HANDOUTS times.
+        // MAX_HANDOUTS times. One kept after its caller stopped waiting is not run again.
         if let Some((command, _)) = inner.handed.remove(&bridge).filter(|(command, _)| Some(command.id) != answered)
             && let Some(call) = inner.results.get_mut(&command.id).filter(|call| call.result.is_none())
         {
-            if call.handouts >= MAX_HANDOUTS {
+            if call.kept.is_some() {
+                call.result = Some(Err("Studio's answer to it was lost on the way, so whether it finished is \
+                                        unknown. Check before you run it again."
+                    .into()));
+                self.wake.notify_all();
+            } else if call.handouts >= MAX_HANDOUTS {
                 let why = format!(
                     "Studio was handed the command {MAX_HANDOUTS} times but never answered it: another Studio may \
                          share its bridge, or the bridge is broken. Reload the Hangar plugin, then check whether it ran."
@@ -420,8 +465,8 @@ impl Link {
     }
 
     /// Keep what `bridge` posted to /upload for the command it is running, while someone waits on
-    /// that command. Answers whether it was kept: a late one (its command timed out), or anything
-    /// else posted there, would stay for good, and past `MAX_UPLOADS` a bridge could grow it.
+    /// that command or it is kept (see `collect`). Answers whether it was kept: anything else posted
+    /// there would stay for good, and past `MAX_UPLOADS` a bridge could grow it.
     pub fn upload(&self, bridge: u64, upload: Value) -> bool {
         let mut inner = self.lock();
         let Some(id) = inner.handed.get(&bridge).map(|(command, _)| command.id) else { return false };
@@ -434,6 +479,28 @@ impl Link {
         }
         uploads.push(upload);
         true
+    }
+
+    /// A command its caller stopped waiting for while Studio ran it (see `KEPT`): its answer, once it
+    /// comes within `wait`, taken so it is collected once. None for one Hangar does not keep.
+    pub fn collect(&self, id: u64, wait: Duration) -> Option<Late> {
+        let deadline = Instant::now() + wait;
+        let mut inner = self.lock();
+        loop {
+            inner.expire();
+            let call = inner.results.get_mut(&id).filter(|call| call.kept.is_some())?;
+            if let Some(result) = call.result.take() {
+                let command = call.command.clone();
+                inner.results.remove(&id);
+                let uploads = inner.uploads.remove(&id).unwrap_or_default();
+                return Some(Late::Answered(command, result.map(|result| (result, uploads))));
+            }
+            let now = Instant::now();
+            if now >= deadline || inner.closed {
+                return Some(Late::Running);
+            }
+            inner = self.wake.wait_timeout(inner, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
     /// Whether `bridge` runs a command it was handed, or someone waits on one for it. A bridge runs a
@@ -720,6 +787,48 @@ mod tests {
         assert_eq!(poll.join().unwrap(), Held::Superseded);
         assert_eq!(caller.join().unwrap().unwrap_err(), CLOSING);
         assert_eq!(link.run(9, "tool", json!({}), Duration::from_secs(5)).unwrap_err(), CLOSING);
+    }
+
+    #[test]
+    fn a_command_studio_answers_after_its_caller_stopped_waiting_is_kept_to_collect() {
+        let link = Arc::new(Link::default());
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "tool", json!({"tool": "create"}), Duration::from_secs(1)))
+        };
+        let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+        let error = caller.join().unwrap().unwrap_err();
+        assert!(error.contains(&format!("wait command {}", command.id)), "{error}");
+        assert_eq!(link.collect(command.id, Duration::ZERO), Some(Late::Running));
+        assert!(link.busy(7), "Studio still runs it");
+
+        // Studio answers late; a collector already waiting gets it, and only once.
+        let collector = {
+            let link = Arc::clone(&link);
+            let id = command.id;
+            std::thread::spawn(move || link.collect(id, Duration::from_secs(5)))
+        };
+        link.poll(7, Some((command.id, Ok(json!({"created": 1})))), Duration::ZERO);
+        let Some(Late::Answered(ran, result)) = collector.join().unwrap() else { panic!() };
+        assert_eq!((ran.args["tool"].as_str(), result), (Some("create"), Ok((json!({"created": 1}), vec![]))));
+        assert_eq!(link.collect(command.id, Duration::ZERO), None);
+        assert!(!link.busy(7));
+
+        // A kept command whose answer was lost is not run again.
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "tool", json!({}), Duration::from_secs(1)))
+        };
+        let command = link.poll(7, None, Duration::from_secs(5)).unwrap();
+        caller.join().unwrap().unwrap_err();
+        assert_eq!(link.poll(7, None, Duration::ZERO), None);
+        let Some(Late::Answered(_, Err(why))) = link.collect(command.id, Duration::ZERO) else { panic!() };
+        assert!(why.contains("was lost"), "{why}");
+
+        // A command that never reached Studio is not kept.
+        let error = link.run(9, "tool", json!({}), Duration::from_millis(50)).unwrap_err();
+        assert!(error.contains("so nothing ran"), "{error}");
+        assert_eq!(link.collect(command.id + 1, Duration::ZERO), None);
     }
 
     #[test]

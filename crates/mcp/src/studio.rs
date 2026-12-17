@@ -18,7 +18,7 @@ use hangar_control::{
     VideoSound,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::session::{OUTSIDE, Session};
 use crate::tools::Reply;
@@ -174,6 +174,22 @@ pub fn luau(session: &Session, result: LuauResult) -> Result<String, String> {
             Err(hint(session, out))
         }
     }
+}
+
+/// The answer to a Studio command that ran past its caller's wait (see `LateCommand`), as that
+/// tool's reply where it reads from the result alone, else the result itself.
+pub fn late(session: &Session, late: Value) -> Result<String, String> {
+    let cwd = &session.folder();
+    let result = &late["result"];
+    let text = match (text(&late["action"]), text(&late["tool"])) {
+        ("luau", _) => return luau(session, serde_json::from_value(result.clone()).map_err(|e| e.to_string())?),
+        (_, "tree") => tree(cwd, result),
+        (_, "search") => search(cwd, result),
+        (_, "inspect") => inspect(cwd, result),
+        (_, "selection") => selection(cwd, result),
+        _ => crate::tools::capped(result.to_string(), MAX_VALUE, "Read what it changed with inspect."),
+    };
+    Ok(format!("Studio finished it:\n{text}"))
 }
 
 /// What sync does with a property scripts cannot read, for Luau that failed reading one: Roblox
@@ -495,12 +511,18 @@ fn simulate(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
 
 /// What a client simulates: "device iPhone 14 (390x844, Portrait), network 150 ms each way...".
 fn simulated(result: &Value) -> String {
-    let mut out = match text(&result["device"]) {
-        "default" | "" => "no device".to_string(),
-        device => format!("device {device}"),
+    let mut out = match (text(&result["device"]), result["name"].as_str()) {
+        ("default" | "", _) => "no device".to_string(),
+        (device, Some(name)) => format!("device {device} ({name})"),
+        (device, None) => format!("device {device}"),
     };
-    let details: Vec<&str> =
-        [&result["resolution"], &result["orientation"]].into_iter().filter_map(Value::as_str).collect();
+    // Its form and pixel density from bridge 24.
+    let density = result["density"].as_f64().map(|dpi| format!("{dpi:.0} dpi"));
+    let details: Vec<&str> = [&result["form"], &result["resolution"], &result["orientation"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .chain(density.as_deref())
+        .collect();
     if !details.is_empty() {
         let _ = write!(out, " ({})", details.join(", "));
     }
@@ -1107,6 +1129,7 @@ pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> 
         let pause = args.get("pause").and_then(Value::as_bool).unwrap_or(false);
         args.insert("pause".into(), json!(pause));
     }
+    let asked = args["line"].as_u64();
     let result = call(session, StudioTool::Breakpoint, args, context)?.result;
     let point = |b: &Value| {
         let kind = if b["log"].is_string() { "Logpoint" } else { "Breakpoint" };
@@ -1135,7 +1158,12 @@ pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> 
     } else if let Some(removed) = result["removed"].as_bool() {
         if removed { "Removed.".into() } else { "There was no breakpoint there.".into() }
     } else {
-        point(&result)
+        let mut out = point(&result);
+        // Studio puts one on a blank or comment line on the next line with code.
+        if let Some(asked) = asked.filter(|asked| result["line"].as_u64().is_some_and(|line| line != *asked)) {
+            let _ = write!(out, "\nStudio moved it there from line {asked}, which runs no code.");
+        }
+        out
     })
 }
 
@@ -1175,7 +1203,11 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
             let shown = tree(&session.folder(), &result)
                 .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
-            let mut out = format!("{} instances:\n{shown}", result["total"]);
+            let mut out = format!("{} instances", result["total"]);
+            if let Some(classes) = result["classes"].as_object() {
+                out.push_str(&class_counts(classes));
+            }
+            let _ = write!(out, ":\n{shown}");
             let scripts = result["scripts"].as_array().map(Vec::as_slice).unwrap_or_default();
             match scripts.is_empty() {
                 true => out.push_str("\nNo scripts."),
@@ -1226,6 +1258,18 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
 }
 
 /// Scripts found in an asset, a line each: "  Model/Script [Script] 12 lines".
+/// " (40 Part, 12 MeshPart, ...)": an asset's most common classes, at most 10.
+fn class_counts(classes: &Map<String, Value>) -> String {
+    let mut counts: Vec<(&String, u64)> = classes.iter().map(|(class, n)| (class, n.as_u64().unwrap_or(0))).collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown: Vec<String> = counts.iter().take(10).map(|(class, n)| format!("{n} {class}")).collect();
+    let more = match counts.len().saturating_sub(10) {
+        0 => String::new(),
+        more => format!(" and {more} more classes"),
+    };
+    format!(" ({}{more})", shown.join(", "))
+}
+
 fn script_lines(scripts: &[Value]) -> String {
     let mut out = String::new();
     for s in scripts {
@@ -1246,6 +1290,10 @@ pub fn tree(cwd: &Path, result: &Value) -> String {
         // A file shows where it starts, not on everything inside it.
         let shown = item["file"].as_str().filter(|file| Some(*file) != parent);
         let _ = write!(out, "{}{}", "  ".repeat(depth), line_with(cwd, &name, text(&item["class"]), shown));
+        // A script that will not run, or a GUI a player cannot see (bridge 24).
+        if item["off"] == true {
+            out.push_str(if text(&item["class"]).ends_with("Script") { "  (disabled)" } else { "  (hidden)" });
+        }
         if let Some(count) = item["count"].as_u64() {
             let _ = write!(out, "  x{count}");
             if let Some(named) = item["named"].as_u64() {
@@ -1294,7 +1342,16 @@ pub fn search(cwd: &Path, result: &Value) -> String {
     out.push(':');
     for item in found {
         let _ = write!(out, "\n{}", line(cwd, text(&item["path"]), item));
+        // A property's value (bridge 24), as inspect shows it.
+        if let Some(value) = item["value"].as_str() {
+            let _ = write!(out, " = {value}");
+        }
         let lines = item["lines"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // Only counted (files, bridge 24).
+        if lines.is_empty() && item["hits"].as_u64().is_some() {
+            let _ = write!(out, " ({} lines)", item["hits"]);
+            continue;
+        }
         // A line shown around a match (bridge 23) reads "12-", as grep writes it.
         let around = |line: &Value| line["context"] == true;
         for line in lines {
@@ -2032,15 +2089,26 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     if total > MAX_REPLACED_SCRIPTS {
         return Err(format!("{total} scripts match; narrow it with under or class (at most {MAX_REPLACED_SCRIPTS})"));
     }
-    let mut scripts = Vec::new();
-    let mut paths = Vec::new();
-    for hit in found["results"].as_array().into_iter().flatten() {
-        let script = Script::read(session, text(&hit["path"]), true)?;
-        if !args.preview {
-            script.editable()?;
+    let paths: Vec<String> =
+        found["results"].as_array().into_iter().flatten().map(|hit| text(&hit["path"]).to_string()).collect();
+    // All in one call (bridge 24), else one by one.
+    let read = call(session, StudioTool::Source, json!({ "paths": paths, "strict": true }), LuauContext::Edit);
+    let scripts: Vec<Script> = match read {
+        Ok(reply) => {
+            let places = folders(session);
+            let read = reply.result["scripts"].as_array().map(Vec::as_slice).unwrap_or_default();
+            read.iter().map(|result| Script::from(cwd, &places, result)).collect()
         }
-        scripts.push(script);
-        paths.push(text(&hit["path"]).to_string());
+        Err(error) if too_old(&error) => {
+            paths.iter().map(|path| Script::read(session, path, true)).collect::<Result<_, _>>()?
+        }
+        Err(error) => return Err(error),
+    };
+    if scripts.len() != paths.len() {
+        return Err("Studio did not read every script that matched; run it again.".into());
+    }
+    if !args.preview {
+        scripts.iter().try_for_each(Script::editable)?;
     }
     let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;
     // Line endings as the files have them; the bridge works on \n.
@@ -2218,8 +2286,15 @@ fn edited(before: &str, call: &ScriptCall) -> Result<String, String> {
                 }
                 (1, _) | (_, true) => text.replace(old.as_str(), &new),
                 (count, false) => {
+                    let lines: Vec<String> = text
+                        .match_indices(old.as_str())
+                        .take(10)
+                        .map(|(at, _)| (text[..at].matches('\n').count() + 1).to_string())
+                        .collect();
                     return Err(format!(
-                        "old matches {count} places; add surrounding lines so it matches once, or pass all"
+                        "old matches {count} places, starting on lines {}; add surrounding lines so it matches \
+                         once, or pass all",
+                        lines.join(", ")
                     ));
                 }
             }
@@ -2269,6 +2344,15 @@ mod tests {
             "lines": [{"line": 3, "text": "local a = 1", "context": true}, {"line": 4, "text": "\tfind()"}]}]});
         let out = search(Path::new("C:/MyGame"), &result);
         assert!(out.ends_with("\n  3- local a = 1\n  4: \tfind()\n  ... 1 more lines"), "{out}");
+
+        // With files, only how many lines match; a property search shows the value it matched.
+        let result = json!({"total": 2, "results": [{"path": "ServerScriptService/Main", "class": "Script",
+            "hits": 4, "lines": []}, {"path": "Workspace/Door", "class": "Part", "value": "false"}]});
+        let out = search(Path::new("C:/MyGame"), &result);
+        assert!(
+            out.ends_with(":\nServerScriptService/Main [Script] (4 lines)\nWorkspace/Door [Part] = false"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2286,6 +2370,18 @@ mod tests {
         assert_eq!(
             line_diff(before, "x\ny\nz", 2),
             ["     1 - local a = old()", "     1 + x", "       ... 4 more changed lines"]
+        );
+    }
+
+    #[test]
+    fn an_asset_preview_names_its_most_common_classes() {
+        let mut classes: Map<String, Value> = (1..=12).map(|n| (format!("Class{n:02}"), json!(1))).collect();
+        classes.insert("Part".into(), json!(40));
+        classes.insert("Script".into(), json!(3));
+        assert_eq!(
+            class_counts(&classes),
+            " (40 Part, 3 Script, 1 Class01, 1 Class02, 1 Class03, 1 Class04, 1 Class05, 1 Class06, 1 Class07, \
+             1 Class08 and 4 more classes)"
         );
     }
 
@@ -2496,7 +2592,8 @@ mod tests {
     #[test]
     fn a_replace_must_match_once_unless_all() {
         let source = "x = 1\nx = 1\n";
-        assert!(edited(source, &replace("x = 1", "y", false)).unwrap_err().starts_with("old matches 2 places"));
+        let twice = edited(source, &replace("x = 1", "y", false)).unwrap_err();
+        assert!(twice.starts_with("old matches 2 places, starting on lines 1, 2;"), "{twice}");
         assert_eq!(edited(source, &replace("x = 1", "y", true)).unwrap(), "y\ny\n");
         assert!(edited(source, &replace("z", "y", false)).unwrap_err().starts_with("old was not found"));
     }
@@ -2506,12 +2603,14 @@ mod tests {
         let result = json!({"roots": [{"name": "ServerScriptService", "class": "ServerScriptService", "children": [
             {"name": "Main", "class": "Script", "file": "/game/src/Main", "children": [
                 {"name": "Util", "class": "ModuleScript", "file": "/game/src/Main"}]},
-            {"name": "Map", "class": "Model", "more": 12},
+            {"name": "Map", "class": "Model", "more": 12, "off": false},
+            {"name": "Old", "class": "Script", "off": true}, {"name": "Shop", "class": "ScreenGui", "off": true},
             {"name": "Door", "class": "Model", "nth": 1}, {"name": "Door", "class": "Part", "nth": 2},
             {"name": "Crate", "class": "Part", "count": 3, "named": 3}]}]});
         assert_eq!(
             tree(Path::new("/game"), &result),
             "ServerScriptService\n  Main [Script]  src/Main\n    Util [ModuleScript]\n  Map [Model]  +12 more\n  \
+             Old [Script]  (disabled)\n  Shop [ScreenGui]  (hidden)\n  \
              Door[1] [Model]\n  Door[2] [Part]\n  Crate [Part]  x3 (Crate[1] to Crate[3])\n\
              (Pass a deeper path, or a larger depth or limit, to see more.)"
         );
