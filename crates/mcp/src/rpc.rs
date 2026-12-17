@@ -7,9 +7,10 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
 use hangar_core::guidance::Block;
@@ -23,6 +24,9 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 /// How long tools/list waits for another Studio MCP server to start (see `proxy`), within the
 /// client's startup limit; one that starts later reaches the client as a changed list.
 const LIST_WAIT: Duration = Duration::from_secs(5);
+/// How often a tool call the client asked progress for says it is still running, so a client that
+/// counts its timeout from the last progress keeps waiting on a long Studio command.
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 thread_local! {
     /// Set once the client cancels the tool call this thread runs (see `cancelled`).
@@ -40,7 +44,8 @@ pub fn cancelled() -> bool {
 /// Studio; those still running when `closed` returns are waited for. HangarMCP ends its session and
 /// exits in `closed`, as no one is left to answer: a call can wait on Studio for minutes. When a
 /// call finds a different kind of host than before, the client hears `tools/list_changed`. A tool
-/// call the client cancels gets no reply, as MCP asks.
+/// call the client cancels gets no reply, as MCP asks. One that carries a `progressToken` hears
+/// progress while it runs (see `tick`).
 pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, closed: impl FnOnce()) {
     // A JSON response can contain thousands of tiny writes, or several large images.
     // Coalesce the former without allocating another copy of the latter.
@@ -51,20 +56,25 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
         let _ = write_response(&mut output, response);
     };
     let write = &write;
-    let reply = |message: Map<String, Value>| {
+    let respond = |message: Map<String, Value>| {
         // Never let one bad request end the session.
         let response = panic::catch_unwind(AssertUnwindSafe(|| handle(session, &message))).unwrap_or_else(|panic| {
             let id = message.get("id")?.clone();
             Some(error(id, -32603, &panic_message(&*panic)))
         });
-        if let Some(response) = response.filter(|_| !cancelled()) {
+        response.filter(|_| !cancelled())
+    };
+    let respond = &respond;
+    let sent = |response: Option<Value>| {
+        if let Some(response) = response {
             write(&response);
         }
         if session.take_changed() | proxy::take_ready() {
             write(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         }
     };
-    let reply = &reply;
+    let sent = &sent;
+    let reply = |message: Map<String, Value>| sent(respond(message));
     // Tool calls still running, by request id, with whether the client cancelled them. A client
     // may reuse an id while a call with it runs, so each id holds every such call's flag.
     let running: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>> = Mutex::new(HashMap::new());
@@ -81,10 +91,21 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
                     let id = message.get("id").map(Value::to_string).unwrap_or_default();
                     let flag = Arc::new(AtomicBool::new(false));
                     calls().entry(id.clone()).or_default().push(Arc::clone(&flag));
+                    let token = message.get("params").and_then(|params| params["_meta"].get("progressToken")).cloned();
+                    let progress = token.map(|token| {
+                        let (stop, stopped) = mpsc::channel::<()>();
+                        (stop, scope.spawn(move || tick(&token, &stopped, PROGRESS_EVERY, write)))
+                    });
                     scope.spawn(move || {
                         CANCELLED.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&flag)));
                         // Where this process hosts the bridge port, a command still waiting its turn is withdrawn.
-                        hangar_server::cancellable(Arc::clone(&flag), || reply(message));
+                        let response = hangar_server::cancellable(Arc::clone(&flag), || respond(message));
+                        // No progress once the call has answered.
+                        if let Some((stop, ticker)) = progress {
+                            drop(stop);
+                            let _ = ticker.join();
+                        }
+                        sent(response);
                         let mut calls = calls();
                         if let Some(flags) = calls.get_mut(&id) {
                             flags.retain(|other| !Arc::ptr_eq(other, &flag));
@@ -111,6 +132,19 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
         closed();
     });
     let _ = session.end();
+}
+
+/// Says a tool call with the client's progress `token` still runs, every `every`, until `stopped`
+/// closes. Progress counts the notices, as MCP wants it to grow with each one.
+fn tick(token: &Value, stopped: &Receiver<()>, every: Duration, write: &(dyn Fn(&Value) + Sync)) {
+    let started = Instant::now();
+    let mut count = 0;
+    while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+        count += 1;
+        let message = format!("Still running after {} s", started.elapsed().as_secs());
+        write(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {"progressToken": token, "progress": count, "message": message}}));
+    }
 }
 
 fn write_response(output: &mut BufWriter<impl Write>, response: &Value) -> std::io::Result<()> {
@@ -563,13 +597,34 @@ mod tests {
     }
 
     #[test]
+    fn a_call_asking_progress_hears_it_grow_until_it_stops() {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let sent = Mutex::new(Vec::new());
+        let write = |message: &Value| sent.lock().unwrap().push(message.clone());
+        thread::scope(|scope| {
+            let ticker = scope.spawn(move || tick(&json!("call-7"), &stopped, Duration::from_millis(20), &write));
+            thread::sleep(Duration::from_millis(200));
+            drop(stop);
+            ticker.join().unwrap();
+        });
+        let sent = sent.into_inner().unwrap();
+        assert!(sent.len() >= 2, "{sent:?}");
+        assert_eq!(sent[0]["method"], "notifications/progress");
+        assert_eq!(sent[0]["params"]["progressToken"], "call-7");
+        let progress: Vec<u64> = sent.iter().filter_map(|m| m["params"]["progress"].as_u64()).collect();
+        assert!(progress.len() == sent.len() && progress.windows(2).all(|w| w[0] < w[1]), "{progress:?}");
+    }
+
+    #[test]
     fn wait_without_approval_waits_for_hangar_and_a_cancelled_call_gets_no_reply() {
         let replies = exchange(
             Arc::new(Fake::default()),
             Path::new("C:/MyGame"),
             &[
                 initialize(),
-                call(2, "wait", json!({"seconds": 1})),
+                // A call asking progress answers as any other.
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "wait", "arguments": {"seconds": 1}, "_meta": {"progressToken": "w"}}}),
                 // Still waiting on the user, so the host holds the call while the client cancels it.
                 call(3, "wait", json!({"approval": 7})),
                 json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}}),
