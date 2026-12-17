@@ -36,8 +36,8 @@ connects.
 - `crates/server` (`hangar-server`): Hangar Sync's server, shared by its two hosts, the Hangar app
   and the standalone `hangar-sync` CLI. It serves the bridge port, holds a `hangar_sync::Tree` and a
   watcher per syncing target, builds a target's place file in process (`build_for_studio`, with
-  `HangarToken` and `HangarPort` for Studios the app opens, and `HangarBase` for a lane built over
-  the published place), sends patches to the target's Studios
+  `HangarPort` for Studios the app opens, `HangarToken` for those it opens to sync, and
+  `HangarBase` for a lane built over the published place), sends patches to the target's Studios
   through the bridge poll, tracks the revision each Studio applied, and keeps `sourcemap.json` beside
   the project file. The tree tracks its layout separately from Studio's patch revision. Editing
   script source reuses the map and lookup indexes. Changing which file supplies an instance
@@ -154,8 +154,10 @@ command running and nothing heard for 15 s has gone, or for 2 minutes after it w
 or a patch it has not said it applied (Studio freezes while it applies one), unless a new bridge
 of its Studio came since (a reloaded plugin).
 Disconnect keeps that Studio out until it closes (`HangarOff` on CoreGui). A place file Hangar
-builds still carries a one-time token (`/activate`), which also names the port of the Hangar that
-opened it.
+builds names the port of the Hangar that built it (`HangarPort`), which its bridge asks on this
+machine rather than where the widget last connected, so a second Hangar on another port reaches
+the Studios it opens whether or not their place syncs. One it opens to sync also carries a
+one-time token (`/activate`).
 
 A playtest's server posts `/serves` with `"context": "server"` and starts its bridge when an Edit
 bridge of the same place ID (any unpublished one, for an unpublished place) is connected to that

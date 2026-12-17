@@ -2050,8 +2050,9 @@ impl Engine {
 
     /// Open the target's place in a shown Studio as it is, without starting its sync or waiting:
     /// its published place, or a place file built from its folder with no token. Hangar's bridge
-    /// connects there on its own for the Studio tools (`wait_studio` waits for it). A Studio already
-    /// open is shown instead.
+    /// connects there on its own for the Studio tools (`wait_studio` waits for it): to this Hangar's
+    /// port for a place file, to the port its widget remembers for a published place. A Studio
+    /// already open is shown instead.
     pub fn launch_studio(self: &Arc<Self>, id: &TargetId) -> Result<(), String> {
         let opening = Arc::clone(&self.lock().target(id)?.opening);
         let _one = opening.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2111,19 +2112,19 @@ impl Engine {
         self.lock().tokens.remove(token).is_some_and(|issued| issued.elapsed() < REPORT_TIMEOUT)
     }
 
-    /// Build the target's place file at `path` in process, with the one-time token its bridge
-    /// activates with and the bridge port that confirms it, when given. A lane's is built over the
-    /// place `on_lane_base` gives it, if any.
+    /// Build the target's place file at `path` in process, with this Hangar's bridge port, so its
+    /// bridge connects here rather than to the port its widget remembers, and the one-time token it
+    /// activates with, when given. A lane's is built over the place `on_lane_base` gives it, if any.
     fn build_place(&self, id: &TargetId, path: &Path, token: Option<&str>) -> Result<(), String> {
         let port = bridge_port().to_string();
         let base = match self.lane_base.get().filter(|_| id.lane.is_some()) {
             Some(hook) => hook(id)?,
             None => None,
         };
-        let mut attributes = match token {
-            Some(token) => vec![("HangarToken", token), ("HangarPort", port.as_str())],
-            None => Vec::new(),
-        };
+        let mut attributes = vec![("HangarPort", port.as_str())];
+        if let Some(token) = token {
+            attributes.push(("HangarToken", token));
+        }
         // Tells the bridge its baseline holds the published place's own instances, which it watches
         // for edits closing cannot save (see `edited`).
         if base.is_some() {
