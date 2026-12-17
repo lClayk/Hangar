@@ -1414,6 +1414,10 @@ fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
     // The lane's Studio opened a place file Hangar built (PlaceId 0): it still syncs.
     server.report_bridge(1, writer(None, WRITEBACK_BRIDGE), None);
     assert_eq!(server.writeback_for(1), Some(true));
+    // A Studio on a place servePlaceIds lists connects on its own; others wait for Connect.
+    assert!(server.connects(111));
+    assert!(!server.connects(123456), "blocked");
+    assert!(!server.connects(222) && !server.connects(0));
 
     let place = TargetId::place("Lobby");
     host.places.lock().unwrap().push((123456, None, place.clone()));

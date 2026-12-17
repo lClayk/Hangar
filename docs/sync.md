@@ -125,7 +125,8 @@ true }` (`Host::connects_studios`). The app answers true for every Studio, so ag
 user's Studio of a place whether or not it syncs: the Studio belongs to the place whose place ID it
 reports (a place file by its file name), and that place's sync decides whether it gets `hydrate`
 and patches. Connecting never starts a sync. `hangar-sync serve` and Hangar MCP's own host answer
-false; there a Studio connects from the widget. While nothing answers, the bridge asks again after
+true only for a Studio on a place a served project lists in `servePlaceIds` (and does not block), as
+Argon connects to its project's places; every other Studio connects from the widget. While nothing answers, the bridge asks again after
 5 s, then 10 s apart, and a connected bridge's polls back off the same way while Hangar is closed.
 A connected bridge polls `/bridge/<id>` again as soon as each poll is answered. Hangar holds a poll
 until it has a command or a patch for that Studio, or 50 s (5 s for a bridge older than its own

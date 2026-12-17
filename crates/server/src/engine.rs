@@ -1232,6 +1232,17 @@ impl Server {
         self.bump();
     }
 
+    /// Whether an Edit Studio open on `place_id` connects here on its own as it loads: every one
+    /// where the host connects them all (the app), else one whose place a target's project lists in
+    /// `servePlaceIds` and does not block, as Argon connects Studios to its project's places. Its
+    /// first sync still waits on the first-connect choice when Studio and the files differ.
+    pub(crate) fn connects(&self, place_id: u64) -> bool {
+        let listed = |rules: &hangar_sync::PlaceRules| {
+            rules.serve.as_ref().is_some_and(|ids| ids.contains(&place_id)) && rules.refusal(place_id).is_none()
+        };
+        self.host().connects_studios() || (place_id != 0 && self.lock().targets.values().any(|t| listed(&t.places)))
+    }
+
     pub(crate) fn host(&self) -> &dyn Host {
         &*self.host
     }
