@@ -993,10 +993,11 @@ fn run_owned(session: &Session, name: &str, args: &Args) -> Result<Reply, String
     };
     // Whether Studio had the latest files when Hangar cannot tell; script and playtest say it themselves.
     let unverified = studio::take_unverified().filter(|_| !matches!(name, "script" | "playtest"));
+    let ambiguous = studio::take_ambiguous();
     reply.map(|mut reply| {
-        if let Some(unverified) = unverified {
+        for note in unverified.into_iter().chain(ambiguous) {
             reply.text.push('\n');
-            reply.text.push_str(&unverified);
+            reply.text.push_str(&note);
         }
         reply
     })

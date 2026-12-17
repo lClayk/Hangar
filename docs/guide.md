@@ -170,7 +170,7 @@ A video has the sound that Studio plays and no other program's. Studio falls sil
 
 `profile microprofiler` records Studio's MicroProfiler for up to 10 seconds. Studio and a solo playtest share one capture; a multiplayer test's server and each client are Studios of their own, so pick one with `context`. The first capture in a Studio loads Roblox's LibMP library from the Creator Store, where Roblox publishes it, and refuses if Roblox's group no longer owns it. Captures, a client's too, are saved in the data folder's `microprofiler` folder, the newest 10 kept, and `dump` reads one again, or a `.gprx` that Studio's MicroProfiler dumped.
 
-An inserted asset arrives without its scripts unless the agent asks to keep them, and the reply names every script either way, so a model's hidden scripts never run or reach your files unseen. Device and network simulation end with the playtest, and Studio's own network settings are put back.
+An inserted asset arrives without its scripts or package links unless the agent asks to keep them, and the reply names every script either way, so a model's hidden scripts never run or reach your files unseen, and no package update brings them back. Device and network simulation end with the playtest, and Studio's own network settings are put back.
 
 Profiling with `profile scene` and breakpoints need Studio beta features (Scene Analysis, and the Debugger Luau API); without them the tools say which to turn on. A playtest client runs what its server sends it, so in a playtest the game's own server scripts could do the same; this only happens inside Studio's local playtests.
 

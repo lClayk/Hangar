@@ -105,7 +105,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 22
+local VERSION = 23
 -- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
 -- counts another build of this VERSION as the one before it.
 local BUILD = ""
@@ -524,18 +524,48 @@ local function lastLogged(): any
 	return history[#history]
 end
 
+-- Whether two lines of LogService's history are the same line.
+local function sameLine(a: any, b: any): boolean
+	return a ~= nil and b ~= nil and a.message == b.message and a.timestamp == b.timestamp
+end
+
+-- `message`, and when it is Roblox's "Requested module experienced an error while loading" from
+-- code that required a ModuleScript that would not load, that module's own error, which reaches the
+-- Output a moment later: the first error after `since` (lastLogged before the code ran), looked for
+-- over a few frames.
+local function withModuleError(message: string, since: any): string
+	local generic = "Requested module experienced an error while loading"
+	if not string.find(message, generic, 1, true) then
+		return message
+	end
+	for _ = 1, 10 do
+		local history = LogService:GetLogHistory()
+		local first = nil
+		for index = #history, math.max(1, #history - 50), -1 do
+			local entry = history[index]
+			if sameLine(entry, since) then
+				break
+			elseif entry.messageType == Enum.MessageType.MessageError and not string.find(entry.message, generic, 1, true) then
+				first = entry.message
+			end
+		end
+		if first then
+			return `{message}\nThe module's own error: {first}`
+		end
+		task.wait()
+	end
+	return message
+end
+
 -- Fail with the compile error the Output shows for a HangarLuau module that would not load, or
 -- with `problem` when none shows within a few frames. Only lines after `since` (lastLogged before the
 -- module loaded) count, so an earlier run's error is never taken for this one's.
 local function compileFailed(problem: any, since: any): never
-	local function same(a: any, b: any): boolean
-		return a ~= nil and b ~= nil and a.message == b.message and a.timestamp == b.timestamp
-	end
 	for _ = 1, 10 do
 		local history = LogService:GetLogHistory()
 		for index = #history, math.max(1, #history - 20), -1 do
 			local entry = history[index]
-			if same(entry, since) then
+			if sameLine(entry, since) then
 				break
 			elseif
 				entry.messageType == Enum.MessageType.MessageError
@@ -663,7 +693,7 @@ local function gameLuau(args)
 		compileFailed(reply.error, since)
 	elseif not reply.ok then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
-		error(codeLines(tostring(reply.error)) .. printed, 0)
+		error(withModuleError(codeLines(tostring(reply.error)), since) .. printed, 0)
 	end
 	local values = if type(reply.values) == "table" then reply.values else {}
 	local count = tonumber(reply.count) or 0
@@ -730,10 +760,11 @@ local function luau(args)
 		env.require = freshRequire()
 	end
 	setfenv(chunk, env :: any)
+	local since = lastLogged()
 	local results = table.pack(pcall(chunk))
 	if not results[1] then
 		local printed = if #output > 0 then "\nOutput:\n" .. table.concat(output, "\n") else ""
-		error(codeLines(tostring(results[2])) .. printed, 0)
+		error(withModuleError(codeLines(tostring(results[2])), since) .. printed, 0)
 	end
 	local returned = {}
 	for index = 2, results.n do
@@ -2036,6 +2067,21 @@ local actions = {
 		if playing or not StudioTestService.EditModeActive then
 			Tools.state.testArgs = nil
 			error("A playtest already runs in this Studio. End it first with playtest stop.", 0)
+		end
+		-- Set to run with players, TestService makes Run open a server and client windows of their own,
+		-- which this playtest would neither follow nor end.
+		local ran, clients = pcall(function()
+			local TestService = game:GetService("TestService")
+			return if TestService.ExecuteWithStudioRun then TestService.NumberOfPlayers else 0
+		end)
+		if args.mode == "run" and ran and type(clients) == "number" and clients > 0 then
+			Tools.state.testArgs = nil
+			error(
+				`TestService has ExecuteWithStudioRun on with NumberOfPlayers {clients}, so a server-only playtest would `
+					.. `open {clients} client windows Hangar cannot follow or end. Test with players 2 or more instead, or `
+					.. "set TestService's NumberOfPlayers to 0 or ExecuteWithStudioRun off.",
+				0
+			)
 		end
 		playing, players, playtestError = args.mode, count, nil
 		markActive()
