@@ -37,8 +37,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video,
     MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-    eAVEncH264VProfile_High,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601,
+    MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -836,8 +836,11 @@ impl Encoder {
             output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(&fail)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate).map_err(&fail)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32).map_err(&fail)?;
-            // Named in the file, as players guess other colors for a video less than 720 high.
-            output.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32).map_err(&fail)?;
+            // Named in the file, as players guess other colors for a video less than 720 high. The
+            // converter Media Foundation puts before the encoder turns RGB into YUV by BT.601 below
+            // 720 lines and BT.709 from there, whatever the types say, so the file names that.
+            let matrix = if height < 720 { MFVideoTransferMatrix_BT601 } else { MFVideoTransferMatrix_BT709 };
+            output.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32).map_err(&fail)?;
             output.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32).map_err(&fail)?;
             output.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32).map_err(&fail)?;
             output.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32).map_err(&fail)?;

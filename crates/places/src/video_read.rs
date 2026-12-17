@@ -290,7 +290,7 @@ impl Colors {
     const BT601: [f32; 4] = [1.402, 0.344_136, 0.714_136, 1.772];
 
     /// As a video's type names them, or as players guess when it does not: BT.709 for 720 lines
-    /// and more, BT.601 below, in 16 to 235. Hangar's own videos name BT.709 in 16 to 235.
+    /// and more, BT.601 below, in 16 to 235. Hangar's own videos name theirs, in 16 to 235.
     fn of(kind: &IMFMediaType, height: u32) -> Colors {
         // SAFETY: plain reads of a media type.
         let (matrix, range) =
@@ -400,11 +400,10 @@ mod tests {
             let at = ((frame.height * 3 / 4 * frame.width + x) * 4) as usize;
             [frame.rgba[at], frame.rgba[at + 1], frame.rgba[at + 2]]
         };
-        // Near enough: H.264 is lossy, and a GPU encoder was seen to convert with BT.601 what the
-        // file names BT.709, which moves a pure green by 39 (`Colors` is checked on its own above).
-        // Planes or U and V mixed up would move them much further.
+        // Near enough: H.264 is lossy. A file naming another matrix than its encoder used (BT.709
+        // for 601) moves a pure red by 25, and planes or U and V mixed up much further.
         let near = |seen: [u8; 3], [b, g, r]: [u8; 3]| {
-            seen.iter().zip([r, g, b]).all(|(seen, want)| seen.abs_diff(want) <= 45)
+            seen.iter().zip([r, g, b]).all(|(seen, want)| seen.abs_diff(want) <= 12)
         };
         // The frame showing at `wanted` ms: the newest that started by then, a 60th of a second long.
         let shows = |frame: &Frame, wanted: u32| frame.at <= wanted && wanted - frame.at <= 17;
