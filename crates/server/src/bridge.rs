@@ -81,6 +81,11 @@ pub struct Poll {
     #[serde(default, alias = "rojo", deserialize_with = "Reported::effective")]
     pub status: Reported,
     pub result: Option<CommandResult>,
+    /// From a bridge that runs several commands at once (a playtest's server, bridge 25): every result
+    /// since its last poll, and the ids of the commands it still runs.
+    #[serde(default)]
+    pub results: Vec<CommandResult>,
+    pub running: Option<Vec<u64>>,
     pub idle: Option<u64>,
     /// The last revision it applied since its last hydrate.
     pub synced: Option<u64>,

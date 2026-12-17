@@ -8,6 +8,11 @@
 //! and a command waiting for a bridge whose poll closed that way, and that has not polled since,
 //! fails long before its caller's wait. A bridge that only stopped polling (Studio busy applying a big
 //! patch, or frozen by a script) keeps its connection, so its command waits the caller's time.
+//!
+//! A playtest's server bridge from 25 runs several commands at once (see `MAX_RUNNING`): it polls
+//! again as soon as it takes one, each poll bringing every result since the last and the ids of the
+//! commands it still runs, and asks to report (`wake`) as one finishes. A command handed to it that
+//! is neither answered nor running was lost on the way, and is handed again as above.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,6 +31,36 @@ pub struct Command {
     pub args: Value,
     /// How long its caller waits for the result, in whole seconds.
     pub seconds: u64,
+    /// Whether it may run beside others on a bridge that runs several (see `shares`).
+    #[serde(skip)]
+    pub shares: bool,
+}
+
+/// What a poll says of the commands its bridge was handed: the results it brings, and from a bridge
+/// that runs several at once, the ids of those it still runs.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub results: Vec<(u64, Result<Value, String>)>,
+    pub running: Option<Vec<u64>>,
+}
+
+impl Report {
+    /// From a bridge that runs one command at a time: the last one's result, if it brings one.
+    #[cfg(test)]
+    pub fn one(result: Option<(u64, Result<Value, String>)>) -> Report {
+        Report { results: result.into_iter().collect(), running: None }
+    }
+}
+
+/// Whether a command may run beside others on a bridge that runs several: Luau and Studio tools that
+/// change nothing (reads, input). A change runs alone, as do a render and a MicroProfiler recording
+/// (two would fight over one client's camera or profiler) and a playtest's stop.
+fn shares(action: &str, args: &Value) -> bool {
+    match (action, args["tool"].as_str()) {
+        ("luau", _) => true,
+        ("tool", Some(tool)) => tool != "microprofiler" && !crate::engine::CHANGE_TOOLS.contains(&tool),
+        _ => false,
+    }
 }
 
 /// How a held poll ended.
@@ -52,6 +87,8 @@ const MAX_UPLOADS: usize = 16;
 /// way. A bridge that keeps polling without its result past that (one answering the wrong command,
 /// or two Studios sharing a bridge id) fails it rather than running it over and over.
 const MAX_HANDOUTS: u32 = 3;
+/// The most commands a bridge that runs several at once is handed before one answers.
+const MAX_RUNNING: usize = 4;
 /// How long Hangar keeps a command its caller stopped waiting for while Studio ran it, so its answer
 /// can still be collected (see `Link::collect`).
 pub const KEPT: Duration = Duration::from_secs(300);
@@ -101,12 +138,25 @@ struct Inner {
     /// Bridges whose last held poll ended because its connection closed, until they poll again: the
     /// only sign a Studio is gone. A frozen one (a big hydrate, a heavy script) keeps its connection.
     lost: HashSet<u64>,
-    /// The command each bridge was last handed, until it answers, and until when the bridge counts as
-    /// busy with it: a bridge runs one command at a time, without polling, and posts its large result
-    /// before answering, so what it posts belongs to this one.
-    handed: HashMap<u64, (Arc<Command>, Instant)>,
+    /// The commands each bridge was handed, until each answers: one at most, run without polling,
+    /// except on a bridge in `several`. A large result a bridge posts belongs to its only one, or
+    /// names its command (see `upload`).
+    handed: HashMap<u64, Vec<Handed>>,
+    /// Bridges that run several commands at once: their polls say which they still run.
+    several: HashSet<u64>,
     /// Large results posted for commands someone waits on (see `upload`), in order, until taken.
     uploads: HashMap<u64, Vec<Value>>,
+}
+
+/// A command a bridge was handed, until it answers.
+struct Handed {
+    command: Arc<Command>,
+    /// Until when it keeps the bridge busy: a Studio that closed mid-command must not count as open
+    /// for good (see `HANDED_GRACE`).
+    until: Instant,
+    /// Whether the bridge said it runs it (one in `several`). Until then the answer that handed it
+    /// may have been lost.
+    acked: bool,
 }
 
 struct Waiting {
@@ -132,8 +182,24 @@ pub enum Late {
 impl Inner {
     /// See `Link::busy`.
     fn busy(&self, bridge: u64) -> bool {
-        self.handed.get(&bridge).is_some_and(|(_, until)| Instant::now() < *until)
+        self.handed.get(&bridge).is_some_and(|all| all.iter().any(|handed| Instant::now() < handed.until))
             || self.results.values().any(|call| call.bridge == bridge && call.result.is_none() && call.kept.is_none())
+    }
+
+    /// Whether `bridge` was handed the command `id` and has not answered it.
+    fn has(&self, bridge: u64, id: u64) -> bool {
+        self.handed.get(&bridge).is_some_and(|all| all.iter().any(|handed| handed.command.id == id))
+    }
+
+    /// Whether `bridge` can take its next queued command now: with none handed, or on a bridge that
+    /// runs several, beside others that share, up to MAX_RUNNING.
+    fn has_room(&self, bridge: u64) -> bool {
+        let Some(all) = self.handed.get(&bridge).filter(|all| !all.is_empty()) else { return true };
+        let next = self.queued.get(&bridge).and_then(VecDeque::front);
+        self.several.contains(&bridge)
+            && all.len() < MAX_RUNNING
+            && all.iter().all(|handed| handed.command.shares)
+            && next.is_some_and(|next| next.shares)
     }
 
     /// Forget kept commands no one collected in time.
@@ -195,7 +261,8 @@ impl Link {
         inner.last_id += 1;
         let id = inner.last_id;
         let seconds = timeout.as_secs().max(1);
-        let command = Arc::new(Command { id, action: action.into(), args, seconds });
+        let shares = shares(action, &args);
+        let command = Arc::new(Command { id, action: action.into(), args, seconds, shares });
         inner.queued.entry(bridge).or_default().push_back(command.clone());
         let call =
             Waiting { bridge, command, result: None, handouts: 0, deadline, cancelled: cancelled.clone(), kept: None };
@@ -209,8 +276,9 @@ impl Link {
             }
             let now = Instant::now();
             // A pending call is either queued or the one the bridge is running.
-            let waiting = inner.handed.get(&bridge).is_none_or(|(command, _)| command.id != id);
-            // Running an earlier command, which it does without polling.
+            let waiting = !inner.has(bridge, id);
+            // Running an earlier command, which it does without polling (or, on a bridge that runs
+            // several, with no room for this one).
             let busy = inner.handed.contains_key(&bridge);
             let quiet = now.duration_since(inner.polled.get(&bridge).copied().unwrap_or(started));
             let lost = inner.lost.contains(&bridge) && !inner.held.contains_key(&bridge);
@@ -268,20 +336,29 @@ impl Link {
     /// `hold_while`, for a poll whose connection cannot close early.
     #[cfg(test)]
     pub fn hold(&self, bridge: u64, result: Option<(u64, Result<Value, String>)>, hold: Duration) -> Held {
-        self.hold_while(bridge, result, hold, &|| false)
+        self.hold_while(bridge, Some(Report::one(result)), hold, &|| false)
     }
 
-    /// A poll from `bridge`: record the result it brings, then wait up to `hold` for its next command,
-    /// a `nudge` or a `wake`. `closed` says whether the poll's connection closed; then nobody reads
-    /// its answer, so it ends without taking a command. It is asked before a command is taken, and
-    /// every `recheck` meanwhile.
-    pub fn hold_while(
+    /// `poll`, from a bridge that runs several commands at once.
+    #[cfg(test)]
+    pub fn poll_several(
         &self,
         bridge: u64,
-        result: Option<(u64, Result<Value, String>)>,
+        results: Vec<(u64, Result<Value, String>)>,
+        running: Vec<u64>,
         hold: Duration,
-        closed: &dyn Fn() -> bool,
-    ) -> Held {
+    ) -> Option<Command> {
+        match self.hold_while(bridge, Some(Report { results, running: Some(running) }), hold, &|| false) {
+            Held::Command(command) => Some(Arc::unwrap_or_clone(command)),
+            _ => None,
+        }
+    }
+
+    /// A poll from `bridge`: record what it `report`s (None when the same poll holds on after a nudge),
+    /// then wait up to `hold` for its next command, a `nudge` or a `wake`. `closed` says whether the
+    /// poll's connection closed; then nobody reads its answer, so it ends without taking a command.
+    /// It is asked before a command is taken, and every `recheck` meanwhile.
+    pub fn hold_while(&self, bridge: u64, report: Option<Report>, hold: Duration, closed: &dyn Fn() -> bool) -> Held {
         let deadline = Instant::now() + hold;
         let mut inner = self.lock();
         if inner.closed {
@@ -313,37 +390,8 @@ impl Link {
                 nudged.remove(&bridge);
             }
         }
-        let answered = result.as_ref().map(|(id, _)| *id);
-        // Only the bridge a command was handed to answers it: anything local can post to the port.
-        if let Some((id, result)) = result
-            && inner.handed.get(&bridge).is_some_and(|(command, _)| command.id == id)
-            && let Some(call) = inner.results.get_mut(&id)
-        {
-            call.result = Some(result);
-            self.wake.notify_all();
-        }
-        // A bridge runs the command it was handed before it polls again, and brings its result, so a
-        // poll without it means the answer that handed it was lost (Studio gave up on that poll, or
-        // the bridge reconnected): it is handed again while someone still waits on it, up to
-        // MAX_HANDOUTS times. One kept after its caller stopped waiting is not run again.
-        if let Some((command, _)) = inner.handed.remove(&bridge).filter(|(command, _)| Some(command.id) != answered)
-            && let Some(call) = inner.results.get_mut(&command.id).filter(|call| call.result.is_none())
-        {
-            if call.kept.is_some() {
-                call.result = Some(Err("Studio's answer to it was lost on the way, so whether it finished is \
-                                        unknown. Check before you run it again."
-                    .into()));
-                self.wake.notify_all();
-            } else if call.handouts >= MAX_HANDOUTS {
-                let why = format!(
-                    "Studio was handed the command {MAX_HANDOUTS} times but never answered it: another Studio may \
-                         share its bridge, or the bridge is broken. Reload the Hangar plugin, then check whether it ran."
-                );
-                call.result = Some(Err(why));
-                self.wake.notify_all();
-            } else {
-                inner.queued.entry(bridge).or_default().push_front(command);
-            }
+        if let Some(report) = report {
+            self.take_report(&mut inner, bridge, report);
         }
         inner.last_poll += 1;
         let ticket = inner.last_poll;
@@ -366,7 +414,9 @@ impl Link {
                     return Held::Superseded;
                 }
             }
-            if let Some(command) = inner.queued.get_mut(&bridge).and_then(VecDeque::pop_front) {
+            if let Some(command) =
+                inner.has_room(bridge).then(|| inner.queued.get_mut(&bridge).and_then(VecDeque::pop_front)).flatten()
+            {
                 // A poll can beat the caller's next cancellation check by up to `recheck`.
                 // Check here too, before committing to hand the command to Studio.
                 let Some(call) = inner.results.get_mut(&command.id) else { continue };
@@ -381,11 +431,9 @@ impl Link {
                     self.wake.notify_all();
                     continue;
                 }
-                // Busy until it answers, or a while past its caller's wait: a Studio that closed
-                // mid-command must not count as open for good.
                 let until = Instant::now() + Duration::from_secs(command.seconds) + HANDED_GRACE;
                 call.handouts += 1;
-                inner.handed.insert(bridge, (command.clone(), until));
+                inner.handed.entry(bridge).or_default().push(Handed { command: command.clone(), until, acked: false });
                 break Held::Command(command);
             }
             if inner.woken.remove(&bridge) {
@@ -406,6 +454,73 @@ impl Link {
             inner.polled.insert(bridge, Instant::now());
         }
         held
+    }
+
+    /// Record what a poll of `bridge` says of the commands it was handed. Only that bridge answers its
+    /// commands: anything local can post to the port. A bridge that runs one at a time runs it before
+    /// it polls again and brings its result; one in `several` says which it still runs. A handed
+    /// command neither answered nor running means the answer that handed it was lost (Studio gave
+    /// up on that poll, or the bridge reconnected): it is handed again while someone still waits on
+    /// it, up to MAX_HANDOUTS times. One kept after its caller stopped waiting is not run again, nor
+    /// one the bridge said it ran and then dropped (it reloaded).
+    fn take_report(&self, inner: &mut Inner, bridge: u64, report: Report) {
+        if report.running.is_some() {
+            inner.several.insert(bridge);
+        }
+        let mut answered = HashSet::new();
+        for (id, result) in report.results {
+            if inner.has(bridge, id)
+                && let Some(call) = inner.results.get_mut(&id)
+            {
+                call.result = Some(result);
+                answered.insert(id);
+                self.wake.notify_all();
+            }
+        }
+        let running = report.running.unwrap_or_default();
+        let mut still = Vec::new();
+        for mut handed in inner.handed.remove(&bridge).unwrap_or_default() {
+            let id = handed.command.id;
+            if answered.contains(&id) {
+                continue;
+            }
+            if running.contains(&id) {
+                handed.acked = true;
+                still.push(handed);
+                continue;
+            }
+            let Some(call) = inner.results.get_mut(&id).filter(|call| call.result.is_none()) else { continue };
+            let why = if handed.acked {
+                Some(
+                    "Studio stopped running it without an answer (its Hangar bridge reloaded, or the playtest \
+                     ended), so whether it finished is unknown. Check before you run it again."
+                        .to_string(),
+                )
+            } else if call.kept.is_some() {
+                Some(
+                    "Studio's answer to it was lost on the way, so whether it finished is unknown. Check before \
+                     you run it again."
+                        .to_string(),
+                )
+            } else if call.handouts >= MAX_HANDOUTS {
+                Some(format!(
+                    "Studio was handed the command {MAX_HANDOUTS} times but never answered it: another Studio may \
+                     share its bridge, or the bridge is broken. Reload the Hangar plugin, then check whether it ran."
+                ))
+            } else {
+                None
+            };
+            match why {
+                Some(why) => {
+                    call.result = Some(Err(why));
+                    self.wake.notify_all();
+                }
+                None => inner.queued.entry(bridge).or_default().push_front(handed.command),
+            }
+        }
+        if !still.is_empty() {
+            inner.handed.insert(bridge, still);
+        }
     }
 
     /// Whether `bridge` has a poll held now: it is there, though it last polled a while ago.
@@ -438,6 +553,7 @@ impl Link {
         let mut inner = self.lock();
         inner.queued.remove(&bridge);
         inner.handed.remove(&bridge);
+        inner.several.remove(&bridge);
         inner.held.remove(&bridge);
         inner.lost.remove(&bridge);
         inner.nudged.remove(&bridge);
@@ -457,6 +573,7 @@ impl Link {
         inner.closed = true;
         inner.queued.clear();
         inner.handed.clear();
+        inner.several.clear();
         inner.held.clear();
         for call in inner.results.values_mut().filter(|call| call.result.is_none()) {
             call.result = Some(Err(CLOSING.into()));
@@ -464,13 +581,19 @@ impl Link {
         self.wake.notify_all();
     }
 
-    /// Keep what `bridge` posted to /upload for the command it is running, while someone waits on
-    /// that command or it is kept (see `collect`). Answers whether it was kept: anything else posted
-    /// there would stay for good, and past `MAX_UPLOADS` a bridge could grow it.
-    pub fn upload(&self, bridge: u64, upload: Value) -> bool {
+    /// Keep what `bridge` posted to /upload for the command it is running (the one its post names as
+    /// `command`, bridge 25, else its only one), while someone waits on that command or it is kept
+    /// (see `collect`). Answers whether it was kept: anything else posted there would stay for good,
+    /// and past `MAX_UPLOADS` a bridge could grow it.
+    pub fn upload(&self, bridge: u64, mut upload: Value) -> bool {
         let mut inner = self.lock();
-        let Some(id) = inner.handed.get(&bridge).map(|(command, _)| command.id) else { return false };
-        if !inner.results.get(&id).is_some_and(|call| call.result.is_none()) {
+        let named = upload.as_object_mut().and_then(|upload| upload.remove("command")).and_then(|id| id.as_u64());
+        let id = match (named, inner.handed.get(&bridge).map(Vec::as_slice)) {
+            (Some(id), _) => id,
+            (None, Some([only])) => only.command.id,
+            _ => return false,
+        };
+        if !inner.has(bridge, id) || !inner.results.get(&id).is_some_and(|call| call.result.is_none()) {
             return false;
         }
         let uploads = inner.uploads.entry(id).or_default();
@@ -520,6 +643,7 @@ impl Link {
         }
         inner.queued.remove(&bridge);
         inner.handed.remove(&bridge);
+        inner.several.remove(&bridge);
         inner.woken.remove(&bridge);
         inner.nudged.remove(&bridge);
         inner.lost.remove(&bridge);
@@ -532,7 +656,9 @@ impl Link {
     /// now runs after them.
     pub fn backlog(&self, bridge: u64) -> Duration {
         let inner = self.lock();
-        let handed = inner.handed.get(&bridge).map(|(_, until)| until.saturating_duration_since(Instant::now()));
+        // Commands a bridge runs at once end by the last of their times.
+        let handed = inner.handed.get(&bridge).into_iter().flatten();
+        let handed = handed.map(|handed| handed.until.saturating_duration_since(Instant::now())).max();
         let queued = inner.queued.get(&bridge).into_iter().flatten().map(|c| Duration::from_secs(c.seconds));
         handed.unwrap_or_default() + queued.sum::<Duration>()
     }
@@ -844,5 +970,77 @@ mod tests {
         let error = cancellable(cancelled, || link.run(7, "luau", json!({}), Duration::from_secs(60))).unwrap_err();
         assert!(error.starts_with("Cancelled before Studio got the command"), "{error}");
         assert_eq!(link.poll(7, None, Duration::ZERO), None);
+    }
+
+    /// Wait until `bridge` has a command waiting its turn.
+    fn until_queued(link: &Link, bridge: u64) {
+        while link.lock().queued.get(&bridge).is_none_or(VecDeque::is_empty) {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_bridge_that_runs_several_runs_reads_side_by_side() {
+        let link = Arc::new(Link::default());
+        let run = |code: &'static str| {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run_uploading(7, "luau", json!({"code": code}), Duration::from_secs(5)))
+        };
+        let slow = run("slow");
+        let first = link.poll_several(7, vec![], vec![], Duration::from_secs(5)).unwrap();
+        let fast = run("fast");
+        // It polls again as soon as it takes one, still running it.
+        let second = link.poll_several(7, vec![], vec![first.id], Duration::from_secs(5)).unwrap();
+        assert_eq!(second.args["code"], "fast");
+        // With two running, a large result names its command.
+        assert!(!link.upload(7, json!({"part": 1})));
+        assert!(link.upload(7, json!({"command": second.id, "part": 1})));
+        link.poll_several(7, vec![(second.id, Ok(json!("fast done")))], vec![first.id], Duration::ZERO);
+        assert_eq!(fast.join().unwrap(), Ok((json!("fast done"), vec![json!({"part": 1})])));
+        assert!(!slow.is_finished() && link.busy(7));
+        link.poll_several(7, vec![(first.id, Ok(json!("slow done")))], vec![], Duration::ZERO);
+        assert_eq!(slow.join().unwrap(), Ok((json!("slow done"), vec![])));
+    }
+
+    #[test]
+    fn a_change_runs_alone_on_a_bridge_that_runs_several() {
+        let link = Arc::new(Link::default());
+        let run = |action: &'static str, args: Value| {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, action, args, Duration::from_secs(5)))
+        };
+        let read = run("luau", json!({}));
+        let first = link.poll_several(7, vec![], vec![], Duration::from_secs(5)).unwrap();
+        let change = run("tool", json!({"tool": "set"}));
+        until_queued(&link, 7);
+        // It waits for the read to end, and then nothing joins it.
+        assert_eq!(link.poll_several(7, vec![], vec![first.id], Duration::from_millis(200)), None);
+        let set = link.poll_several(7, vec![(first.id, Ok(json!(1)))], vec![], Duration::from_secs(5)).unwrap();
+        assert_eq!(set.args["tool"], "set");
+        let after = run("tool", json!({"tool": "inspect"}));
+        until_queued(&link, 7);
+        assert_eq!(link.poll_several(7, vec![], vec![set.id], Duration::from_millis(200)), None);
+        let inspect = link.poll_several(7, vec![(set.id, Ok(json!(2)))], vec![], Duration::from_secs(5)).unwrap();
+        link.poll_several(7, vec![(inspect.id, Ok(json!(3)))], vec![], Duration::ZERO);
+        let results = [read, change, after].map(|caller| caller.join().unwrap());
+        assert_eq!(results, [Ok(json!(1)), Ok(json!(2)), Ok(json!(3))]);
+    }
+
+    #[test]
+    fn a_command_lost_on_the_way_is_handed_again_and_one_the_bridge_dropped_fails() {
+        let link = Arc::new(Link::default());
+        let caller = {
+            let link = Arc::clone(&link);
+            std::thread::spawn(move || link.run(7, "luau", json!({}), Duration::from_secs(5)))
+        };
+        let command = link.poll_several(7, vec![], vec![], Duration::from_secs(5)).unwrap();
+        // The answer that handed it was lost: the next poll does not run it.
+        let again = link.poll_several(7, vec![], vec![], Duration::from_secs(5)).unwrap();
+        assert_eq!(again.id, command.id);
+        link.poll_several(7, vec![], vec![command.id], Duration::ZERO);
+        // Its bridge reloaded, so it runs it no more and never answers.
+        link.poll_several(7, vec![], vec![], Duration::ZERO);
+        let error = caller.join().unwrap().unwrap_err();
+        assert!(error.starts_with("Studio stopped running it without an answer"), "{error}");
     }
 }

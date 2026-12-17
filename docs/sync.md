@@ -136,7 +136,14 @@ build of 21). When what the poll reports changes (a playtest starts or ends, Roj
 players in a playtest's server, Team Create collaborators, a rematch), the bridge posts
 `/wake/<id>` and Hangar ends the held poll with `"woken": true`, so the next poll reports it. A
 bridge has one poll at a time: a newer one ends the one held before (answered `{}`), and a command
-whose answer never reached the bridge is handed again. A playtest's server takes `keepCursor` from
+whose answer never reached the bridge is handed again. An Edit Studio runs one command at a time
+and brings its `result` with the next poll. A playtest's server (bridge 25) runs up to 4 at once,
+each in a thread of its own: it polls again as soon as it takes one, each poll bringing `results`
+(every one that ended since the last) and `running` (the ids it still runs), and it wakes Hangar
+as one ends. Luau, reads and input run side by side; a change, a render, a MicroProfiler recording
+or `stop` runs alone. A command it
+neither answered nor runs was lost on the way and is handed again; one it said it ran and then
+dropped (the bridge reloaded) fails. A playtest's server takes `keepCursor` from
 its poll answers; older bridges ask `GET /keep-cursor` every 2 s. A bridge with no poll held, no
 command running and nothing heard for 15 s has gone, or for 2 minutes after it was handed a hydrate
 or a patch it has not said it applied (Studio freezes while it applies one), unless a new bridge
@@ -468,9 +475,9 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
   synced instances; `Server::select(target, file)` picks the outermost instances the file or folder
   makes (`Tree::made_from`).
 - `POST /upload/<bridgeId>` (32 MB at most) carries a command's large result before the command
-  answers. A bridge runs one command at a time, so Hangar keeps the result for the command it
-  handed that bridge last, while someone waits on it; two agents rendering in one Studio never
-  swap results: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
+  answers. Bridge 25 names it (`"command": id`), since a playtest's server runs several; for an
+  older one Hangar keeps it for the only command that bridge runs, while someone waits on it, so
+  two agents rendering in one Studio never swap results: the `export` action posts `{ "roots": [{ "path": ["Workspace"], "className", "children":
   "<base64 rbxm>" }] }` (each exported service's children, serialized one child at a time when the
   whole fails; Terrain, Camera and StarterPlayer's script folders apart), and `render` posts `{
   "width", "height", "rgba": "<base64>" }` (bridge 18: `{ "images": [{ "width", "height", "rgba",
