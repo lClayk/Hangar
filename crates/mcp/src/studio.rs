@@ -511,12 +511,18 @@ fn simulate(session: &Session, args: &PlaytestArgs) -> Result<String, String> {
 
 /// What a client simulates: "device iPhone 14 (390x844, Portrait), network 150 ms each way...".
 fn simulated(result: &Value) -> String {
-    let mut out = match text(&result["device"]) {
-        "default" | "" => "no device".to_string(),
-        device => format!("device {device}"),
+    let mut out = match (text(&result["device"]), result["name"].as_str()) {
+        ("default" | "", _) => "no device".to_string(),
+        (device, Some(name)) => format!("device {device} ({name})"),
+        (device, None) => format!("device {device}"),
     };
-    let details: Vec<&str> =
-        [&result["resolution"], &result["orientation"]].into_iter().filter_map(Value::as_str).collect();
+    // Its form and pixel density from bridge 24.
+    let density = result["density"].as_f64().map(|dpi| format!("{dpi:.0} dpi"));
+    let details: Vec<&str> = [&result["form"], &result["resolution"], &result["orientation"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .chain(density.as_deref())
+        .collect();
     if !details.is_empty() {
         let _ = write!(out, " ({})", details.join(", "));
     }

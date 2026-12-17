@@ -2349,7 +2349,13 @@ local function deviceState(list: boolean?): { [string]: any }
 	local id = tostring(service:GetDeviceAsync())
 	local state: { [string]: any } = { device = id }
 	if id ~= "default" then
-		for key, read in { resolution = "GetResolutionAsync", orientation = "GetOrientationAsync" } do
+		-- Pixel density from bridge 24.
+		local reads = {
+			resolution = "GetResolutionAsync",
+			orientation = "GetOrientationAsync",
+			density = "GetPixelDensityAsync",
+		}
+		for key, read in reads do
 			local ok, value = pcall(function()
 				return service[read](service)
 			end)
@@ -2358,6 +2364,14 @@ local function deviceState(list: boolean?): { [string]: any }
 			elseif ok then
 				state[key] = encode(value)
 			end
+		end
+		-- What the device is (bridge 24): its name and form, as the simulator lists them.
+		local ok, info = pcall(function()
+			return service:GetDeviceInfoAsync(id)
+		end)
+		if ok and type(info) == "table" then
+			state.name = if type(info.Name) == "string" then info.Name else nil
+			state.form = if typeof(info.DeviceForm) == "EnumItem" then info.DeviceForm.Name else nil
 		end
 	end
 	if list then
