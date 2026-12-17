@@ -2646,7 +2646,17 @@ impl Engine {
             })
         };
         self.server.wait_until(REPORT_TIMEOUT, || connected().is_some());
-        connected().ok_or_else(unverified)
+        connected().ok_or_else(|| {
+            let fresh = self.studios().iter().any(|s| before.iter().all(|old| old.bridge != s.bridge));
+            match fresh {
+                true => unverified(),
+                false => format!(
+                    "{} No new Studio is connected to Hangar, so the bridge in the launched one may never have \
+                     reached Hangar. Studio's Output may say why (Hangar Sync could not reach Hangar).",
+                    unverified()
+                ),
+            }
+        })
     }
 
     /// Only the launching caller can supply this preview, after its last lane has detached. Asked to

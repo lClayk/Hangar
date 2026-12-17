@@ -105,13 +105,13 @@ impl ControlServer {
         write_control_file(&path, port, &token, bridge)?;
         let route = Arc::new(Route { handler, notifier, token: token.clone(), wait });
         let closed = Arc::new(AtomicBool::new(false));
-        let accept =
-            http::serve(listener, closed.clone(), Endpoint::Control, MAX_CONNECTIONS, READ_LIMIT, move |request, _| {
-                match route.answer(request) {
-                    Ok(body) => (200, body),
-                    Err(error) => (error.status, json!({ "error": error.message })),
-                }
-            });
+        let cap = http::Cap::new(MAX_CONNECTIONS);
+        let accept = http::serve(listener, closed.clone(), Endpoint::Control, cap, READ_LIMIT, move |request, _| {
+            match route.answer(request) {
+                Ok(body) => (200, body),
+                Err(error) => (error.status, json!({ "error": error.message })),
+            }
+        });
         if let Err(error) = accept {
             let _ = std::fs::remove_file(&path);
             return Err(error);

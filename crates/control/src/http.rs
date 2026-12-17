@@ -21,14 +21,28 @@ pub enum Endpoint {
     Studio { body_limit: fn(&str) -> usize, max_drained: u64 },
 }
 
+/// How many connections a port serves at once. Clones share the count, so a port served on
+/// several listeners (IPv4 and IPv6) keeps one cap.
+#[derive(Clone)]
+pub struct Cap {
+    live: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl Cap {
+    pub fn new(limit: usize) -> Cap {
+        Cap { live: Arc::default(), limit }
+    }
+}
+
 /// A connection returns its slot on drop, even if its handler panics.
 struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     /// None while all slots are taken.
-    fn take(live: &Arc<AtomicUsize>, limit: usize) -> Option<Slot> {
-        let slot = Slot(Arc::clone(live));
-        (live.fetch_add(1, Ordering::SeqCst) < limit).then_some(slot)
+    fn take(cap: &Cap) -> Option<Slot> {
+        let slot = Slot(Arc::clone(&cap.live));
+        (cap.live.fetch_add(1, Ordering::SeqCst) < cap.limit).then_some(slot)
     }
 }
 
@@ -38,12 +52,12 @@ impl Drop for Slot {
     }
 }
 
-/// Long polls and approval waits must leave room for other calls. Each port has its own cap.
+/// Long polls and approval waits must leave room for other calls, within `cap`.
 pub fn serve(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
     endpoint: Endpoint,
-    limit: usize,
+    cap: Cap,
     read_limit: Duration,
     handle: impl Fn(&Request, &TcpStream) -> (u16, Value) + Send + Clone + 'static,
 ) -> io::Result<()> {
@@ -52,7 +66,6 @@ pub fn serve(
         Endpoint::Studio { .. } => ("bridge port", "bridge", "Hangar is answering too many requests; try again"),
     };
     thread::Builder::new().name(name.into()).spawn(move || {
-        let live = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             if stop.load(Ordering::SeqCst) {
                 break;
@@ -62,7 +75,7 @@ pub fn serve(
                 thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let Some(slot) = Slot::take(&live, limit) else {
+            let Some(slot) = Slot::take(&cap) else {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 reply(&stream, 503, &json!({ "error": busy }));
                 continue;

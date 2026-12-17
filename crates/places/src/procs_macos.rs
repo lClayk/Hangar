@@ -224,18 +224,22 @@ pub fn listeners() -> io::Result<HashMap<u16, u32>> {
 }
 
 /// The process at the client end of a loopback connection: the one whose socket has local port
-/// `client` and is connected to `server`.
+/// `client` and is connected to `server`. None when two processes have such a socket (an IPv4 and an
+/// IPv6 connection can share both ports), since either could be the one asked about.
 pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
-    // Process by process, stopping at the owner, as bridges ask this every few seconds.
     let mut found = Vec::new();
+    let mut owner = None;
     for pid in pids().ok()? {
         found.clear();
         sockets_of(pid, &mut found);
         if found.iter().any(|socket| socket.local == client && socket.remote == server) {
-            return Some(pid);
+            if owner.is_some() {
+                return None;
+            }
+            owner = Some(pid);
         }
     }
-    None
+    owner
 }
 
 /// The processes with a connection to one of `ports`, at the client end.
