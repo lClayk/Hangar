@@ -2651,8 +2651,8 @@ impl Engine {
             match fresh {
                 true => unverified(),
                 false => format!(
-                    "{} No Studio connected to Hangar since the launch, so Hangar's bridge in it never reached \
-                     Hangar. Studio's Output may say why (Hangar Sync could not reach Hangar).",
+                    "{} No new Studio is connected to Hangar, so the bridge in the launched one may never have \
+                     reached Hangar. Studio's Output may say why (Hangar Sync could not reach Hangar).",
                     unverified()
                 ),
             }

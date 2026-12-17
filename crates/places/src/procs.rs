@@ -139,12 +139,15 @@ mod platform {
     }
 
     /// The process at the client end of a loopback connection: the one whose socket has local port
-    /// `client` and is connected to `server`.
+    /// `client` and is connected to `server`. None when an IPv4 and an IPv6 connection of two
+    /// processes share both ports, since either could be the one asked about.
     pub fn connection_owner(client: u16, server: u16) -> Option<u32> {
-        [AF_INET, AF_INET6].into_iter().find_map(|family| {
+        let mut owners = [AF_INET, AF_INET6].into_iter().filter_map(|family| {
             let rows = table(family, TCP_TABLE_OWNER_PID_CONNECTIONS).ok()?;
             rows.iter().find(|row| row.local == client && row.remote == server).map(|row| row.pid)
-        })
+        });
+        let owner = owners.next()?;
+        owners.all(|other| other == owner).then_some(owner)
     }
 
     /// The processes with a connection to one of `ports`, at the client end, IPv4 and IPv6.

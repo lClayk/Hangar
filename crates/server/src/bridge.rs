@@ -341,11 +341,13 @@ fn serve_within(engine: Arc<Server>, port: u16, read_limit: Duration) -> io::Res
     let endpoint = Endpoint::Studio { body_limit, max_drained: MAX_DRAINED };
     // Made first, so a listener that fails to start stops the one already serving as it drops.
     let mut served = BridgePort { addresses: Vec::new(), closed: Arc::new(AtomicBool::new(false)) };
+    // One cap for both listeners.
+    let cap = http::Cap::new(MAX_CONNECTIONS);
     for listener in std::iter::once(v4).chain(v6) {
         let address = listener.local_addr()?;
         let engine = Arc::clone(&engine);
         let closed = served.closed.clone();
-        http::serve(listener, closed, endpoint, MAX_CONNECTIONS, read_limit, move |request, stream| {
+        http::serve(listener, closed, endpoint, cap.clone(), read_limit, move |request, stream| {
             route(&engine, port, request, stream).unwrap_or_else(|error| (400, json!({ "error": error })))
         })?;
         served.addresses.push(address);
