@@ -109,8 +109,8 @@ local VERSION = 25
 -- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
 -- counts another build of this VERSION as the one before it.
 local BUILD = ""
--- Hangar's bridge port. A place file Hangar built names its own beside the token (HANGAR_BRIDGE_PORT,
--- so a second Hangar can run beside the installed one).
+-- Hangar's bridge port. A place file Hangar built names its own (HANGAR_BRIDGE_PORT, so a second
+-- Hangar can run beside the installed one), which wins over the port the widget remembers.
 local DEFAULT_PORT_HANGAR = 34881
 local hangarPort = DEFAULT_PORT_HANGAR
 -- localhost: Studio refuses HttpService requests to a private IP address such as 127.0.0.1. Hangar
@@ -244,7 +244,8 @@ local PLACE_ATTRIBUTE = "HangarPlace"
 -- ServerStorage, where a save kept it; the bridge removes it as it loads.
 local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
--- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
+-- On ServerStorage in a place file Hangar built, and on CoreGui and ServerStorage while active:
+-- Hangar's port.
 local PORT_ATTRIBUTE = "HangarPort"
 -- Beside it, another machine's name (see hangarHost), for a playtest's server and a reloaded plugin.
 local HOST_ATTRIBUTE = "HangarHost"
@@ -3228,10 +3229,7 @@ history.OnRecordingFinished:Connect(function(_, _, _, operation)
 		restore()
 	end
 end)
-hangarPort = if remembered
-	then portIn(coreGui) or DEFAULT_PORT_HANGAR
-	elseif token and stamped then stamped
-	else DEFAULT_PORT_HANGAR
+hangarPort = if remembered then portIn(coreGui) or DEFAULT_PORT_HANGAR else stamped or DEFAULT_PORT_HANGAR
 if remembered then
 	hangarHost, hangarCode = hostIn(coreGui:GetAttribute(HOST_ATTRIBUTE)) or "localhost", savedCode()
 end
@@ -3545,8 +3543,10 @@ end
 if remembered or (token and confirmed(token)) then
 	activate()
 else
-	hangarPort = if token and stamped then stamped else savedPort()
-	if not (token and stamped) then
+	-- A place file Hangar built asks the Hangar that built it, on this machine; any other place
+	-- asks where the widget last connected.
+	if not stamped then
+		hangarPort = savedPort()
 		hangarHost, hangarCode = hostIn(plugin:GetSetting(HOST_SETTING)) or "localhost", savedCode()
 	end
 	task.spawn(probe)
