@@ -986,7 +986,13 @@ local function export()
 					end
 				end
 			end
-			table.insert(roots, { path = { name }, className = service.ClassName, children = serialized(service, skip, skipped) })
+			table.insert(roots, {
+				path = { name },
+				className = service.ClassName,
+				children = serialized(service, skip, skipped),
+				-- Its own properties, which Hangar writes where not at their default (bridge 25).
+				properties = Sync.ownProperties(service),
+			})
 		end
 	end
 	local ok, problem = upload({ roots = roots })

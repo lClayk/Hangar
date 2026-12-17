@@ -18,6 +18,10 @@
 //! done.remap;    // (old id, new id) of renamed and moved instances, for the Studio that made them
 //! done.adopted;  // new ids of the instances an Added or Moved change brought, in its model's order
 //! done.files;  done.skipped;
+//!
+//! // A place or model file to files the same way, without Studio (`hangar-sync syncback`).
+//! let (input, place) = read_syncback_input(&path)?;
+//! let report = tree.syncback(&input, place, Some(&journal_dir), dry_run)?;
 //! ```
 //!
 //! It follows Rojo 7's rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a
@@ -32,6 +36,7 @@ mod lua;
 mod project;
 mod props;
 mod snapshot;
+mod syncback;
 mod value;
 mod vfs;
 mod watch;
@@ -54,6 +59,7 @@ pub use import::{ImportRoot, Imported, import};
 pub use journal::{JOURNAL_BYTES, backup_size, journal_holds_deletion, keep_in_journal, stamp};
 pub use project::{PlaceRules, ProjectInfo, is_project_file, project_info};
 pub use snapshot::Dialect;
+pub use syncback::{SyncbackReport, read_syncback_input};
 pub use value::unscriptable;
 pub use vfs::inside;
 pub use watch::Watcher;

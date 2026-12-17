@@ -28,7 +28,8 @@ connects.
   as its replacement (`Image` as `ImageContent`, `Font` as `FontFace`; the new key wins when a file
   sets both); any other is a file error, as are attribute names and types Roblox refuses. A service's properties are kept as they are, since
   the bridge sets them one by one. Turns Studio's edits into file writes
-  (`Tree::write_back`), journaling what they overwrite. Its watcher never loses a burst: when the OS
+  (`Tree::write_back`), journaling what they overwrite, and a place or model file's differences the
+  same way without Studio (`Tree::syncback`). Its watcher never loses a burst: when the OS
   reports it dropped changes (a `git checkout`, `wally install`) or a watch fails, the next batch is
   every root, so everything under them is read again, a failed watch is made again, and a line is
   logged.
@@ -258,9 +259,14 @@ Bridge 5 adds:
   cannot carry: each target's id, none for nil, or `unsynced` for an instance outside sync. `holds`
   on `added` says the instance was a container of other instances (a Ctrl+G Model or Folder), so
   it may become a directory. `left` says a synced instance moved under a parent sync does not own;
-  its files stay and it comes back in `skipped`. A properties change without a model carries a
-  service's attributes and tags, on a stand-in Folder. One batch is in flight at a time; when a reply
-  is lost the next poll carries `"rematch": "why"` and Hangar hydrates that Studio again.
+  its files stay and it comes back in `skipped`. Studio cannot copy a service, so a service's
+  properties change carries its attributes and tags on a stand-in Folder as its `model`, and
+  (bridge 25) its own changed properties as `{ "kind": "properties", "id", "properties":
+  {"Gravity": 150} }`, values as a patch's `properties` holds them. A properties change with
+  neither names own properties Studio could not send (one a plugin cannot set, or with no JSON
+  form; every one from an older bridge), and Hangar answers where they are set. One batch is in
+  flight at a time; when a reply is lost the next poll carries `"rematch": "why"` and Hangar
+  hydrates that Studio again.
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
@@ -269,7 +275,7 @@ Bridge 5 adds:
   lists the changes (1-based) not written whole: refused, partly left out, or every change when a
   file failed. `studioOnly` lists the subset the project or file format cannot accept, including
   generated sources, references outside sync and additions under compiled output.
-  Keep Studio can finish with those edits and service properties still in Studio. A failed
+  Keep Studio can finish with those edits still in Studio. A failed
   write instead causes a fresh comparison. The bridge warns in Output, and in a lane keeps each
   such edit to a synced instance until the files write that instance (see Unsaved).
 
@@ -316,7 +322,9 @@ Who owns what, and so where an edit goes:
   deleted stays deleted. A project node with a `$path` keeps its properties
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
-  Rojo, and Hangar with it, reads one without it as a Folder's.
+  Rojo, and Hangar with it, reads one without it as a Folder's. A service's own properties go the
+  same way, as Argon writes them: its `$path` folder's `init.meta.json`, or (below) its node's
+  `$properties` when it has no `$path`. Bridge 25 sends them as values (see Bridge 25).
 - Project file: the properties, attributes and tags of a node without `$path`, in that node's
   `$properties`, `$attributes` (Rojo's reference attributes kept as the file has them; Argon's
   `Attributes` property folded in) and Argon's `$tags` where it has them, in the project file that
@@ -375,9 +383,8 @@ Who owns what, and so where an edit goes:
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. The first two hold until the project changes, so the log and the
   Studio hear each once per Studio session, but the agent call whose edit it was hears it every
-  time. A service's own properties are among them: Studio cannot copy a
-  service, so the reason names the `init.meta.json` to set them in (its attributes and tags are
-  written there). So is a reference to an instance outside sync, or to one that cannot take a
+  time. A service's own property Studio could not send (see Bridge 25) is among them, and the
+  reason names the `init.meta.json` to set it in. So is a reference to an instance outside sync, or to one that cannot take a
   `Rojo_Id` (declared in the project file without `$id`, or sharing its id with another). Terrain voxels and a
   LocalizationTable's entries are not written either; save them into a model file by hand.
 - Left to Studio, and heard like what the project declares: what the root project's syncback
@@ -550,8 +557,34 @@ would then reach a live game's data.
 `hangar_sync::import` writes a project in `folder`, which must be missing or empty: a
 `default.project.json` declaring each exported service (`$path: "src/<name>"` when it has
 children, Workspace with `$ignoreUnknownInstances`) and the children as files, by the writeback
-rules. Service properties and Terrain stay in Studio. Rules do not gate it: it reads a Studio and
-writes only inside the session's working directory, like build.
+rules. A service's own properties a plugin can set travel as its root's `properties` (bridge 25)
+and go as writeback writes Studio's edit of one: those not at their default, in its folder's
+`init.meta.json`, or its node's `$properties` without one. Terrain stays in Studio. Rules do not
+gate it: it reads a Studio and writes only inside the session's working directory, like build.
+
+### Syncback
+
+`Tree::syncback` (`crates/sync/src/syncback.rs`, `hangar-sync syncback`) takes a place or model
+file (`read_syncback_input`, a WeakDom) where Keep Studio takes a Studio. It matches the file
+against the tree as a hydrate matches a Studio: children by name and class, siblings alike paired
+by an exact state first (the hydrate's keys and hashes, `dom::compared` and `dom::state`), the
+rest in order. Then it sends `Tree::write_back` the differences, as Keep Studio sends them:
+
+- removals of what the files hold and the file lacks (never a service: Studio makes them all);
+- additions of what only the file holds, where the files own the children (not under
+  `$ignoreUnknownInstances`, nor Workspace's Terrain and Camera);
+- each matched script's Source where it differs, and each matched instance's properties where
+  `write_back` would find one changed, as a copy of the instance alone; of a service or Terrain only
+  what a plugin can set (saved and scriptable, not `ShowDevelopmentGui`), with attributes and tags,
+  as bridge 25 sends a service's, so voxels and inner state never reach files;
+- references that differ from what the files resolve, or that the file sets to a synced instance
+  where the files set none. One into an instance this adds waits for a second batch, once it has
+  an id.
+
+So ownership, the project's syncback rules (`ignoreTrees`, `ignorePaths`, `ignoreProperties`,
+Argon's `syncback`) and the journal hold as for an edit in Studio, and what cannot be written is
+listed with why. A place the files built syncs back to nothing. `Tree::plan_back` plans the same
+batch without writing (`--dry-run`): each file it would write, create or delete.
 
 ### Check
 
@@ -982,8 +1015,9 @@ on a timer; a notice and that row say once it went in.
   services' own state at open: each property a
   service saves and a plugin can set, but aliases (Lighting's `ClockTime` counts as its
   `TimeOfDay`), references, world-space ones and `ShowDevelopmentGui` (View > UI toggles it), and
-  each attribute but markers. Studio cannot copy a service and two-way sync never writes its
-  properties, so close compares that state instead of watching it. Hangar's own writes to a service
+  each attribute but markers. Studio cannot copy a service, so close compares that state instead
+  of watching it, and an edit there counts once the files hold it (two-way sync writes one from
+  bridge 25). Hangar's own writes to a service
   from the files move that state along: each property the write set, and each one that changed with
   it (`TimeOfDay` as `ClockTime` is set); attributes it matches whole, or two-way sync wrote. So the
   rule is one: the Studio closes only when every edit made since it opened is written to a file,
@@ -1054,6 +1088,26 @@ on a timer; a notice and that row say once it went in.
   and any services it lists, and in a published lane `changed`, where a reply without `tracked`
   cannot tell (`Edited::Older`). The close reply says which checks it could not make. Idle close
   leaves a hidden lane kept open that way hidden, since only the update would help.
+
+## Bridge 25: a service's own properties
+
+Studio cannot copy a service, so before bridge 25 a Studio edit to a service's own property
+(`Lighting.Ambient`, `Workspace.Gravity`) was named as not written. Bridge 25 sends them as values,
+in the forms a patch's `properties` carries (`fromJson` read backwards, Sync.luau's `toJson`):
+
+- A live edit marks the property by name and sends its value (`Change::ServiceProperties`) when it
+  is the service's own state as close compares it (saved, not an alias, a reference, world-space
+  or `ShowDevelopmentGui`) and a plugin can set it. One a plugin cannot set, or with no JSON form,
+  goes in a properties change with no values, which Hangar answers with where to set it.
+- Keep Studio sends every own property a hydrate found apart, not only the first.
+- Import place's export carries each service's own properties as its root's `properties`.
+
+Hangar reads each value against the service's class as a project file's, keeps the ones that
+differ from the files (or the class default), and writes them as any property: the `$path`
+folder's `init.meta.json` with `"className"`, or the node's `$properties` through the CST edit,
+leaving out what the root project's syncback rules leave to Studio (`ignoreProperties`) and the
+keys a `$path` node's own `$properties` set. Nothing is gated: an older bridge's properties change
+still comes without values and is refused as before.
 
 ## Attach
 
@@ -1155,6 +1209,13 @@ with no `windows` crate in its tree.
   happened, then print how it ended, its Output since the start (`[server]` and `[client]` lines,
   other plugins' left out) and the code's result. It fails when the playtest does not start or
   stop or the code fails; a game that ends the playtest itself (StudioTestService:EndTest) is fine.
+- `syncback [project] --input FILE [--dry-run]`: write what a place or model file holds that the
+  files do not, without Studio, as Rojo 7.7's `rojo syncback` does (see Syncback). `.rbxl` or
+  `.rbxlx` for a project rooted at a DataModel, `.rbxm` or `.rbxmx` (one instance at its root) for
+  any other. It prints each file it wrote, created or deleted, what it left out and why, and the
+  journal folder (`serve`'s for that project). `--dry-run` prints what it would write and writes
+  nothing. A project with load errors is refused, since what it fails to read would look missing;
+  a file that could not be written exits nonzero.
 - `upload PLACE --replace [--env live|test] [--saved]`: builds a place of the game the current
   folder is in from its files alone and publishes it (`--saved`: a new version, unpublished), as
   `rojo upload` does, but through the Hangar app: a session of its own sends the same gated

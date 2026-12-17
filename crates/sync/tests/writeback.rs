@@ -1008,7 +1008,7 @@ fn a_missing_path_folder_is_named_as_missing() {
 }
 
 #[test]
-fn a_service_studio_cannot_copy_says_where_its_properties_go() {
+fn a_service_without_its_values_says_where_its_properties_go() {
     let (dir, mut tree) = open_fixture("place");
     let done = write_back(dir.path(), &mut tree, |t| {
         vec![
@@ -1020,11 +1020,82 @@ fn a_service_studio_cannot_copy_says_where_its_properties_go() {
     let skipped: Vec<String> = lines(&done.skipped);
     assert_eq!(
         skipped,
-        ["ServerScriptService: Studio cannot copy a service's properties; set them in src/server/init.meta.json"]
+        ["ServerScriptService: Studio did not send this service's properties (Hangar bridge 25 sends those it can); \
+             set them in src/server/init.meta.json"]
     );
     // A project file's refusal comes back with every edit there, so the host shows it once a session.
     let declared: Vec<String> = lines(&done.declared);
     assert_eq!(declared, ["ReplicatedStorage: it is declared in default.project.json; change it there"]);
+}
+
+/// A service's own properties as the bridge sends them (bridge 25).
+fn service(id: String, values: Value) -> Change {
+    Change::ServiceProperties { id, properties: values.as_object().unwrap().clone() }
+}
+
+/// A project of `tree` (the DataModel's children, as JSON text) and `extra` top-level keys, with
+/// `src/lighting` made.
+fn services_project(tree: &str, extra: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let project = format!(
+        "{{\n  \"name\": \"MyGame\",{extra}\n  \"tree\": {{\n    \"$className\": \"DataModel\",{tree}\n  }}\n}}\n"
+    );
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir_all(dir.path().join("src/lighting")).unwrap();
+    dir
+}
+
+#[test]
+fn a_services_own_properties_go_to_its_folders_meta_file_or_its_project_node() {
+    let tree = r#"
+    "Lighting": { "$path": "src/lighting" },
+    // Studio's gravity is written beside this comment.
+    "Workspace": { "$properties": { "Gravity": 100, "FallenPartsDestroyHeight": -50 } }"#;
+    let dir = services_project(tree, "");
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            service(id(t, "Lighting"), json!({ "Ambient": [0.5, 0.25, 0], "Brightness": 3 })),
+            service(id(t, "Workspace"), json!({ "Gravity": 150 })),
+        ]
+    });
+    assert!(done.skipped.is_empty() && done.declared.is_empty(), "{:?} {:?}", done.skipped, done.declared);
+    assert!(done.unwritten.is_empty());
+    // A $path folder's meta file names the class, or Rojo would read a Folder.
+    assert_eq!(
+        json(dir.path(), "src/lighting/init.meta.json"),
+        json!({ "className": "Lighting", "properties": { "Ambient": [0.5, 0.25, 0], "Brightness": 3 } })
+    );
+    let project = text(dir.path(), "default.project.json");
+    assert!(project.contains("// Studio's gravity is written beside this comment."), "{project}");
+    assert!(project.contains(r#""$properties": { "Gravity": 150, "FallenPartsDestroyHeight": -50 }"#), "{project}");
+    assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+    assert!(done.patch.is_some(), "the tree took the new values");
+
+    // Back at its default, the key goes.
+    let done = write_back(dir.path(), &mut tree, |t| vec![service(id(t, "Workspace"), json!({ "Gravity": 196.2 }))]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let project = text(dir.path(), "default.project.json");
+    assert!(project.contains(r#""$properties": { "FallenPartsDestroyHeight": -50 }"#), "{project}");
+}
+
+#[test]
+fn a_services_properties_the_syncback_rules_leave_to_studio_stay_there() {
+    let rules = r#"
+  "syncbackRules": { "ignoreProperties": { "Lighting": ["Brightness"] } },"#;
+    let dir = services_project(r#""Lighting": { "$properties": { "Ambient": [0, 0, 0] } }"#, rules);
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![service(id(t, "Lighting"), json!({ "Ambient": [1, 0, 0], "Brightness": 3, "ClockTime": "noon" }))]
+    });
+    let reasons: Vec<String> =
+        done.skipped.iter().chain(&done.declared).map(|s| format!("{}: {}", s.instance, s.reason)).collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons.iter().any(|r| r.starts_with("Lighting: Lighting.ClockTime expects")), "{reasons:?}");
+    assert!(reasons.contains(&"Lighting: the project's ignoreProperties leaves Brightness to Studio".into()));
+    assert_eq!(done.unwritten, [0], "the change was not written whole");
+    let project = text(dir.path(), "default.project.json");
+    assert!(project.contains(r#""$properties": { "Ambient": [1, 0, 0] }"#), "the rest is written: {project}");
 }
 
 /// A project mapping ServerScriptService to `src`, with `files` (path, content) in it.

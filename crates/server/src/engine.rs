@@ -415,8 +415,9 @@ pub enum Edited {
     /// two-way sync did not write it.
     Unwritten(String, NotWritten),
     /// A service property or attribute that Studio changed, as "<service> (<property>)" or
-    /// "<service> (attribute <name>)": Studio cannot copy a service and two-way sync never writes
-    /// its properties, so only Hangar's write from the files covers it.
+    /// "<service> (attribute <name>)", that the files do not hold: closing compares a service's
+    /// state instead of tracking its edits (Studio cannot copy a service), so it counts as written
+    /// only once the files hold it, through two-way sync (bridge 25) or Hangar's write from them.
     Service(String),
 }
 
@@ -1217,6 +1218,14 @@ pub fn short_hash(text: &str) -> String {
 /// `name` with only letters, digits and dashes, at most 40 characters.
 pub fn file_stem(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect()
+}
+
+/// The journal folder of the target `id` in `folder` under the data folder `data_dir`: one per
+/// target folder, so `hangar-sync syncback` journals where `hangar-sync serve` does.
+pub fn journal_folder(data_dir: &Path, id: &TargetId, folder: &Path) -> PathBuf {
+    let key = folder.to_string_lossy().to_lowercase().replace('/', "\\");
+    let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
+    data_dir.join("journal").join(name)
 }
 
 /// The place file (rbxl) the project in `folder` builds when synced in `mode`, in process and with
@@ -2111,11 +2120,9 @@ impl Server {
         Ok(done)
     }
 
-    /// The journal folder for a target's writeback, in the data folder: one per target folder.
+    /// The journal folder for a target's writeback (see `journal_folder`).
     fn journal(&self, id: &TargetId, target: &Target) -> PathBuf {
-        let key = target.folder.to_string_lossy().to_lowercase().replace('/', "\\");
-        let name = format!("{}-{}", file_stem(&id.to_string()), short_hash(key.trim_end_matches('\\')));
-        self.data_dir.join("journal").join(name)
+        journal_folder(&self.data_dir, id, &target.folder)
     }
 
     /// Resolve divergences (by `Divergence::key`, see `Status::sync`) in favor of the files,
@@ -4011,7 +4018,8 @@ fn relative_to(folder: &Path, path: &Path) -> String {
 }
 
 /// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
-/// "children": "<base64 rbxm>"}]}`. Untrusted: it came over the bridge port.
+/// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
+/// Untrusted: it came over the bridge port.
 fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
     use base64::Engine as _;
     let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;
@@ -4034,7 +4042,9 @@ fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
                     .map_err(|e| format!("{}: the model is not base64: {e}", path.join("/")))?,
                 _ => Vec::new(),
             };
-            Ok(ImportRoot { path, class, children })
+            // Read against the service's class as a project file's, which refuses what does not fit.
+            let properties = root.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+            Ok(ImportRoot { path, class, children, properties })
         })
         .collect()
 }

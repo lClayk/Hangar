@@ -2,16 +2,18 @@
 //! each container (a service, or StarterPlayerScripts and StarterCharacterScripts) with a `$path`
 //! of its own under `src/`, then every child Studio sent is written there as a Studio addition
 //! would be (`Tree::write_back`), so imported files follow the same ownership rules as two-way sync.
+//! A service's own properties go the same way, as two-way sync writes Studio's edit of one: those
+//! not at their default, in its folder's `init.meta.json`, or its node's `$properties` without one.
 
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use crate::{Change, FileChange, Skipped, Tree, dom};
 
 /// One container of the place, as the bridge sends it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ImportRoot {
     /// Its names from below the DataModel: `["ReplicatedStorage"]`,
     /// `["StarterPlayer", "StarterPlayerScripts"]`.
@@ -19,6 +21,8 @@ pub struct ImportRoot {
     pub class: String,
     /// An rbxm with one root per child Studio could serialize; empty for none.
     pub children: Vec<u8>,
+    /// A service's own properties a plugin can set, as a project file writes them (bridge 25).
+    pub properties: Map<String, Value>,
 }
 
 /// What `import` wrote, and what it could not.
@@ -80,6 +84,11 @@ pub fn import(folder: &Path, name: &str, roots: &[ImportRoot]) -> Result<Importe
     let mut tree = Tree::open(&project_file)?;
     let mut changes = Vec::new();
     let mut skipped = Vec::new();
+    for root in roots.iter().filter(|root| !root.properties.is_empty()) {
+        if let Some(id) = tree.find(&root.path) {
+            changes.push(Change::ServiceProperties { id, properties: root.properties.clone() });
+        }
+    }
     for (root, dom) in &doms {
         let Some(parent) = tree.find(&root.path) else {
             skipped.push(Skipped { instance: root.path.join("/"), reason: "it did not load from the project".into() });
@@ -160,23 +169,27 @@ mod tests {
                 path: vec!["ReplicatedStorage".into()],
                 class: "ReplicatedStorage".into(),
                 children: children(vec![shared]),
+                ..Default::default()
             },
             ImportRoot {
                 path: vec!["ServerScriptService".into()],
                 class: "ServerScriptService".into(),
                 children: children(vec![script("Script", "Main", "print(1)")]),
+                ..Default::default()
             },
             ImportRoot {
                 path: vec!["StarterPlayer".into(), "StarterPlayerScripts".into()],
                 class: "StarterPlayerScripts".into(),
                 children: children(vec![script("LocalScript", "Input", "print(2)")]),
+                ..Default::default()
             },
             ImportRoot {
                 path: vec!["Workspace".into()],
                 class: "Workspace".into(),
                 children: children(vec![InstanceBuilder::new("Part").with_name("Door")]),
+                ..Default::default()
             },
-            ImportRoot { path: vec!["Lighting".into()], class: "Lighting".into(), children: Vec::new() },
+            ImportRoot { path: vec!["Lighting".into()], class: "Lighting".into(), ..Default::default() },
         ];
         let imported = import(&folder, "MyGame", &roots).unwrap();
         assert!(imported.skipped.is_empty(), "{:?}", imported.skipped);
@@ -206,5 +219,43 @@ mod tests {
             let error = import(&dir.path().join("Other"), "Other", &[roots[3].clone(), bad]).unwrap_err();
             assert!(error.contains("does not import"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_services_own_properties_are_imported_where_two_way_sync_writes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("MyGame");
+        let properties = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let brightness = crate::writeback::default("Lighting", "Brightness").unwrap();
+        let at_default = crate::writeback::json_value("Lighting", "Brightness", brightness).unwrap();
+        let roots = vec![
+            ImportRoot {
+                path: vec!["Workspace".into()],
+                class: "Workspace".into(),
+                children: children(vec![InstanceBuilder::new("Part").with_name("Door")]),
+                properties: properties(json!({ "Gravity": 150 })),
+            },
+            ImportRoot {
+                path: vec!["Lighting".into()],
+                class: "Lighting".into(),
+                properties: properties(json!({ "Ambient": [0.5, 0.25, 0], "Brightness": at_default })),
+                ..Default::default()
+            },
+        ];
+        let imported = import(&folder, "MyGame", &roots).unwrap();
+        assert!(imported.skipped.is_empty(), "{:?}", imported.skipped);
+        let read = |path: &str| -> serde_json::Value {
+            crate::project::parse_json(&std::fs::read_to_string(folder.join(path)).unwrap()).unwrap()
+        };
+        // A service with a folder keeps them in its init.meta.json, one without in its node.
+        assert_eq!(
+            read("src/Workspace/init.meta.json"),
+            json!({ "className": "Workspace", "properties": { "Gravity": 150 } })
+        );
+        let lighting = &read("default.project.json")["tree"]["Lighting"];
+        assert_eq!(lighting["$properties"], json!({ "Ambient": [0.5, 0.25, 0] }), "at its default, left out");
+
+        let tree = Tree::open(&imported.project_file).unwrap();
+        assert!(tree.errors().is_empty(), "{:?}", tree.errors());
     }
 }

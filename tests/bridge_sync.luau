@@ -40,7 +40,7 @@ local IS_A = {
 }
 
 -- What ReflectionService says of a class: saved properties a plugin reads and writes.
-local PROPERTIES = { Part = { "Name", "Color", "Transparency" }, Workspace = { "Name" } }
+local PROPERTIES = { Part = { "Name", "Color", "Transparency" }, Workspace = { "Name", "Gravity" } }
 
 local Instance = {}
 local methods = {}
@@ -612,8 +612,9 @@ keep()
 check(batchesSent == 2, "the retry includes the property model")
 other.unwatch()
 
--- A service edit has a copy for its attributes and a separate marker for its properties.
--- The marker is deliberately unwritable. A project override stays in Studio too.
+-- Studio cannot copy a service, so its own properties go as their values (bridge 25), as a patch's
+-- `properties` carries them: Keep Studio sends the one the files have apart, which Hangar writes,
+-- and a project override Hangar refuses stays in Studio without restarting the choice.
 workspace.Gravity = 150
 local service = {
 	id = "w", name = "Workspace", className = "Workspace", ignoreUnknownInstances = true,
@@ -621,21 +622,39 @@ local service = {
 }
 local _, pending = other.hydrate({ service }, { { "StrokeSizingMode", "Thickness" }, { "Gravity" } })
 check(#pending.differs == 2, "the service and a project property differ")
+local values = nil
 other.watch(function(changes)
-	local unwritten, studioOnly = {}, {}
+	local refused = {}
 	for index, change in changes do
 		if change.id == "outline" then
-			table.insert(unwritten, index)
-			table.insert(studioOnly, index)
-		elseif change.id == "w" and change.model == nil then
-			table.insert(unwritten, index)
+			table.insert(refused, index)
+		elseif change.id == "w" and change.kind == "properties" and change.model == nil then
+			values = change.properties
 		end
 	end
-	check(#unwritten == 2 and #studioOnly == 1, "both permanent refusals were sent")
-	return { unwritten = unwritten, studioOnly = studioOnly }
+	return { unwritten = refused, studioOnly = refused }
 end)
 other.resolve({ keep = "studio", send = { "w", "outline" } })
+check(values ~= nil and values.Gravity == 150, "Keep Studio sends the service's Gravity as its value")
 check(other.isWatching() and other.takeRematch() == nil, "permanent refusals do not restart the choice")
+
+-- A live edit goes the same way; a value with no JSON form goes bare, for Hangar to say where it is set.
+local sentService = {}
+other.watch(function(changes)
+	for _, change in changes do
+		if change.id == "w" then
+			table.insert(sentService, change)
+		end
+	end
+	return { unwritten = {} }
+end)
+workspace.Gravity = 100
+other.flushNow()
+check(#sentService == 1 and sentService[1].properties.Gravity == 100, "an edit sends the service's new value")
+workspace.Gravity = {}
+other.flushNow()
+check(#sentService == 2 and sentService[2].properties == nil, "a value JSON cannot hold goes bare")
+workspace.Gravity = 150
 other.unwatch()
 
 -- A JSON module's Source and an addition in compiler output have no writable

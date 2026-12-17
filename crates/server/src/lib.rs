@@ -56,7 +56,7 @@ pub use engine::{
     BRIDGE_TTL, CHOOSE_BRIDGE, CLIENT_BRIDGE, Capture, CaptureEntry, Connection, Divergence, DivergenceKind, Event,
     Exit, Host, Keep, LogLine, MAX_PLACE_NAME, OutputLine, OutputPage, PLAYTEST_BRIDGE, Playtest, RenderError,
     RojoOffer, Route, SYNC_BRIDGE, SYNC_TIMEOUT, Server, Status, StudioWrite, TOOLS_BRIDGE, TargetId, WRITEBACK_BRIDGE,
-    aimed, dialect, file_stem, hangar_dialect, place_file, project_file, short_hash, two_syncs,
+    aimed, dialect, file_stem, hangar_dialect, journal_folder, place_file, project_file, short_hash, two_syncs,
 };
 pub use engine::{Edited, NotWritten, StudioOnly, Unchecked, Unsaved, UnsavedModel};
 pub use hangar_core::{Level, StudioSync, data_dir};
