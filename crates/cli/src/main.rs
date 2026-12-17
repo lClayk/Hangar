@@ -31,17 +31,19 @@ hangar-sync: Hangar Sync without the Hangar app
 Usage: hangar-sync <command> [options]
 
 Commands:
-  serve [project] [--port N] [--one-way]
+  serve [project] [--port N] [--one-way] [--open-scripts]
                                    Sync a Rojo project with Studio, both ways (files to Studio
                                    only with --one-way), and keep sourcemap.json current (port
-                                   34881 by default)
+                                   34881 by default); --open-scripts opens a synced script you
+                                   open in Studio in your default editor instead
   build [project] -o FILE [--watch]
                                    Build a .rbxl, .rbxlx, .rbxm or .rbxmx, again on every change
                                    with --watch
   build [project] --plugin NAME [--watch]
                                    Build an .rbxm or .rbxmx into Studio's Plugins folder
-  sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]
-                                   Write Rojo's sourcemap.json shape (stdout without -o)
+  sourcemap [project] [-o FILE] [--watch] [--include-non-scripts] [--absolute]
+                                   Write Rojo's sourcemap.json shape (stdout without -o), with
+                                   paths from the project's folder, or full with --absolute
   init [folder]                    Make a new Rojo project
   import [folder] [--port N] [--name NAME] [--studio PLACE]
                                    Make a project from the place open in Studio
@@ -82,9 +84,11 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     match command.as_str() {
-        "serve" => serve(Args::parse(rest, &["--port"], &["--one-way"])?),
+        "serve" => serve(Args::parse(rest, &["--port"], &["--one-way", "--open-scripts"])?),
         "build" => build(Args::parse(rest, &["--output", "--plugin"], &["--watch"])?),
-        "sourcemap" => sourcemap(Args::parse(rest, &["--output"], &["--watch", "--include-non-scripts"])?),
+        "sourcemap" => {
+            sourcemap(Args::parse(rest, &["--output"], &["--watch", "--include-non-scripts", "--absolute"])?)
+        }
         "init" => init(Args::parse(rest, &[], &[])?.folder()?),
         "import" => import(Args::parse(rest, &["--port", "--name", "--studio"], &[])?),
         "run" => run_luau(Args::parse(rest, &["--port", "--context", "--timeout"], &[])?),
@@ -204,6 +208,8 @@ struct Cli {
     places: PlaceRules,
     /// Places refused so far, each said once.
     refused: Mutex<HashSet<u64>>,
+    /// Open a synced script the user opens in Studio in the system's editor for it (--open-scripts).
+    open_scripts: bool,
 }
 
 /// Log lines too routine to print; everything else the server logs (errors, Studio edits written
@@ -246,6 +252,36 @@ impl Host for Cli {
     fn route_output(&self, _: &OutputBatch, _: Option<Connection>) -> Route {
         Route { target: self.target.clone(), ..Route::default() }
     }
+
+    /// With --open-scripts, as Rojo's Open Scripts Externally: the program the system opens .luau
+    /// files with. The server only names files it syncs.
+    fn open_script(&self, file: &Path) -> bool {
+        if !self.open_scripts {
+            return false;
+        }
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        match std::process::Command::new(opener).arg(file).spawn() {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("hangar-sync: could not open {}: {error}", file.display());
+                false
+            }
+        }
+    }
+}
+
+/// Whether a project's tree is a DataModel, as a place's is. One that cannot be read counts as a
+/// place, so serving it names what is wrong with it.
+fn is_place(project: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(project) else { return true };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else { return true };
+    json["tree"]["$className"] == "DataModel"
 }
 
 fn in_use(port: u16, error: impl std::fmt::Display) -> String {
@@ -274,7 +310,14 @@ fn serve(args: Args) -> Result<(), String> {
     let two_way = !args.switches.contains("--one-way");
     let ProjectInfo { name, places } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
-    let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
+    if !is_place(&folder.join(&file)) {
+        return Err(format!(
+            "{file} is a model project (its tree is not a DataModel), so there is no place to sync. Build it with \
+             hangar-sync build instead."
+        ));
+    }
+    let open_scripts = args.switches.contains("--open-scripts");
+    let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default(), open_scripts };
     let server = Server::new(server_dir()?, cli);
     listen(&server, port)?;
     server.add_target(&id, &folder, Some(file.clone()));
@@ -431,15 +474,22 @@ fn watch(tree: Tree, changed: impl FnMut(&Tree) + Send + 'static) -> Result<(), 
 fn sourcemap(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let all = args.switches.contains("--include-non-scripts");
+    let absolute = args.switches.contains("--absolute").then(|| folder.clone());
     let out = args.values.get("--output").map(PathBuf::from);
     let tree = Tree::open_as(&folder.join(&file), hangar_dialect(&folder))?;
-    let write = move |map: &serde_json::Value| match &out {
-        Some(out) => {
-            std::fs::write(out, map.to_string()).map_err(|e| format!("Could not write {}: {e}", out.display()))
-        }
-        None => {
-            println!("{map}");
-            Ok(())
+    let write = move |map: &serde_json::Value| {
+        let map = match &absolute {
+            Some(folder) => absolute_paths(map.clone(), folder),
+            None => map.clone(),
+        };
+        match &out {
+            Some(out) => {
+                std::fs::write(out, map.to_string()).map_err(|e| format!("Could not write {}: {e}", out.display()))
+            }
+            None => {
+                println!("{map}");
+                Ok(())
+            }
         }
     };
     let first = tree.sourcemap(all);
@@ -474,6 +524,36 @@ fn sourcemap(args: Args) -> Result<(), String> {
             errors = now;
         }
     })
+}
+
+/// A sourcemap with each of its `filePaths` made full from the project's `folder`, as `rojo
+/// sourcemap --absolute` writes them.
+fn absolute_paths(mut map: Value, folder: &Path) -> Value {
+    fn full(folder: &Path, path: &str) -> String {
+        let mut out = PathBuf::new();
+        for part in folder.join(path).components() {
+            match part {
+                std::path::Component::ParentDir => _ = out.pop(),
+                std::path::Component::CurDir => {}
+                part => out.push(part),
+            }
+        }
+        out.to_string_lossy().into_owned()
+    }
+    fn walk(node: &mut Value, folder: &Path) {
+        if let Some(paths) = node.get_mut("filePaths").and_then(Value::as_array_mut) {
+            for path in paths {
+                if let Some(text) = path.as_str() {
+                    *path = Value::String(full(folder, text));
+                }
+            }
+        }
+        for child in node.get_mut("children").and_then(Value::as_array_mut).into_iter().flatten() {
+            walk(child, folder);
+        }
+    }
+    walk(&mut map, folder);
+    map
 }
 
 const PROJECT_TEMPLATE: &str = r#"{
@@ -546,7 +626,13 @@ fn import(args: Args) -> Result<(), String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    let cli = Cli { target: None, name: name.clone(), places: PlaceRules::default(), refused: Mutex::default() };
+    let cli = Cli {
+        target: None,
+        name: name.clone(),
+        places: PlaceRules::default(),
+        refused: Mutex::default(),
+        open_scripts: false,
+    };
     let server = Server::new(server_dir()?, cli);
     listen(&server, port)?;
     println!("Waiting for Studio: click Hangar in its toolbar, then Connect on port {port}.");
@@ -894,6 +980,19 @@ mod tests {
     }
 
     #[test]
+    fn an_absolute_sourcemap_names_full_paths_down_the_tree() {
+        let map = json!({"name": "MyGame", "filePaths": ["default.project.json"], "children": [
+            {"name": "Shared", "filePaths": ["src/shared/init.luau", "../packages/x.luau"]}]});
+        let map = absolute_paths(map, Path::new("C:/Work/MyGame"));
+        // Compared as paths, whatever separator the system writes.
+        let path = |value: &Value| PathBuf::from(value.as_str().unwrap());
+        assert_eq!(path(&map["filePaths"][0]), PathBuf::from("C:/Work/MyGame/default.project.json"));
+        let shared = &map["children"][0]["filePaths"];
+        assert_eq!(path(&shared[0]), PathBuf::from("C:/Work/MyGame/src/shared/init.luau"));
+        assert_eq!(path(&shared[1]), PathBuf::from("C:/Work/packages/x.luau"));
+    }
+
+    #[test]
     fn arguments_take_values_switches_and_the_short_output() {
         let args: Vec<String> = ["game", "-o", "map.json", "--watch"].map(String::from).into();
         let parsed = Args::parse(&args, &["--output"], &["--watch"]).unwrap();
@@ -927,7 +1026,13 @@ mod tests {
         let Ok(other) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else { return };
         let port = other.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        let cli = Cli { target: None, name: "MyGame".into(), places: PlaceRules::default(), refused: Mutex::default() };
+        let cli = Cli {
+            target: None,
+            name: "MyGame".into(),
+            places: PlaceRules::default(),
+            refused: Mutex::default(),
+            open_scripts: false,
+        };
         let error = listen(&Server::new(dir.path().to_path_buf(), cli), port).unwrap_err();
         assert!(error.starts_with(&format!("Port {port} is taken")), "{error}");
     }

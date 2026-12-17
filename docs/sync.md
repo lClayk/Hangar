@@ -1066,7 +1066,7 @@ and import; there is nothing to sync, so the barrier passes at once. A machine w
 `hangar-sync` is Hangar Sync without the app: one binary (`crates/cli`) on Windows, macOS and Linux,
 with no `windows` crate in its tree.
 
-- `serve [project] [--port N] [--one-way]`: serve a Rojo project (a folder with a
+- `serve [project] [--port N] [--one-way] [--open-scripts]`: serve a Rojo project (a folder with a
   `*.project.json`, or the file) on the bridge port, 34881 by default, so pick another while the
   app runs. Two-way sync, the journal, the live `sourcemap.json`, the barrier, playtest sync off,
   Team Create lock, first-connect choice, all as in the app; every Studio that connects syncs this project, unless the project's
@@ -1074,7 +1074,10 @@ with no `windows` crate in its tree.
   serves, the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits
   written back; nothing else. It serves the control API (Attach) and sleeps between changes.
   `--one-way` turns two-way sync off (see Two-way switch): files reach Studio, Studio's edits stay
-  there, as with Rojo's default, and Keep Studio is refused.
+  there, as with Rojo's default, and Keep Studio is refused. `--open-scripts` opens a synced script
+  you open in Studio in the program the system opens its file with, and closes Studio's editor for
+  it, as Rojo's Open Scripts Externally does. A model project (its tree not a DataModel) is refused,
+  since there is no place to sync; build it instead.
 - `build [project] -o FILE [--watch]`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel,
   `.rbxm` or `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s). A file error
   (any `Tree::errors`) fails it with nothing written, each listed as `path: message`, as `rojo
@@ -1082,8 +1085,9 @@ with no `windows` crate in its tree.
   file name) builds into Studio's Plugins folder (`HANGAR_PLUGINS_DIR` overrides it) instead of
   `-o`, written beside it first so Studio never loads half of it. `--watch` builds again whenever
   the tree or its errors change, until Ctrl+C; while a file has an error the last build stays.
-- `sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]`: Rojo's sourcemap shape, to
-  stdout without `-o`; `--watch` rewrites it whenever it changes. File errors are listed on stderr
+- `sourcemap [project] [-o FILE] [--watch] [--include-non-scripts] [--absolute]`: Rojo's sourcemap
+  shape, to stdout without `-o`, paths from the project's folder (full with `--absolute`); `--watch`
+  rewrites it whenever it changes. File errors are listed on stderr
   but the map is still written, since luau-lsp is better served by most of one; without `--watch`
   they then fail the command.
 - `init [folder]`: a project file with server, client and shared folders, a script in each, and a
