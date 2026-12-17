@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use hangar_control::{
-    Call, Client, ClientError, ClientInfo, ControlServer, ImportFolder, LuauContext, LuauResult, OutputLine, Playtest,
-    ReadOutput, Register, RunLuau, SessionId, StudioCall, StudioTool, SyncCall, SyncReply,
+    Call, Client, ClientError, ClientInfo, ControlServer, EndSession, ImportFolder, LuauContext, LuauResult,
+    OutputLine, Playtest, ReadOutput, Register, RunLuau, SessionId, StudioCall, StudioTool, SyncCall, SyncReply,
 };
 use hangar_core::Level;
 use hangar_core::discover::{project_file, project_files};
@@ -619,6 +619,14 @@ impl Session {
 
     fn call<C: Call>(&self, call: &C) -> Result<C::Reply, String> {
         self.client.call(Some(self.id), call).map_err(|error| said(error, self.port))
+    }
+}
+
+/// Ends the session as the command ends, so the app shows no agent that is gone and closes a lane
+/// it opened for the command.
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.client.call(Some(self.id), &EndSession);
     }
 }
 
