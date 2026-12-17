@@ -1560,6 +1560,31 @@ fn names_a_file_cant_hold_are_written_clean_with_their_original_name_under_argon
 }
 
 #[test]
+fn what_glob_ignore_paths_leave_out_is_not_written_and_stays_in_studio() {
+    let dir = project_with(r#""globIgnorePaths": ["**/*.spec.luau"]"#, &[("Util.luau", "return 1")]);
+    let mut tree = open(dir.path());
+    let module = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 2");
+    let kit = InstanceBuilder::new("Folder").with_name("Kit").with_child(module("Kit.spec"));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![
+            added(at.clone(), model(module("Door.spec"))),
+            // A new instance is written whole or not at all.
+            added(at.clone(), model(kit)),
+            added(at, model(module("Door"))),
+            Change::Name { id: id(t, "ServerScriptService/Util"), name: "Util.spec".into() },
+        ]
+    });
+    assert_eq!(done.studio_only, [0, 1, 3]);
+    let reasons: Vec<&str> = done.skipped.iter().map(|s| s.reason.as_str()).collect();
+    assert!(reasons.len() == 3 && reasons.iter().all(|r| r.contains("globIgnorePaths")), "{reasons:?}");
+    assert!(reasons[0].starts_with("src/Door.spec.luau would match"), "{reasons:?}");
+    assert!(!dir.path().join("src/Door.spec.luau").exists() && !dir.path().join("src/Kit").exists());
+    assert_eq!(text(dir.path(), "src/Door.luau"), "return 2");
+    assert_eq!(text(dir.path(), "src/Util.luau"), "return 1");
+}
+
+#[test]
 fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let game = r#"{"name": "MyGame", "emitLegacyScripts": false,

@@ -360,7 +360,9 @@ Who owns what, and so where an edit goes:
   file, when its package.json names roblox-ts or `@rbxts/` packages: rbxtsc overwrites it, so the
   reason points at the .ts sources, and Studio tools give its instances no `file`), anything under
   `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
-  or moved there stays in Studio only, and the files of one moved there stay), instances made
+  or moved there stays in Studio only, and the files of one moved there stay), a new instance, rename
+  or move whose file or folder the `globIgnorePaths` of the project reading that folder leave out
+  (it would not read back, so it stays in Studio, whole, as other Studio-only edits), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. The first two hold until the project changes, so the log and the
   Studio hear each once per Studio session, but the agent call whose edit it was hears it every

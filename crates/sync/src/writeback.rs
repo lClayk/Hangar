@@ -882,10 +882,24 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Refused when the project's `globIgnorePaths` leave out `path`, where this batch would put a
+    /// file or folder: it would not read back, and its instance would drop out of the tree.
+    fn read_back(&self, path: &Path) -> Result<(), Refusal> {
+        match self.tree.ignores(path) {
+            true => Err(Refusal::StudioOnly(format!(
+                "{} would match the project's globIgnorePaths, so it would not read back; it stays in Studio",
+                self.shown(path)
+            ))),
+            false => Ok(()),
+        }
+    }
+
     /// Claims the path a new instance is written at (see `claim`). Where the project leaves that
     /// path to Studio, the addition is refused when the instance is its root, and the instance is
-    /// left out (false) when it is inside it.
+    /// left out (false) when it is inside it. A path `globIgnorePaths` leave out refuses the
+    /// addition (see `read_back`).
     fn claim_new(&mut self, path: &Path, root: bool) -> Result<bool, Refusal> {
+        self.read_back(path)?;
         match self.file_left(path) {
             Some(why) if root => Err(Refusal::Declared(why)),
             Some(_) => Ok(false),
@@ -1260,6 +1274,7 @@ impl<'a> Plan<'a> {
                 if meta.is_file() {
                     self.free(&meta, &meta_name)?;
                 }
+                self.read_back(&file.with_file_name(format!("{new_stem}{suffix}")))?;
                 self.rename(id, &file, format!("{new_stem}{suffix}"))?;
                 if let Some(original) = original {
                     self.original_name(meta.clone(), original)?;
@@ -1267,6 +1282,7 @@ impl<'a> Plan<'a> {
                 self.rename_meta(id, meta, meta_name);
             }
             Where::Dir(dir) => {
+                self.read_back(&dir.with_file_name(&new_stem))?;
                 self.rename(id, &dir, new_stem.clone())?;
                 if let Some(original) = original {
                     self.original_name(dir_meta(node, &dir), original)?;
@@ -1783,6 +1799,7 @@ impl<'a> Plan<'a> {
             if let Some(why) = self.file_left(&dir.join(&name)) {
                 return Err(Refusal::Declared(why));
             }
+            self.read_back(&dir.join(&name))?;
             let meta = meta_for(self.tree.dialect, node, &path);
             let file = matches!(from, Where::File(_));
             // Claimed, so another move or a new instance of this batch cannot land on it: a move

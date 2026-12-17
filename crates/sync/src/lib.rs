@@ -277,8 +277,8 @@ pub struct Tree {
     roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`.
     legacy: bool,
-    /// Each project node's `$path` and the `emitLegacyScripts` it is read with (see `legacy_in`).
-    legacies: HashMap<PathBuf, bool>,
+    /// How each project node's `$path` is read (see `legacy_in` and `ignores`).
+    path_rules: HashMap<PathBuf, snapshot::PathRules>,
     /// The root project's place rules (`servePlaceIds`, `blockedPlaceIds`, `placeId`, `gameId`).
     places: PlaceRules,
     /// What the root project leaves to Studio, which writeback does not write.
@@ -322,7 +322,7 @@ impl Tree {
             build_errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
-            legacies: HashMap::new(),
+            path_rules: HashMap::new(),
             places: PlaceRules::default(),
             syncback: Arc::default(),
             compiled: None,
@@ -344,7 +344,17 @@ impl Tree {
     /// The `emitLegacyScripts` the files in `dir` are read with: that of the project whose `$path`
     /// holds it most closely, else the root project's.
     pub(crate) fn legacy_in(&self, dir: &Path) -> bool {
-        dir.ancestors().find_map(|d| self.legacies.get(d).copied()).unwrap_or(self.legacy)
+        self.path_rules_of(dir).map_or(self.legacy, |rules| rules.legacy)
+    }
+
+    /// Whether the `globIgnorePaths` of the project whose `$path` holds `path` most closely leave
+    /// it out, so a file written there would not read back.
+    pub(crate) fn ignores(&self, path: &Path) -> bool {
+        self.path_rules_of(path).is_some_and(|rules| rules.ignores(path))
+    }
+
+    fn path_rules_of(&self, path: &Path) -> Option<&snapshot::PathRules> {
+        path.ancestors().find_map(|d| self.path_rules.get(d))
     }
 
     /// Why the root project does not load: its error, or that it is not there.
@@ -361,10 +371,10 @@ impl Tree {
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
         let (legacy, places, syncback) =
             (builder.legacy, std::mem::take(&mut builder.places), std::mem::take(&mut builder.syncback));
-        let legacies = std::mem::take(&mut builder.legacies);
+        let path_rules = std::mem::take(&mut builder.path_rules);
         // A failed root project loads nothing, so pruning would drop its own error too.
         if let Some(new) = &root {
-            (self.legacy, self.places, self.syncback, self.legacies) = (legacy, places, syncback, legacies);
+            (self.legacy, self.places, self.syncback, self.path_rules) = (legacy, places, syncback, path_rules);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();

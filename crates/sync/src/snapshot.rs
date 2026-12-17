@@ -463,9 +463,38 @@ pub(crate) const INIT_FILES: &[&str] = &[
 ];
 
 /// `globIgnorePaths` of one project: the last matching pattern wins, `!` re-includes.
-struct Ignore {
+pub(crate) struct Ignore {
     base: PathBuf,
     globs: Vec<(GlobMatcher, bool)>,
+}
+
+/// Whether any of `ignores` leaves out `path`.
+fn ignored_by(ignores: &[Ignore], path: &Path) -> bool {
+    ignores.iter().any(|ignore| {
+        let Ok(relative) = path.strip_prefix(&ignore.base) else { return false };
+        let mut ignored = false;
+        for (glob, negated) in &ignore.globs {
+            if glob.is_match(relative) {
+                ignored = !negated;
+            }
+        }
+        ignored
+    })
+}
+
+/// How the files under a project node's `$path` are read, which writing new ones there follows:
+/// the `emitLegacyScripts` and `globIgnorePaths` of the project that reads them (a nested
+/// project's own).
+pub(crate) struct PathRules {
+    pub legacy: bool,
+    ignores: Arc<Vec<Ignore>>,
+}
+
+impl PathRules {
+    /// Whether the project's `globIgnorePaths` leave out `path`.
+    pub fn ignores(&self, path: &Path) -> bool {
+        ignored_by(&self.ignores, path)
+    }
 }
 
 /// What applies while snapshotting inside a project (nested projects add to it).
@@ -606,16 +635,7 @@ impl Ctx {
     }
 
     fn ignored(&self, path: &Path) -> bool {
-        self.ignores.iter().any(|ignore| {
-            let Ok(relative) = path.strip_prefix(&ignore.base) else { return false };
-            let mut ignored = false;
-            for (glob, negated) in &ignore.globs {
-                if glob.is_match(relative) {
-                    ignored = !negated;
-                }
-            }
-            ignored
-        })
+        ignored_by(&self.ignores, path)
     }
 
     fn rule(&self, path: &Path) -> Option<&Rule> {
@@ -651,9 +671,9 @@ pub(crate) struct Builder<'a> {
     pub roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
-    /// The `emitLegacyScripts` each project node's `$path` is read with: a nested project's is its
-    /// own, for naming the script files Studio adds there.
-    pub legacies: HashMap<PathBuf, bool>,
+    /// How each project node's `$path` is read (a nested project's by its own rules), for writing
+    /// the files Studio adds there.
+    pub path_rules: HashMap<PathBuf, PathRules>,
     /// The root project's place rules.
     pub places: PlaceRules,
     /// The root project's syncback rules.
@@ -675,7 +695,7 @@ impl<'a> Builder<'a> {
             errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
-            legacies: HashMap::new(),
+            path_rules: HashMap::new(),
             places: PlaceRules::default(),
             syncback: Arc::default(),
             dialect,
@@ -755,7 +775,8 @@ impl<'a> Builder<'a> {
                 }
                 Some(kind) => {
                     // Before its files, so a nested project at the same path has the last word.
-                    self.legacies.insert(full.clone(), ctx.legacy);
+                    let rules = PathRules { legacy: ctx.legacy, ignores: ctx.ignores.clone() };
+                    self.path_rules.insert(full.clone(), rules);
                     if !ctx.ignored(&full) {
                         self.class_hint = spec
                             .class_name
