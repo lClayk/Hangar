@@ -7,6 +7,7 @@
 //! writes edits to synced instances back to their files (two-way sync).
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -734,6 +735,11 @@ pub struct ProfileArgs {
     context: LuauContext,
     file: Option<String>,
     dump: Option<String>,
+    /// For microprofiler: start a recording that later calls run alongside, or stop and read it.
+    record: Option<Record>,
+    /// For microprofiler: a capture to compare this one with, named as `dump` names one.
+    compare: Option<String>,
+    top: Option<usize>,
 }
 
 /// The `profile` tool: the script profiler, memory by tag, the scene's cost, or MicroProfiler.
@@ -792,8 +798,9 @@ pub fn profile(session: &Session, args: ProfileArgs, mut raw: Value) -> Result<S
 const KEPT_CAPTURES: usize = 10;
 
 /// `profile action microprofiler`: record the engine's frame timings (Edit mode, or a playtest's
-/// server or client) or read a dump (`dump`, a file in the working directory or a capture saved
-/// before, read in Edit mode), and sum them up. A recording, a client's too, is saved as a .gprx in
+/// server or client) for `seconds` or from `record` start to stop, or read a dump (`dump`, a file
+/// in the working directory or a capture saved before, read in Edit mode), and sum them up; with
+/// `compare`, also against another capture. A recording, a client's too, is saved as a .gprx in
 /// the data folder's `microprofiler`, the newest KEPT_CAPTURES kept.
 fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Result<String, String> {
     use base64::Engine as _;
@@ -801,27 +808,41 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
     let mut context = args.context;
     let mut source = None;
     if let Some(dump) = &args.dump {
-        let folder = session.folder();
-        let saved = captures.as_deref().and_then(|captures| hangar_sync::inside(captures, Path::new(dump)));
-        let path = [session.file(dump), saved]
-            .into_iter()
-            .flatten()
-            .find(|path| path.is_file())
-            .ok_or("dump names no file in your working directory, the system's temp folder or Hangar's captures")?;
-        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        if bytes.len() > hangar_control::MAX_MODEL {
-            return Err(format!("dump takes files up to {} MB", hangar_control::MAX_MODEL / (1024 * 1024)));
-        }
-        raw["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        let (path, data) = read_capture(session, captures.as_deref(), dump, "dump")?;
+        raw["data"] = json!(data);
         // Read in Edit mode, whatever runs: the dump holds what it measured.
         context = LuauContext::Edit;
-        source = Some(shown(&folder, &path.to_string_lossy()));
+        source = Some(path);
     }
+    let baseline = match &args.compare {
+        Some(compare) => Some(read_capture(session, captures.as_deref(), compare, "compare")?),
+        None => None,
+    };
     if let Some(object) = raw.as_object_mut() {
         object.remove("dump");
+        object.remove("compare");
+        // Compared scope by scope, so both sides list every scope they can.
+        if baseline.is_some() {
+            object.insert("top".into(), json!(MAX_SCOPES));
+        }
     }
+    if args.record == Some(Record::Start) {
+        let result = call(session, StudioTool::Microprofiler, raw, context)?.result;
+        let most = result["most"].as_u64().unwrap_or(30);
+        let mut out = format!(
+            "MicroProfiler is recording in {}. Run what you want measured, then profile action microprofiler \
+             record stop (it stops by itself after {most} s and keeps the frames for stop).",
+            peer(context)
+        );
+        if result["streams"] == false {
+            out.push_str(" This Studio cannot stream, so stop reads only the last frames Studio kept.");
+        }
+        return Ok(out);
+    }
+    let filter = raw.get("filter").cloned();
     let result = call(session, StudioTool::Microprofiler, raw, context)?.result;
-    let mut out = microprofiler_text(&result, source.as_deref(), context);
+    let top = args.top.unwrap_or(TOP_SCOPES);
+    let mut out = microprofiler_text(&result, source.as_deref(), context, top);
     if let Some(data) = result["data"].as_str() {
         let captures = captures.ok_or("No data folder found; set HANGAR_DATA_DIR")?;
         let capture = base64::engine::general_purpose::STANDARD
@@ -830,13 +851,57 @@ fn microprofiler(session: &Session, args: &ProfileArgs, mut raw: Value) -> Resul
         let path = save_capture(&captures, &capture, context)?;
         let _ = write!(
             out,
-            "\nCapture: {} (the newest {KEPT_CAPTURES} are kept; dump reads it again).",
+            "\nCapture: {} (the newest {KEPT_CAPTURES} are kept; dump reads it again, compare measures against it).",
             shown(&session.folder(), &path.to_string_lossy())
         );
     } else if let Some(unsaved) = result["unsaved"].as_str() {
         let _ = write!(out, "\nNot saved: {unsaved}.");
     }
+    if let Some((path, data)) = baseline {
+        let mut raw = json!({"data": data, "top": MAX_SCOPES});
+        if let Some(filter) = filter {
+            raw["filter"] = filter;
+        }
+        let before = call(session, StudioTool::Microprofiler, raw, LuauContext::Edit)?.result;
+        out.push('\n');
+        out.push_str(&compared_text(&before, &result, &path, args.top.unwrap_or(COMPARED_SCOPES)));
+    }
     Ok(out)
+}
+
+/// Scopes a MicroProfiler summary lists by default, at most, and that a comparison lists.
+const TOP_SCOPES: usize = 20;
+const MAX_SCOPES: usize = 100;
+const COMPARED_SCOPES: usize = 10;
+
+/// A capture named by `dump` or `compare` (`what`): a file in the working directory or one Hangar
+/// saved, as it is shown and as base64 for Studio to read.
+fn read_capture(
+    session: &Session,
+    captures: Option<&Path>,
+    name: &str,
+    what: &str,
+) -> Result<(String, String), String> {
+    use base64::Engine as _;
+    let saved = captures.and_then(|captures| hangar_sync::inside(captures, Path::new(name)));
+    let path = [session.file(name), saved].into_iter().flatten().find(|path| path.is_file()).ok_or_else(|| {
+        format!("{what} names no file in your working directory, the system's temp folder or Hangar's captures")
+    })?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if bytes.len() > hangar_control::MAX_MODEL {
+        return Err(format!("{what} takes files up to {} MB", hangar_control::MAX_MODEL / (1024 * 1024)));
+    }
+    let shown = shown(&session.folder(), &path.to_string_lossy());
+    Ok((shown, base64::engine::general_purpose::STANDARD.encode(&bytes)))
+}
+
+/// Where a MicroProfiler capture ran, as a reply names it.
+fn peer(context: LuauContext) -> &'static str {
+    match context {
+        LuauContext::Edit => "Studio",
+        LuauContext::Server => "the playtest's server",
+        LuauContext::Client => "a client",
+    }
 }
 
 /// Save a capture as `<folder>/<milliseconds>-<context>.gprx`, then delete all but the newest
@@ -869,19 +934,19 @@ fn save_capture(folder: &Path, capture: &[u8], context: LuauContext) -> Result<P
     Ok(path)
 }
 
-/// A MicroProfiler summary (see MicroProfiler.luau) as text: what was read, frame times, then the
-/// scopes by self time, one per line.
-fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext) -> String {
+/// A MicroProfiler summary (see MicroProfiler.luau) as text: what was read, frame times, the
+/// `top` scopes by self time, one per line, then what each of the slowest frames spent its time on.
+fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext, top: usize) -> String {
     let number = |key: &str| result[key].as_f64().unwrap_or(0.0);
     let frames = result["frames"].as_u64().unwrap_or(0);
-    let peer = match context {
-        LuauContext::Edit => "Studio",
-        LuauContext::Server => "the playtest's server",
-        LuauContext::Client => "a client",
-    };
     let mut out = match dump {
         Some(dump) => format!("Read {dump}: {frames} frames ({} s).", number("seconds")),
-        None => format!("Recorded {} s in {peer}: {frames} frames ({} s).", number("recorded"), number("seconds")),
+        None => format!(
+            "Recorded {} s in {}: {frames} frames ({} s).",
+            number("recorded"),
+            peer(context),
+            number("seconds")
+        ),
     };
     let _ = write!(
         out,
@@ -906,7 +971,8 @@ fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext) 
     if let Some(note) = result["note"].as_str() {
         let _ = write!(out, "\n{note}");
     }
-    let scopes = result["scopes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let all = result["scopes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let scopes = &all[..all.len().min(top)];
     if scopes.is_empty() {
         out.push_str("\nNo scopes matched.");
         return out;
@@ -918,17 +984,77 @@ fn microprofiler_text(result: &Value, dump: Option<&str>, context: LuauContext) 
     );
     for scope in scopes {
         let own = scope["self"].as_f64().unwrap_or(0.0);
-        let name = match text(&scope["group"]) {
-            "" => text(&scope["name"]).to_string(),
-            group => format!("{group}/{}", text(&scope["name"])),
-        };
         let calls = scope["count"].as_u64().unwrap_or(0);
-        let _ = write!(out, "\n{own:>9.2} {:>7.2} {calls:>7}  {name}", own / per);
+        let _ = write!(out, "\n{own:>9.2} {:>7.2} {calls:>7}  {}", own / per, scope_name(scope));
     }
     let left = result["listed"].as_u64().unwrap_or(0).saturating_sub(scopes.len() as u64);
     let skipped = result["skipped"].as_u64().unwrap_or(0);
     if left + skipped > 0 {
         let _ = write!(out, "\n{left} more, and {skipped} idle or filtered out.");
+    }
+    let spikes = result["spikes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !spikes.is_empty() {
+        let _ = write!(out, "\nThe slowest frames, against the {} ms median, by self time in each:", number("median"));
+        for spike in spikes {
+            let spent: Vec<String> = spike["scopes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|scope| format!("{} {:.2}", scope_name(scope), scope["self"].as_f64().unwrap_or(0.0)))
+                .collect();
+            let _ = write!(out, "\n  frame {}, {} ms: {}", spike["frame"], spike["ms"], spent.join(", "));
+        }
+    }
+    out
+}
+
+/// A scope as a summary lists it: `group/name`, or its name alone.
+fn scope_name(scope: &Value) -> String {
+    match text(&scope["group"]) {
+        "" => text(&scope["name"]).to_string(),
+        group => format!("{group}/{}", text(&scope["name"])),
+    }
+}
+
+/// How `after` differs from `before`, a capture read from `baseline`: frame times, then the `top`
+/// scopes whose time a frame changed most, which compares captures of different lengths.
+fn compared_text(before: &Value, after: &Value, baseline: &str, top: usize) -> String {
+    let change = |key: &str| {
+        let (was, now) = (before[key].as_f64().unwrap_or(0.0), after[key].as_f64().unwrap_or(0.0));
+        let percent = if was > 0.0 { format!(" ({:+.0}%)", (now - was) / was * 100.0) } else { String::new() };
+        format!("{key} {was} to {now} ms{percent}")
+    };
+    let mut out = format!(
+        "Against {baseline} ({} frames): {}, {}, {}, {}.",
+        before["frames"],
+        change("mean"),
+        change("median"),
+        change("p95"),
+        change("max")
+    );
+    // Each side's ms a frame by scope.
+    let per_frame = |summary: &Value| -> BTreeMap<String, f64> {
+        let frames = summary["read"].as_u64().or_else(|| summary["frames"].as_u64()).unwrap_or(1).max(1) as f64;
+        let scopes = summary["scopes"].as_array().into_iter().flatten();
+        scopes.map(|scope| (scope_name(scope), scope["self"].as_f64().unwrap_or(0.0) / frames)).collect()
+    };
+    let (was, now) = (per_frame(before), per_frame(after));
+    let mut changed: Vec<(&String, f64, f64)> = was
+        .keys()
+        .chain(now.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|name| (name, was.get(name).copied().unwrap_or(0.0), now.get(name).copied().unwrap_or(0.0)))
+        .filter(|(_, was, now)| (now - was).abs() >= 0.005)
+        .collect();
+    changed.sort_by(|a, b| (b.2 - b.1).abs().total_cmp(&(a.2 - a.1).abs()));
+    if changed.is_empty() {
+        out.push_str(" No scope changed by 0.01 ms a frame or more.");
+        return out;
+    }
+    out.push_str("\nScopes that changed most, ms a frame then and now:");
+    for (name, was, now) in changed.into_iter().take(top) {
+        let _ = write!(out, "\n{:>+8.2} {was:>8.2} {now:>8.2}  {name}", now - was);
     }
     out
 }
@@ -2323,15 +2449,20 @@ mod tests {
         let result = json!({"recorded": 1, "frames": 6, "read": 2, "seconds": 0.27, "mean": 66.7, "median": 66.5,
             "p95": 70.0, "max": 70.0, "worst": 812, "listed": 3, "skipped": 5,
             "scopes": [{"name": "stepContacts", "group": "Physics", "self": 12.5, "count": 40},
-                {"name": "Render", "group": "", "self": 3.0, "count": 2}]});
-        let text = microprofiler_text(&result, None, LuauContext::Server);
+                {"name": "Render", "group": "", "self": 3.0, "count": 2}],
+            "spikes": [{"frame": 812, "ms": 70.0, "scopes": [{"name": "stepContacts", "group": "Physics", "self": 9.25},
+                {"name": "Render", "group": "", "self": 1.5}]}]});
+        let text = microprofiler_text(&result, None, LuauContext::Server, 20);
         assert!(text.starts_with("Recorded 1 s in the playtest's server: 6 frames (0.27 s). Frame time: 66.7 ms mean"));
         assert!(text.contains("(absolute frame 812). About 15 frames a second"), "{text}");
         assert!(text.contains("\nReading stopped after 2 of the 6 frames"), "{text}");
         assert!(
             text.contains("\n    12.50    6.25      40  Physics/stepContacts\n     3.00    1.50       2  Render\n")
         );
-        assert!(text.ends_with("\n1 more, and 5 idle or filtered out."), "{text}");
+        assert!(text.contains("\n1 more, and 5 idle or filtered out."), "{text}");
+        assert!(text.ends_with("by self time in each:\n  frame 812, 70.0 ms: Physics/stepContacts 9.25, Render 1.50"));
+        let fewer = microprofiler_text(&result, None, LuauContext::Server, 1);
+        assert!(fewer.contains("\n2 more, and 5 idle"), "a comparison asks for every scope, then lists top: {fewer}");
 
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..KEPT_CAPTURES + 2 {
@@ -2342,6 +2473,24 @@ mod tests {
         assert!(newest.to_string_lossy().ends_with("-client.gprx"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT_CAPTURES);
         assert!(newest.is_file(), "the newest stays");
+    }
+
+    #[test]
+    fn a_comparison_lists_the_scopes_whose_time_a_frame_changed_most() {
+        let scope = |name: &str, own: f64| json!({"name": name, "group": "", "self": own});
+        let before = json!({"frames": 10, "read": 10, "mean": 20.0, "median": 18.0, "p95": 30.0, "max": 40.0,
+            "scopes": [scope("Physics", 50.0), scope("Render", 30.0), scope("Gone", 10.0)]});
+        // Twice as many frames: Physics costs the same a frame, Render less, New is new.
+        let after = json!({"frames": 20, "read": 20, "mean": 15.0, "median": 15.0, "p95": 20.0, "max": 40.0,
+            "scopes": [scope("Physics", 100.0), scope("Render", 20.0), scope("New", 4.0)]});
+        let text = compared_text(&before, &after, "old.gprx", 10);
+        assert!(text.starts_with("Against old.gprx (10 frames): mean 20 to 15 ms (-25%), median 18 to 15 ms (-17%)"));
+        assert!(text.contains("max 40 to 40 ms (+0%)."), "{text}");
+        assert!(
+            text.ends_with("\n   -2.00     3.00     1.00  Render\n   -1.00     1.00     0.00  Gone\n   +0.20     0.00     0.20  New"),
+            "{text}"
+        );
+        assert!(compared_text(&before, &before, "a", 10).ends_with("No scope changed by 0.01 ms a frame or more."));
     }
 
     #[test]

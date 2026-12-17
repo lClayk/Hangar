@@ -125,6 +125,8 @@ const SHARED_BRIDGE: u32 = 21;
 const UNSAVED_BRIDGE: u32 = 21;
 /// How long an export or a render may take in Studio.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a MicroProfiler capture may take: up to 30 s recorded, 25 s read, then posted.
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long saving what lives only in a Studio may take: a large Terrain goes in several tiles.
 const UNSAVED_TIMEOUT: Duration = Duration::from_secs(120);
 /// The first bridge that runs Luau, Studio tools and renders in a playtest's client, Luau among the
@@ -137,6 +139,9 @@ const CAPTURE_BRIDGE: u32 = 21;
 /// The first bridge that frames a render's instance from an `angle`, adds to or removes from the
 /// selection (`mode`) and generates custom parts (`groups`); an older one ignores each.
 const ANGLE_BRIDGE: u32 = 23;
+/// The first bridge whose MicroProfiler records across calls (`record`), for up to 30 s, and
+/// describes the slowest frames.
+const SPIKES_BRIDGE: u32 = 24;
 /// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
 /// (`seconds`); an older one would call the tool unknown and take one image.
 pub const PROFILER_BRIDGE: u32 = 21;
@@ -2442,9 +2447,11 @@ impl Server {
             }
             reply
         };
-        let posts = tool == "microprofiler" && !args.contains_key("data");
+        let starts = args.get("record").is_some_and(|record| record == "start");
+        let posts = tool == "microprofiler" && !args.contains_key("data") && !starts;
         if tool == "save" || posts {
-            let upload = self.run_for_upload(bridge, "tool", Value::Object(args));
+            let timeout = if posts { PROFILE_TIMEOUT } else { EXPORT_TIMEOUT };
+            let upload = self.run_for_upload_within(bridge, "tool", Value::Object(args), timeout);
             return Ok((note(upload.map_err(|error| self.unknown_to_old(bridge, error))?), None));
         }
         let timeout = if tool == "generate" { GENERATE_TIMEOUT } else { LUAU_TIMEOUT };
@@ -2715,7 +2722,18 @@ impl Server {
     /// Run a command whose result is too large for a poll: the bridge posts it to /upload, then
     /// answers the command.
     fn run_for_upload(&self, bridge: u64, action: &str, args: Value) -> Result<Value, String> {
-        let (_, mut uploads) = self.link.run_uploading(bridge, action, args, EXPORT_TIMEOUT)?;
+        self.run_for_upload_within(bridge, action, args, EXPORT_TIMEOUT)
+    }
+
+    /// `run_for_upload`, waiting up to `timeout`.
+    fn run_for_upload_within(
+        &self,
+        bridge: u64,
+        action: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let (_, mut uploads) = self.link.run_uploading(bridge, action, args, timeout)?;
         uploads.pop().ok_or_else(|| "Studio did not send its result".to_string())
     }
 
@@ -3775,7 +3793,8 @@ const CHANGE_TOOLS: [&str; 11] =
 /// lacks it only calls unknown.
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     if tool == "microprofiler" {
-        return PROFILER_BRIDGE;
+        let long = args.get("seconds").and_then(Value::as_f64).is_some_and(|seconds| seconds > 10.0);
+        return if args.contains_key("record") || long { SPIKES_BRIDGE } else { PROFILER_BRIDGE };
     } else if (tool == "selection" && args.contains_key("mode")) || (tool == "generate" && args.contains_key("groups"))
     {
         return ANGLE_BRIDGE;

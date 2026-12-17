@@ -465,14 +465,16 @@ fn all() -> Vec<(Offered, Value)> {
             Effect::Reads,
             "Measure performance. script: sample Luau for seconds and list the functions taking \
                 the most time. memory: MB by memory tag. scene: what the scene costs (a Studio beta). \
-                microprofiler: record the engine's CPU timings for seconds (at most 10) and list frame times \
-                and the costliest scopes; dump reads a saved capture again.",
+                microprofiler: record the engine's CPU timings for seconds (at most 30), or from record start to \
+                stop around other calls, and list frame times, the costliest scopes and what the slowest frames \
+                spent theirs on; dump reads a saved capture again, compare measures against an earlier one.",
             &["action"],
             json!({
                 "action": {"type": "string", "enum": ["script", "memory", "scene", "microprofiler"]},
                 "context": context,
                 "player": player,
-                "seconds": {"type": "number", "minimum": 0.1, "maximum": 15, "description": "Default 1"},
+                "seconds": {"type": "number", "minimum": 0.1, "maximum": 30, "description": "Default 1; script \
+                    at most 15"},
                 "frequency": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Samples per \
                     second; default 1000"},
                 "filter": {"type": "string", "description": "Only functions (microprofiler: scopes) whose name \
@@ -484,6 +486,10 @@ fn all() -> Vec<(Offered, Value)> {
                     to your folder"},
                 "dump": {"type": "string", "description": "For microprofiler: a capture to read instead (a \
                     .gprx, or one Hangar saved)"},
+                "record": {"type": "string", "enum": ["start", "stop"], "description": "For microprofiler: \
+                    record across calls; stops by itself after 30 s"},
+                "compare": {"type": "string", "description": "For microprofiler: an earlier capture to compare \
+                    with, as dump names one"},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "For memory"},
                 "mode": {"type": "string", "enum":
                     ["all", "instances", "scripts", "unparented", "triangles", "animations", "audio"]}

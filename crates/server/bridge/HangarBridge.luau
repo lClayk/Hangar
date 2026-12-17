@@ -105,7 +105,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 23
+local VERSION = 24
 -- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
 -- counts another build of this VERSION as the one before it.
 local BUILD = ""
@@ -2139,11 +2139,11 @@ local serverActions = {
 		return if args.client ~= nil then toClient("luau", args) else luau(args)
 	end,
 	-- A client's MicroProfiler recording is read from it in parts and posted to /upload with its
-	-- summary, as Edit mode and a server post theirs.
+	-- summary, as Edit mode and a server post theirs; starting one posts nothing.
 	tool = function(args)
 		if args.client == nil then
 			return Tools.run(args)
-		elseif args.tool ~= "microprofiler" or args.data ~= nil then
+		elseif args.tool ~= "microprofiler" or args.data ~= nil or args.record == "start" then
 			return toClient("tool", args)
 		end
 		local player = clientOf(args.client)
