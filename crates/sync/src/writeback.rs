@@ -623,6 +623,8 @@ struct Plan<'a> {
     /// What went into `claimed`, `written` and `converted`, in order, so `back_to` can take an
     /// addition's out without a copy of them for each.
     inserted: Vec<Inserted>,
+    /// Whether each folder looked at holds scripts, all `.lua` (see `Plan::lua_in`).
+    lua_dirs: HashMap<PathBuf, Option<bool>>,
 }
 
 enum Inserted {
@@ -662,6 +664,7 @@ impl<'a> Plan<'a> {
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
             inserted: Vec::new(),
+            lua_dirs: HashMap::new(),
         }
     }
 
@@ -1642,9 +1645,9 @@ impl<'a> Plan<'a> {
             } else if context.is_none() {
                 props.insert("RunContext".into(), enum_item("RunContext", "Legacy"));
             }
-            let suffix = match former {
-                Some(Form::Lua) => suffix.strip_suffix('u').unwrap_or(suffix),
-                _ => suffix,
+            let suffix = match former == Some(Form::Lua) || self.lua_in(dir) {
+                true => suffix.strip_suffix('u').unwrap_or(suffix),
+                false => suffix,
             };
             let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
                 true => (None, dir.join(file_for(dialect, &stem, suffix)?), dir.join(format!("{stem}.meta.json"))),
@@ -1711,6 +1714,31 @@ impl<'a> Plan<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a new script in `dir` is written as `.lua`: the scripts beside it are all `.lua`, or,
+    /// where there are none (a new folder), those of the nearest folder above it in the project
+    /// that has some. Anything else gets `.luau`.
+    fn lua_in(&mut self, dir: &Path) -> bool {
+        let base = self.base.clone();
+        for at in dir.ancestors().take_while(|at| at.starts_with(&base)) {
+            let found = self.lua_dirs.entry(at.to_path_buf()).or_insert_with(|| {
+                let names = std::fs::read_dir(at).into_iter().flatten().flatten().map(|entry| entry.file_name());
+                let mut lua = None;
+                for name in names {
+                    match Path::new(&name).extension().and_then(|ext| ext.to_str()) {
+                        Some("luau") => return Some(false),
+                        Some("lua") => lua = Some(true),
+                        _ => {}
+                    }
+                }
+                lua
+            });
+            if let Some(lua) = *found {
+                return lua;
+            }
+        }
+        false
     }
 
     /// A meta file for the new instance `at` (a script or directory), when it has properties or

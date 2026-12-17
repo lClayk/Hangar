@@ -323,7 +323,9 @@ Who owns what, and so where an edit goes:
   when Studio sends an edit inside it, so one whose instances Studio never changed keeps its bytes,
   even where Studio would save it differently.
 - A new instance under a folder the files own: a new file, named by the rules the tree is read
-  with (Rojo's or Argon's) so it reads back as what it is. Scripts get `.luau` with the suffix
+  with (Rojo's or Argon's) so it reads back as what it is. Scripts get `.luau` (`.lua` where the
+  scripts beside them are all `.lua`, or in a new folder those of the nearest folder above that has
+  any) with the suffix
   their class, `RunContext` and the `emitLegacyScripts` of the project that reads the folder call for (a
   `.server` or `.client` script moved into a project with another setting is written new there, and
   a folder holding one is not moved); a `RunContext` no suffix gives goes in the meta file: Legacy

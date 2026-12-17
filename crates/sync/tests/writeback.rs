@@ -1585,6 +1585,29 @@ fn what_glob_ignore_paths_leave_out_is_not_written_and_stays_in_studio() {
 }
 
 #[test]
+fn new_scripts_are_lua_where_the_scripts_beside_them_are() {
+    let module = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 2");
+    let kit = InstanceBuilder::new("Folder")
+        .with_name("Kit")
+        .with_child(InstanceBuilder::new("Script").with_name("Main").with_property("Source", "print(1)"));
+    let dir = project(&[("Old.lua", "return 1"), ("Mixed/A.lua", "return 1"), ("Mixed/B.luau", "return 1")]);
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![
+            added(at.clone(), model(module("New"))),
+            // A new folder has no scripts yet: the folder above it has.
+            added(at, model(kit)),
+            added(id(t, "ServerScriptService/Mixed"), model(module("C"))),
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/New.lua"), "return 2");
+    assert_eq!(text(dir.path(), "src/Kit/Main.server.lua"), "print(1)");
+    assert_eq!(text(dir.path(), "src/Mixed/C.luau"), "return 2");
+}
+
+#[test]
 fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let game = r#"{"name": "MyGame", "emitLegacyScripts": false,
