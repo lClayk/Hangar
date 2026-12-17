@@ -113,10 +113,11 @@ local BUILD = ""
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
 local hangarPort = DEFAULT_PORT_HANGAR
--- 127.0.0.1, where Hangar listens: Hangar ends each connection after its answer, and Studio tries
--- localhost's IPv6 address first, so every new connection there waited 200 ms for IPv4.
+-- localhost: Studio refuses HttpService requests to an IP address such as 127.0.0.1. Hangar listens
+-- on [::1] as well as 127.0.0.1, since Studio tries localhost's IPv6 address first and would wait
+-- 200 ms for IPv4 on each new connection.
 local function url(path: string): string
-	return `http://127.0.0.1:{hangarPort}/{path}`
+	return `http://localhost:{hangarPort}/{path}`
 end
 -- Ask Hangar to end this DataModel's held poll, so the next poll reports what just changed (set below,
 -- once the bridge has its id).
@@ -2726,6 +2727,9 @@ end
 -- Whether this place file was built over the published place, taken out with the token at load.
 local overPublished = false
 
+-- Whether the Output has said why a request to Hangar failed, which it says once a session.
+local warnedRefused = false
+
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
@@ -2734,6 +2738,15 @@ local function ask(path: string, body: any): { [string]: any }?
 		Headers = { ["Content-Type"] = "application/json" },
 		Body = HttpService:JSONEncode(body),
 	})
+	-- While Hangar is not running the connection fails, as expected. Anything else (Studio refusing
+	-- the request) would leave the bridge asking in silence.
+	if not ok and not warnedRefused then
+		local problem = tostring(response)
+		if not string.find(problem, "ConnectFail", 1, true) and not string.find(problem, "NetFail", 1, true) then
+			warnedRefused = true
+			warn(`Hangar Sync could not reach Hangar: {problem}`)
+		end
+	end
 	if not ok or not response.Success then
 		return nil
 	end

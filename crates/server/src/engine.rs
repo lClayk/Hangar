@@ -1203,7 +1203,7 @@ impl Server {
         })
     }
 
-    /// Serve the bridges on 127.0.0.1:`port`. Fails when another program holds it.
+    /// Serve the bridges on `port` at localhost (see `bridge::serve`). Fails when another program holds it.
     pub fn listen(self: &Arc<Self>, port: u16) -> std::io::Result<()> {
         let port = bridge::serve(Arc::clone(self), port)?;
         self.lock().bridge_port = Some(port);
