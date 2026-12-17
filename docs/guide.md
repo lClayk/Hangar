@@ -212,7 +212,7 @@ hangar-sync plugin install   # once, then restart Studio
 hangar-sync serve MyGame     # port 34881
 ```
 
-In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or model files), `sourcemap --watch` and `import`.
+In Studio, click Hangar in the Plugins tab, then Connect. Also `build` (place or model files, `--plugin`, `--watch`), `sourcemap --watch`, `import`, `run` (Luau in the connected Studio) and `playtest`.
 
 **Hangar MCP** (`cargo build -p hangar-mcp --release`): add `HangarMCP` to your agent as a stdio server. It uses whatever owns the bridge port:
 
