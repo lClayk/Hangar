@@ -275,10 +275,18 @@ pub fn process_name(pid: u32) -> Option<String> {
     Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned())
 }
 
-/// Force-end one process (SIGKILL). Callers check first that it is a process Hangar started.
-pub fn kill_process(pid: u32) -> io::Result<()> {
-    // SAFETY: a plain signal send.
-    if unsafe { libc::kill(pid as c_int, libc::SIGKILL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+/// Force-end Studio `pid` and the playtest Studios in `children` (SIGKILL); `pid` ending decides the
+/// answer. Callers check first that these are Studios Hangar started. Unlike on Windows, no lock is
+/// taken first: where Studio on macOS guards refreshing its sign-in is not known.
+pub fn end_studios(pid: u32, children: &[u32]) -> io::Result<()> {
+    let kill = |each: u32| {
+        // SAFETY: a plain signal send.
+        if unsafe { libc::kill(each as c_int, libc::SIGKILL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    };
+    for child in children {
+        let _ = kill(*child);
+    }
+    kill(pid)
 }
 
 /// Block until the process exits; returns at once when it is already gone. A kqueue waits on it,

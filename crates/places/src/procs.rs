@@ -19,7 +19,7 @@ pub fn no_window(command: &mut Command) {
 
 #[cfg(windows)]
 pub use platform::{
-    Job, children, clients_of, connection_owner, each_process, kill_process, listeners, parent_process, process_name,
+    Job, children, clients_of, connection_owner, each_process, end_studios, listeners, parent_process, process_name,
     studio_pids, wait_exit,
 };
 
@@ -28,7 +28,7 @@ pub use platform::{
 mod platform;
 #[cfg(target_os = "macos")]
 pub use platform::{
-    Job, clients_of, connection_owner, kill_process, listeners, parent_process, pids, process_name, wait_exit,
+    Job, clients_of, connection_owner, end_studios, listeners, parent_process, pids, process_name, wait_exit,
 };
 
 /// The running processes `pid` started, even after it exited.
@@ -61,8 +61,11 @@ mod platform {
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
     use windows::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, TCP_TABLE_CLASS, TCP_TABLE_OWNER_PID_CONNECTIONS, TCP_TABLE_OWNER_PID_LISTENER,
     };
@@ -77,11 +80,11 @@ mod platform {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, GetExitCodeProcess, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32,
+        CREATE_SUSPENDED, CreateMutexW, GetExitCodeProcess, INFINITE, OpenProcess, OpenThread, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW,
-        ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
+        ReleaseMutex, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
     };
-    use windows::core::PWSTR;
+    use windows::core::{HSTRING, PWSTR};
 
     /// One row of a TCP table. Ports are in host byte order.
     struct Row {
@@ -227,13 +230,72 @@ mod platform {
         children
     }
 
-    /// Force-end one process. Callers check first that it is a process Hangar started.
-    pub fn kill_process(pid: u32) -> io::Result<()> {
-        // SAFETY: plain Win32 calls; the handle is closed below.
-        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }?;
-        let ended = unsafe { TerminateProcess(handle, 1) };
-        close(handle);
-        Ok(ended?)
+    /// Studio's locks around refreshing and storing the sign-in credential every Studio on this
+    /// computer shares, in the order Studio takes them. Roblox replaces that credential on each
+    /// refresh, which any Studio makes as it nears expiry (a playtest's server in its first second
+    /// too), so a Studio ended mid refresh takes the only valid one with it and every Studio is signed
+    /// out. Studio holds them only while it refreshes.
+    const CREDENTIAL_LOCKS: [&str; 2] =
+        ["www.roblox.com-RefreshingAccessTokenMutex-Studio", "www.roblox.com-oauth2RefreshToken-Studio"];
+    /// How long ending Studios waits for those locks, and then for the Studios to exit.
+    const CREDENTIAL_WAIT: Duration = Duration::from_secs(30);
+    const EXIT_WAIT: Duration = Duration::from_secs(10);
+
+    /// Force-end Studio `pid` and the playtest Studios in `children`, holding Studio's credential
+    /// locks until they exited, so none is ended mid refresh. Ends nothing when the locks stay taken.
+    /// Callers check first that these are Studios Hangar started; `pid` ending decides the answer.
+    pub fn end_studios(pid: u32, children: &[u32]) -> io::Result<()> {
+        let mut held = Vec::new();
+        let ended = take_credential_locks(&mut held).and_then(|()| {
+            let mut ending = Vec::new();
+            let mut ended = Ok(());
+            for each in children.iter().copied().chain([pid]) {
+                // SAFETY: plain Win32 calls; each handle opened is closed below.
+                let killed =
+                    unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, each) }.and_then(|handle| {
+                        ending.push(handle);
+                        unsafe { TerminateProcess(handle, 1) }
+                    });
+                if each == pid {
+                    ended = killed.map_err(io::Error::from);
+                }
+            }
+            let until = Instant::now() + EXIT_WAIT;
+            for handle in ending {
+                // SAFETY: a live process handle, closed right after.
+                unsafe { WaitForSingleObject(handle, millis(until)) };
+                close(handle);
+            }
+            ended
+        });
+        for lock in held.into_iter().rev() {
+            // SAFETY: a mutex this thread holds, closed once released.
+            let _ = unsafe { ReleaseMutex(lock) };
+            close(lock);
+        }
+        ended
+    }
+
+    /// Take Studio's credential locks in order into `held`, waiting up to CREDENTIAL_WAIT in all. A
+    /// lock whose holder ended without letting it go counts as taken.
+    fn take_credential_locks(held: &mut Vec<HANDLE>) -> io::Result<()> {
+        let until = Instant::now() + CREDENTIAL_WAIT;
+        for name in CREDENTIAL_LOCKS {
+            // SAFETY: opens Studio's mutex, or makes it while no Studio has; the caller closes it.
+            let lock = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }?;
+            // SAFETY: a live mutex handle.
+            if !matches!(unsafe { WaitForSingleObject(lock, millis(until)) }, WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                close(lock);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "a Studio kept refreshing its sign-in"));
+            }
+            held.push(lock);
+        }
+        Ok(())
+    }
+
+    /// Milliseconds left until `until`, for a wait.
+    fn millis(until: Instant) -> u32 {
+        u32::try_from(until.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u32::MAX - 1)
     }
 
     /// Block until the process exits, answering its exit code; at once with None when it cannot be

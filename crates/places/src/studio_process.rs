@@ -725,6 +725,71 @@ fn autosaves(log: &str, pid: u32) -> Option<Vec<u64>> {
 #[cfg(not(windows))]
 pub fn drop_recovery(_pid: u32, _file: &str, _started: std::time::SystemTime) {}
 
+/// How long ending a Studio waits for it to finish signing in (see `settle_sign_in`), and then for
+/// it to store what it got; how young a Studio may be and not have logged its sign-in yet.
+#[cfg(windows)]
+const SIGN_IN_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(windows)]
+const SIGN_IN_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+#[cfg(windows)]
+const SIGN_IN_YOUNG: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait, up to SIGN_IN_WAIT, until Studio process `pid` is not signing in. Roblox can replace the
+/// sign-in credential every Studio on the computer shares in its answer, which Studio stores just
+/// after: a Studio ended in between leaves only a revoked one, and every Studio is signed out. A
+/// Studio signs in within its first seconds, so this waits only on one just opened. Its log says.
+#[cfg(windows)]
+pub fn settle_sign_in(pid: u32) {
+    let Some(started) = started(pid) else { return };
+    let until = std::time::Instant::now() + SIGN_IN_WAIT;
+    let mine = format!("UIThreadNotifier for process '{pid}'");
+    loop {
+        let log =
+            studio_logs(started, started + LOG_DELAY).filter_map(|log| read_log(&log)).find(|log| log.contains(&mine));
+        let state = log.as_deref().and_then(sign_in);
+        let young = started.elapsed().is_ok_and(|age| age < SIGN_IN_YOUNG);
+        match state {
+            Some(SignIn::Ended(at)) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                if now.as_secs().saturating_sub(at) < 2 {
+                    std::thread::sleep(SIGN_IN_SETTLE);
+                }
+                return;
+            }
+            None if !young => return,
+            _ if std::time::Instant::now() >= until => return,
+            _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+        }
+    }
+}
+
+/// Off Windows, where Studio's logs are not read, nothing to wait for.
+#[cfg(not(windows))]
+pub fn settle_sign_in(_pid: u32) {}
+
+/// Where a Studio's latest sign-in stands: under way, or ended at that second since 1970.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum SignIn {
+    Running,
+    Ended(u64),
+}
+
+/// The latest sign-in a Studio log shows, if any.
+#[cfg(windows)]
+fn sign_in(log: &str) -> Option<SignIn> {
+    let mut state = None;
+    for line in log.lines().filter(|line| line.contains("[FLog::StudioKeyEvents] login")) {
+        if line.contains("[start]") {
+            state = Some(SignIn::Running);
+        } else if line.contains("[end]") {
+            let at = hangar_core::parse_time(line.split(',').next().unwrap_or_default());
+            state = Some(SignIn::Ended(at.unwrap_or(0)));
+        }
+    }
+    state
+}
+
 #[cfg(not(windows))]
 pub fn started(_pid: u32) -> Option<std::time::SystemTime> {
     None
@@ -816,6 +881,17 @@ mod tests {
         let refused = format!("{log}1.4,6,Info Destructing UIThreadNotifier for process '42'\n");
         assert_eq!(refusal(&refused, 42), Some(14));
         assert_eq!(refusal(&refused, 7), None, "another process's log");
+    }
+
+    #[test]
+    fn a_sign_in_is_read_from_the_studio_log() {
+        let started = "2026-12-17T06:47:43.557Z,1.5,9158,6,Info [FLog::UIThreadNotifier] Constructing UIThreadNotifier\n\
+                       2026-12-17T06:47:50.193Z,8.1,9158,6,Info [FLog::StudioKeyEvents] login (automatic) [start]\n";
+        assert_eq!(sign_in(started), Some(SignIn::Running));
+        let ended =
+            format!("{started}2026-12-17T06:47:50.841Z,8.8,9158,6,Info [FLog::StudioKeyEvents] login [end][success]\n");
+        assert_eq!(sign_in(&ended), Some(SignIn::Ended(hangar_core::parse_time("2026-12-17T06:47:50.841Z").unwrap())));
+        assert_eq!(sign_in("2026-12-17T06:47:52.1Z,9,1,6,Info [FLog::StudioKeyEvents] open place [start]\n"), None);
     }
 
     #[test]

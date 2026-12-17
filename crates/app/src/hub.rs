@@ -2645,6 +2645,17 @@ impl Hub {
                     _ => format!("{error}. Ask the user to add it to the key in Creator Hub, then try again."),
                 })
             }
+            // A change that failed this way may have happened anyway: trying again could do it twice.
+            Err(Fail::Cloud(error))
+                if error.maybe_done()
+                    && (call.action().writes()
+                        || matches!(call, CloudCall::UploadAsset { .. } | CloudCall::UpdateAsset { .. })) =>
+            {
+                Err(format!(
+                    "{error}. Roblox may have done it anyway, so check before trying again: a second try could do it \
+                     twice."
+                ))
+            }
             result => result.map_err(|fail| fail.to_string()),
         };
         let mut state = self.lock();
