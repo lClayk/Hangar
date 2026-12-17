@@ -180,6 +180,25 @@ pub struct Registered {
     /// got as the only game: that game's folder, where its file edits go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// Another Studio MCP server whose tools the session lists in place of Hangar's own Studio
+    /// tools (Settings > Agents > Studio tools); None for Hangar's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_tools: Option<StudioServer>,
+}
+
+/// A tool of the session's other Studio MCP server (`Registered::studio_tools`) it is about to run,
+/// for the window to show as it shows Hangar's own.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct UsedTool {
+    pub tool: String,
+}
+
+/// A Studio MCP server HangarMCP runs for its session: its name, as agents and the user read it, and
+/// the program and arguments that start it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StudioServer {
+    pub name: String,
+    pub argv: Vec<String>,
 }
 
 /// One of the game's experiences, as an agent learns of it at registration.
@@ -1776,6 +1795,8 @@ macro_rules! calls {
 
 calls! {
     SetTask => task -> String, 15;
+    /// Records a tool of the session's other Studio MCP server as it runs (see `UsedTool`).
+    UsedTool => used_tool -> (), 15;
     /// Applies the game's rule: starts an allowed action and answers `Running`, or `Denied`, or
     /// `Pending`.
     ActionRequest => request -> ActionReply, CLOUD_TIMEOUT;

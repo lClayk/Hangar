@@ -1719,6 +1719,11 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                             Some("Agent: shown unless the agent hides it. You can show or hide one any time."),
                         ),
                         row!(
+                            choice, "studio-tools", studio_tools, "Studio tools",
+                            Some("Whose tools agents use in Studio, from when they next connect. Hangar's own \
+                                  tools for places, lanes and sync stay."),
+                        ),
+                        row!(
                             choice, "idle-close", idle_close, "Close an idle Studio after",
                             Some("Once no agent has used it for this long."),
                         ),

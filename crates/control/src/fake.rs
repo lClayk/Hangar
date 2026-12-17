@@ -82,6 +82,7 @@ impl Handler for Fake {
                 guidance: Default::default(),
                 no_game: true,
                 folder: None,
+                studio_tools: None,
             });
         }
         Ok(Registered {
@@ -94,6 +95,7 @@ impl Handler for Fake {
             guidance: Default::default(),
             no_game: false,
             folder: call.game.map(|_| "C:/MyGame".into()),
+            studio_tools: None,
         })
     }
 

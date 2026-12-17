@@ -21,7 +21,7 @@ use hangar_control::{
     LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync, Playtest,
     PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask, SettingsChange,
     Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply, SyncCall,
-    SyncLog, SyncReply, TargetSync, TaskOutcome, VersionType, pick_studio,
+    SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -2826,6 +2826,7 @@ impl Handler for Hub {
                 _ => SessionId(state.account.next_id()),
             };
             state.ended.remove(&session);
+            let studio_tools = studio_server(&state.settings);
             let w = &mut state.account.workspaces[index];
             w.reload_skills();
             let mut registered = Registered {
@@ -2838,6 +2839,7 @@ impl Handler for Hub {
                 guidance,
                 no_game: false,
                 folder: named.map(|_| copy.clone()),
+                studio_tools,
             };
             if !switched {
                 track(Usage::AgentConnected { client: Client::of(&call.client.name) });
@@ -3241,6 +3243,12 @@ impl Handler for Hub {
         self.record(session, EventKind::StudioTool { tool: tool.into(), change });
         let (result, wrote) = ran.map_err(ControlError::bad)?;
         Ok(StudioReply { result, wrote, unverified: self.unverified(&lane.target, call.context) })
+    }
+
+    fn used_tool(&self, session: SessionId, call: UsedTool) -> Result<(), ControlError> {
+        self.refresh_diff_soon(session);
+        self.record(session, EventKind::StudioTool { tool: call.tool, change: None });
+        Ok(())
     }
 
     fn playtest(&self, session: SessionId, call: Playtest) -> Result<PlaytestStatus, ControlError> {
@@ -4456,6 +4464,7 @@ impl Hub {
             guidance: state.settings.guidance.iter().map(|(block, custom)| (*block, custom.text.clone())).collect(),
             no_game: true,
             folder: None,
+            studio_tools: studio_server(&state.settings),
         })
     }
 
@@ -4705,6 +4714,14 @@ fn untitled(client: &ClientInfo, cwd: &Path) -> String {
         Some(folder) => format!("{} in {}", client_name(client), folder.to_string_lossy()),
         None => client_name(client).into(),
     }
+}
+
+/// The Studio MCP server the settings give agents in place of Hangar's own Studio tools, if any
+/// (see `StudioTools::server`).
+fn studio_server(settings: &Settings) -> Option<hangar_control::StudioServer> {
+    let tools = settings.studio_tools;
+    let argv = tools.server(hangar_places::studio_mcp_exe().as_deref())?;
+    Some(hangar_control::StudioServer { name: hangar_core::Choice::label(tools).into(), argv })
 }
 
 fn idle_minutes(idle: IdleClose) -> Option<u32> {

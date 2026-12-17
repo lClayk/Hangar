@@ -168,7 +168,7 @@ fn joined() -> Result<Vec<u32>, String> {
 }
 
 /// StudioMCP from the newest Studio installed where its installer puts it.
-fn exe() -> Option<PathBuf> {
+pub fn exe() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         let exe = PathBuf::from("/Applications/RobloxStudio.app/Contents/MacOS/StudioMCP");
         return exe.is_file().then_some(exe);

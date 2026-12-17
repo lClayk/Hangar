@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use hangar_control::{
     Call, Client, ClientError, ClientInfo, ControlError, ControlServer, EndSession, HostKind, ListStudios, Register,
-    Registered, SessionId, quit_path,
+    Registered, SessionId, StudioServer, quit_path,
 };
 use hangar_server::{Attach, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId};
 
@@ -186,8 +186,10 @@ impl Session {
         match self.connect(&state.info, None, None, wait) {
             Ok(live) => {
                 let found = live.found();
-                // Tools listed before it connected were the app's (see `host`); another host has fewer.
-                if found.2 != HostKind::App && self.listed.load(Ordering::Relaxed) {
+                // Tools listed before it connected were the app's (see `host`); another host has fewer,
+                // and another Studio MCP server (`studio_server`) has other Studio tools.
+                let other = found.2 != HostKind::App || live.registered.studio_tools.is_some();
+                if other && self.listed.load(Ordering::Relaxed) {
                     self.changed.store(true, Ordering::Relaxed);
                 }
                 state.phase = Phase::Live(Box::new(live));
@@ -327,6 +329,11 @@ impl Session {
             Phase::Live(live) => Some(read(&live.registered)),
             _ => None,
         }
+    }
+
+    /// The Studio MCP server the user picked in place of Hangar's Studio tools (see `proxy`), while live.
+    pub fn studio_server(&self) -> Option<StudioServer> {
+        self.with_registered(|registered| registered.studio_tools.clone()).flatten()
     }
 
     /// The kind of host the session has; the app's until it has one, as that offers every tool.

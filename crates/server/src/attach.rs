@@ -111,6 +111,7 @@ impl Handler for Attach {
             guidance: Default::default(),
             no_game: false,
             folder: None,
+            studio_tools: None,
         })
     }
 

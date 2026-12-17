@@ -12,6 +12,7 @@ mod assets;
 mod check;
 mod docs;
 mod download;
+mod proxy;
 mod rpc;
 mod session;
 mod studio;
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
     rpc::serve(std::io::stdin().lock(), std::io::stdout(), &session, || {
         // Ending the session drops a bridge this process hosts, which removes its control file.
         let _ = session.end();
+        proxy::end();
         std::process::exit(0);
     });
     ExitCode::SUCCESS

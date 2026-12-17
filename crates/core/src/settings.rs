@@ -123,6 +123,40 @@ choice!(
 );
 
 choice!(
+    /// Whose Studio tools agents get: Hangar's own, or another Studio MCP server that each agent's
+    /// HangarMCP runs and lists in their place, beside Hangar's own tools for tasks, places, lanes,
+    /// sync and Open Cloud (`StudioTools::server`).
+    StudioTools {
+        Hangar => "Hangar",
+        Roblox => "Roblox Studio MCP",
+        RobloxStudioMcp => "robloxstudio-mcp",
+    }
+);
+
+impl StudioTools {
+    /// How HangarMCP starts this choice's server, as a program and its arguments: None for
+    /// Hangar's own tools. For Roblox's Studio MCP the program is `roblox` (StudioMCP, which Studio
+    /// installs); where that is not found, nothing, so the agent hears it could not start.
+    pub fn server(self, roblox: Option<&Path>) -> Option<Vec<String>> {
+        match self {
+            StudioTools::Hangar => None,
+            StudioTools::Roblox => Some(roblox.map(|exe| exe.to_string_lossy().into_owned()).into_iter().collect()),
+            // Node's npx, a .cmd file on Windows, which a process starts only by its full name.
+            StudioTools::RobloxStudioMcp => Some(
+                [
+                    if cfg!(windows) { "npx.cmd" } else { "npx" },
+                    "-y",
+                    "@chrrxs/robloxstudio-mcp@latest",
+                    "--auto-install-plugin",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+        }
+    }
+}
+
+choice!(
     /// Whether a new agent's Studio opens shown or hidden: as its agent asks (shown when it does
     /// not say), or always shown, or always hidden.
     NewStudios { Agent => "Agent", Shown => "Shown", Hidden => "Hidden" }
@@ -248,6 +282,8 @@ pub struct Settings {
     pub switcher: Switcher,
     /// Whether a new agent's Studio opens shown or hidden.
     pub new_studios: NewStudios,
+    /// Whose Studio tools agents get; agents that connect after a change get the new choice.
+    pub studio_tools: StudioTools,
     pub idle_close: IdleClose,
     pub keep_cursor: KeepCursor,
     /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
