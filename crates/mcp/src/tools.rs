@@ -381,7 +381,8 @@ fn all() -> Vec<(Offered, Value)> {
                 cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
                 (default 5) with the sound Studio plays, a solo playtest's too; a hidden Studio cannot be recorded. \
                 record start: record until record stop (at most 120 s) while you click, play or run code, then \
-                stop returns the MP4.",
+                stop returns the MP4. video as a saved MP4's path: a new storyboard of it between from and to. \
+                A picture Studio cannot capture itself comes from its window when that is shown.",
             &[],
             json!({
                 "instance": {"type": "string"},
@@ -401,7 +402,11 @@ fn all() -> Vec<(Offered, Value)> {
                     video's length"},
                 "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
                     video; default 9"},
-                "video": {"type": "boolean", "description": "Record an MP4 (Windows)"},
+                "video": {"type": ["boolean", "string"], "description": "true records an MP4 (Windows); a path \
+                    to one render saved, or in your folder, makes a new storyboard of it"},
+                "from": {"type": "number", "minimum": 0, "description": "With a saved video: seconds into it; \
+                    default its start"},
+                "to": {"type": "number", "minimum": 0, "description": "With a saved video: default its end"},
                 "record": {"type": "string", "enum": ["start", "stop"], "description": "A video across calls \
                     (Windows)"}
             }),

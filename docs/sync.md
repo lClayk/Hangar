@@ -575,7 +575,10 @@ Studio for the plugin's screenshot permission (`allowScreenshots`, `RequestScree
 which a playtest cannot ask), then the client captures RGBA pixels with
 `StudioCaptureService:CaptureScreenshot` and holds them, the server's bridge reads them in 1 MB
 parts through the client remote and posts them to `/upload` as Edit mode's render does. A flat
-one-colour capture (a client window that draws nothing) is an error.
+one-colour capture (a client window that draws nothing) is an error. Any failure once Studio was
+asked is `RenderError::Studio`: Hangar's app then takes a plain still (no `instance`, `devices` or
+`seconds`) from that Studio's window instead, while it is shown (places' `Engine::render`, with
+Windows Graphics Capture), and says so in `Rendered::window`; hangar-sync serve answers the error.
 
 With `seconds` (bridge 21, `PROFILER_BRIDGE`) a render is a storyboard: the bridge takes `frames`
 captures (9 by default, 16 at most) spread evenly over that long (30 s at most), all before reading

@@ -2,7 +2,8 @@
 //! the window's frames and video_sound what that Studio plays, and Media Foundation's H.264 and AAC
 //! encoders write them to an MP4; all come with Windows 10, so Hangar ships no encoder. A recording
 //! runs on a thread of its own, within the call that asks for it, or from a call that starts it to
-//! one that stops it, at most RECORD_SECS (see `Render::record`).
+//! one that stops it, at most RECORD_SECS (see `Render::record`). `window_still` takes one frame the
+//! same way, for a still Studio cannot capture itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hangar_control::{RECORD_SECS, Record, Render, Rendered, Video, VideoSound};
 use hangar_server::render::{Frame, columns, tile};
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
@@ -52,13 +55,13 @@ const FPS: u32 = 60;
 const SECONDS: f64 = 5.0;
 const MAX_SECONDS: f64 = 30.0;
 /// The frames of a video's storyboard when none are asked for, and the most.
-const FRAMES: u32 = 9;
-const MAX_FRAMES: u32 = 16;
+pub(crate) const FRAMES: u32 = 9;
+pub(crate) const MAX_FRAMES: u32 = 16;
 /// A video storyboard's width when none is asked for, and the widest.
-const STORYBOARD_WIDTH: u32 = 1200;
-const MAX_STORYBOARD_WIDTH: u32 = 1600;
+pub(crate) const STORYBOARD_WIDTH: u32 = 1200;
+pub(crate) const MAX_STORYBOARD_WIDTH: u32 = 1600;
 /// 100-nanosecond units a frame lasts, as Media Foundation counts time.
-const TICK: i64 = 10_000_000 / FPS as i64;
+pub(crate) const TICK: i64 = 10_000_000 / FPS as i64;
 /// The widest video; a wider viewport is scaled down to this.
 const MAX_WIDTH: u32 = 1920;
 /// The threads that scale a frame down.
@@ -182,7 +185,7 @@ pub fn render(
     let (image, board) = tile(&data_dir.join("renders"), &name, &video.stills, call.format, call.quality)?;
     let Recording { path, width, height, millis, drawn, bytes, viewport, sound, .. } = video;
     let video = Video { path, width, height, millis, fps: FPS, drawn, bytes, viewport, sound: Some(sound) };
-    Ok(Rendered { images: vec![image], files: None, storyboard: Some(board), video: Some(video) })
+    Ok(Rendered { images: vec![image], files: None, storyboard: Some(board), video: Some(video), window: None })
 }
 
 /// Record a Studio for `seconds`, or until `control` stops it, into `<folder>/<name>.mp4`, cropped to the
@@ -230,27 +233,34 @@ pub fn mta() {
     MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok());
 }
 
-/// Run `work` with COM and Media Foundation started on this thread, and stop them after.
-fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+/// Run `work` with COM started on this thread, and stop it after.
+fn with_com<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     mta();
     // SAFETY: starts COM on this thread; CoUninitialize below balances it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(failed("Starting COM"))?;
-    // SAFETY: MFShutdown balances a start that succeeded.
-    let result = match unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
-        Ok(()) => {
-            let result = work();
-            let _ = unsafe { MFShutdown() };
-            result
-        }
-        Err(error) => Err(failed("Starting Media Foundation")(error)),
-    };
+    let result = work();
     // SAFETY: balances the CoInitializeEx above.
     unsafe { CoUninitialize() };
     result
 }
 
+/// Run `work` with COM and Media Foundation started on this thread, and stop them after.
+pub(crate) fn with_media<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    with_com(|| {
+        // SAFETY: MFShutdown balances a start that succeeded.
+        match unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
+            Ok(()) => {
+                let result = work();
+                let _ = unsafe { MFShutdown() };
+                result
+            }
+            Err(error) => Err(failed("Starting Media Foundation")(error)),
+        }
+    })
+}
+
 /// What failed, with Windows' reason, as an error message.
-fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> String {
+pub(crate) fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |error| format!("{what} failed: {}", error.message())
 }
 
@@ -267,36 +277,18 @@ fn take(
     path: PathBuf,
 ) -> Result<Recording, String> {
     let window = HWND(studio.window as *mut _);
-    // SAFETY: a plain query; a closed window reads as not minimized and fails below.
-    if unsafe { IsIconic(window) }.as_bool() {
+    if minimized(window) {
         return Err("Studio's window is minimized, and Windows records nothing of a minimized window. Restore it, \
                     or render with seconds for a storyboard."
             .into());
     }
-    let (device, context) = d3d()?;
-    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-    // SAFETY: `window` is a window handle; a closed one fails.
-    let item = interop.and_then(|interop| unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(window) });
-    let item = item.map_err(failed("Recording Studio's window"))?;
-    let size = item.Size().map_err(failed("Recording Studio's window"))?;
-    let capture = (size.Width.max(1) as u32, size.Height.max(1) as u32);
-    let found = view.and_then(|view| find_viewport(window, view, capture));
-    let area = found.unwrap_or(Area { x: 0, y: 0, width: capture.0, height: capture.1 });
-    // Cropped by the odd pixel a video cannot have, so most frames are written as they are read.
-    let area = Area { width: even(area.width), height: even(area.height), ..area };
+    let capturing = Capturing::new(window, view, 2)?;
+    let area = capturing.area;
     let (width, height) = video_size(area.width, area.height);
-    let staging = staging(&device, area)?;
-    let start = failed("Starting the capture");
-    let (winrt, format) = (winrt_device(&device).map_err(&start)?, DirectXPixelFormat::B8G8R8A8UIntNormalized);
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, format, 2, size).map_err(&start)?;
-    let session = pool.CreateCaptureSession(&item).map_err(&start)?;
-    // Where Windows lets it: no cursor (Windows 10 2004 on), no yellow border (Windows 11).
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let _ = session.SetIsBorderRequired(false);
     let mut listener = Listener::start(studio.pid, studio.gain).map_err(failed("Recording its sound"));
     // Made first, as it takes about a second, in which the frames captured would go stale.
     let mut encoder = Encoder::create(&path, width, height, listener.is_ok())?;
-    session.StartCapture().map_err(&start)?;
+    capturing.start()?;
 
     let slots = ((seconds * f64::from(FPS)).ceil() as u32).max(1);
     let mut kept = Stills::new(stills, still_width, slots);
@@ -305,11 +297,11 @@ fn take(
     let begun = Instant::now();
     loop {
         let mut newest = None;
-        while let Ok(frame) = pool.TryGetNextFrame() {
+        while let Ok(frame) = capturing.pool.TryGetNextFrame() {
             newest = Some(frame);
         }
         if let Some(frame) = newest {
-            let taken = read(&context, &staging, &frame, area, capture)?;
+            let taken = capturing.read(&frame)?;
             let size = (area.width, area.height);
             pixels = Some(if size == (width, height) { taken } else { fit(&taken, size, (width, height)) });
             drawn += 1;
@@ -344,8 +336,8 @@ fn take(
         let next = first + Duration::from_secs_f64(f64::from(slot + 1) / f64::from(FPS));
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
-    let _ = session.Close();
-    let _ = pool.Close();
+    let viewport = capturing.viewport;
+    drop(capturing);
     let last = written.unwrap_or(0);
     // The last of the sound, up to the video's end.
     std::thread::sleep(Duration::from_millis(SOUND_LAG as u64 / 10_000));
@@ -363,7 +355,102 @@ fn take(
     };
     let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let millis = (last + 1) * 1000 / FPS;
-    Ok(Recording { path, width, height, millis, drawn, bytes, stills, viewport: found.is_some(), sound })
+    Ok(Recording { path, width, height, millis, drawn, bytes, stills, viewport, sound })
+}
+
+/// A still of Studio's `window` (its raw handle), for a `render` Studio could not capture itself:
+/// one frame of it, cropped to the viewport when Studio's `view` size finds it there (see
+/// `viewport_area`), `width` wide at most. Answers whether it shows the viewport alone. Taken on a
+/// thread of its own, as a recording is; nothing of it runs after.
+pub fn window_still(window: isize, view: Option<(u32, u32)>, width: u32) -> Result<(Frame, bool), String> {
+    let work = move || with_com(|| grab(HWND(window as *mut _), view, width));
+    let taken = std::thread::spawn(work).join();
+    taken.unwrap_or_else(|_| Err("Capturing Studio's window failed unexpectedly".to_string()))
+}
+
+/// The still itself (see `window_still`): the first frame Windows gives of the window.
+fn grab(window: HWND, view: Option<(u32, u32)>, width: u32) -> Result<(Frame, bool), String> {
+    if minimized(window) {
+        return Err("Studio's window is minimized, and Windows captures nothing of a minimized window".into());
+    }
+    let capturing = Capturing::new(window, view, 1)?;
+    capturing.start()?;
+    let begun = Instant::now();
+    let frame = loop {
+        match capturing.pool.TryGetNextFrame() {
+            Ok(frame) => break frame,
+            Err(_) if begun.elapsed() > FIRST_FRAME => {
+                return Err("Studio's window gave Windows no frame in 3 s; it may be off screen".into());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    let (area, viewport) = (capturing.area, capturing.viewport);
+    let bgra = capturing.read(&frame)?;
+    Ok((still(&bgra, (area.width, area.height), width, 0), viewport))
+}
+
+/// Whether a window is minimized, when Windows gives no frames of it. A closed window reads as not
+/// minimized, and fails as it is captured.
+fn minimized(window: HWND) -> bool {
+    // SAFETY: a plain query.
+    unsafe { IsIconic(window) }.as_bool()
+}
+
+/// Windows Graphics Capture of a window, set up to read `area` of its frames, which are `capture`
+/// in size: the viewport when `viewport`, else all of the window, cropped by any odd pixel (H.264
+/// needs even sides). Stops capturing when dropped.
+struct Capturing {
+    context: ID3D11DeviceContext,
+    staging: ID3D11Texture2D,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    capture: (u32, u32),
+    area: Area,
+    viewport: bool,
+}
+
+impl Capturing {
+    /// Ready to capture `window`, keeping at most `buffers` frames, cropped to the viewport when
+    /// Studio's `view` size finds it there (see `viewport_area`). Captures nothing until `start`.
+    fn new(window: HWND, view: Option<(u32, u32)>, buffers: i32) -> Result<Capturing, String> {
+        let (device, context) = d3d()?;
+        let fail = failed("Capturing Studio's window");
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        // SAFETY: `window` is a window handle; a closed one fails.
+        let item = interop.and_then(|interop| unsafe { interop.CreateForWindow::<GraphicsCaptureItem>(window) });
+        let item = item.map_err(&fail)?;
+        let size = item.Size().map_err(&fail)?;
+        let capture = (size.Width.max(1) as u32, size.Height.max(1) as u32);
+        let found = view.and_then(|view| find_viewport(window, view, capture));
+        let area = found.unwrap_or(Area { x: 0, y: 0, width: capture.0, height: capture.1 });
+        // Cropped by the odd pixel a video cannot have, so most frames are written as they are read.
+        let area = Area { width: even(area.width), height: even(area.height), ..area };
+        let staging = staging(&device, area)?;
+        let (winrt, format) = (winrt_device(&device).map_err(&fail)?, DirectXPixelFormat::B8G8R8A8UIntNormalized);
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, format, buffers, size).map_err(&fail)?;
+        let session = pool.CreateCaptureSession(&item).map_err(&fail)?;
+        // Where Windows lets it: no cursor (Windows 10 2004 on), no yellow border (Windows 11).
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        let _ = session.SetIsBorderRequired(false);
+        Ok(Capturing { context, staging, pool, session, capture, area, viewport: found.is_some() })
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.session.StartCapture().map_err(failed("Starting the capture"))
+    }
+
+    /// A frame's pixels in `area`, as BGRA rows (see `read`).
+    fn read(&self, frame: &Direct3D11CaptureFrame) -> Result<Vec<u8>, String> {
+        read(&self.context, &self.staging, frame, self.area, self.capture)
+    }
+}
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
 }
 
 /// Lay what Studio played since the last call on `track`; a listener that fails stops listening,
@@ -646,7 +733,7 @@ impl Stills {
         if self.kept.last().is_some_and(|(last, _)| slot < last + self.step) {
             return;
         }
-        self.kept.push((slot, still(bgra, size, self.width, slot)));
+        self.kept.push((slot, still(bgra, size, self.width, slot * 1000 / FPS)));
         if self.kept.len() >= 2 * self.count as usize {
             self.kept = std::mem::take(&mut self.kept).into_iter().step_by(2).collect();
             self.step *= 2;
@@ -657,7 +744,7 @@ impl Stills {
     /// when it was too short for that many.
     fn spread(mut self, bgra: &[u8], size: (u32, u32), last: u32) -> Vec<Frame> {
         if self.kept.last().is_none_or(|(slot, _)| *slot < last) {
-            self.kept.push((last, still(bgra, size, self.width, last)));
+            self.kept.push((last, still(bgra, size, self.width, last * 1000 / FPS)));
         }
         let picked = still_slots(self.kept.len() as u32, self.count);
         let kept = self.kept.into_iter().enumerate();
@@ -673,13 +760,13 @@ fn still_slots(slots: u32, count: u32) -> Vec<u32> {
     (0..u64::from(count)).map(|index| (index * last / gaps) as u32).collect()
 }
 
-/// A storyboard still of a video frame (BGRA, `size`), `width` wide at most, taken at `slot`.
-fn still(bgra: &[u8], size: (u32, u32), width: u32, slot: u32) -> Frame {
+/// A still of a frame (BGRA, `size`), `width` wide at most, taken `at` milliseconds into its video.
+pub(crate) fn still(bgra: &[u8], size: (u32, u32), width: u32, at: u32) -> Frame {
     let width = width.clamp(1, size.0);
     let height = ((u64::from(size.1) * u64::from(width) / u64::from(size.0)) as u32).max(1);
     let fitted = fit(bgra, size, (width, height));
     let rgba = fitted.as_chunks::<4>().0.iter().flat_map(|[b, g, r, _]| [*r, *g, *b, 255]).collect();
-    Frame { width, height, rgba, label: None, at: slot * 1000 / FPS }
+    Frame { width, height, rgba, label: None, at }
 }
 
 /// Delete all but the newest KEPT videos in `folder`.
@@ -699,7 +786,7 @@ fn prune(folder: &Path) {
 /// An MP4 being written by Media Foundation's H.264 encoder from BGRA frames, at FPS frames a
 /// second, and its AAC encoder from the sound of a track. Needs COM and Media Foundation started on
 /// its thread (see `with_media`).
-struct Encoder {
+pub(crate) struct Encoder {
     writer: IMFSinkWriter,
     stream: u32,
     width: u32,
@@ -711,7 +798,7 @@ struct Encoder {
 impl Encoder {
     /// Start writing `path`, `width` x `height`, both even, with `sound` or without: on the GPU, or
     /// where it cannot, on the CPU.
-    fn create(path: &Path, width: u32, height: u32, sound: bool) -> Result<Encoder, String> {
+    pub(crate) fn create(path: &Path, width: u32, height: u32, sound: bool) -> Result<Encoder, String> {
         let start = |gpu| Encoder::start(path, width, height, sound, gpu);
         gpu().ok().and_then(|gpu| start(Some(gpu)).ok()).map_or_else(|| start(None), Ok)
     }
@@ -769,7 +856,7 @@ impl Encoder {
     }
 
     /// Add a frame of BGRA pixels at `time`, in 100 ns units from the start.
-    fn write(&self, bgra: &[u8], time: i64) -> Result<(), String> {
+    pub(crate) fn write(&self, bgra: &[u8], time: i64) -> Result<(), String> {
         let fail = failed("Encoding a frame");
         let length = self.width * self.height * 4;
         if bgra.len() != length as usize {
@@ -813,7 +900,7 @@ impl Encoder {
     }
 
     /// Finish the file.
-    fn finish(self) -> Result<(), String> {
+    pub(crate) fn finish(self) -> Result<(), String> {
         // SAFETY: a plain call on a live writer.
         unsafe { self.writer.Finalize() }.map_err(failed("Finishing the video"))
     }

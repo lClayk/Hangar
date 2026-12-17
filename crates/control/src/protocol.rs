@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_core::Scopes;
@@ -1521,11 +1521,13 @@ pub struct SyncLog {
 /// each a device id or `{id, orientation, resolution, density, scaling, label}`) takes one image
 /// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
 /// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
-/// `video` records Studio's window instead (Windows only): an MP4 of its viewport, with the sound
-/// Studio plays, over `seconds` (5 by default), and a storyboard of `frames` of its frames. `record`
-/// records across calls instead (and needs no `video`): Start answers once the recording has its
-/// first frame, with no images, and Stop ends it and answers with the video, which stops by itself
-/// after RECORD_SECS.
+/// `video` true records Studio's window instead (Windows only): an MP4 of its viewport, with the
+/// sound Studio plays, over `seconds` (5 by default), and a storyboard of `frames` of its frames.
+/// `record` records across calls instead (and needs no `video`): Start answers once the recording
+/// has its first frame, with no images, and Stop ends it and answers with the video, which stops by
+/// itself after RECORD_SECS. `video` naming a saved MP4 (in Hangar's videos or the agent's folder)
+/// makes a new storyboard of it instead, from `from` to `to` seconds (all of it by default), and
+/// needs no Studio. A still Studio cannot capture is taken from its shown window (see `Rendered`).
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     pub instance: Option<String>,
@@ -1545,22 +1547,48 @@ pub struct Render {
     pub seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<u32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<VideoAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Record>,
     /// With `instance`, where the camera looks from: degrees around it from its front (90 its
     /// right side) and above it (bridge 23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<[f64; 2]>,
+    /// With a saved `video`: where its new storyboard starts and ends, in seconds into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<f64>,
 }
 
 impl Render {
     /// Whether it records a video rather than rendering images.
     pub fn records(&self) -> bool {
-        self.video || self.record.is_some()
+        self.video == Some(VideoAsk::Record(true)) || self.record.is_some()
+    }
+
+    /// The saved video it makes a new storyboard of, as the call named it.
+    pub fn saved(&self) -> Option<&Path> {
+        match &self.video {
+            Some(VideoAsk::Saved(path)) => Some(path),
+            _ => None,
+        }
     }
 }
+
+/// What `Render::video` asks: true records Studio's window, and a path names a saved MP4.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VideoAsk {
+    Record(bool),
+    Saved(PathBuf),
+}
+
+/// A still's width when none is asked for, and the widest (the bridge's RENDER_WIDTH and
+/// MAX_RENDER_WIDTH).
+pub const RENDER_WIDTH: u32 = 768;
+pub const MAX_RENDER_WIDTH: u32 = 1600;
 
 /// A video recorded across calls (see `Render::record`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1595,10 +1623,23 @@ pub struct Rendered {
     /// The video a render with `video` recorded; `images` then holds its storyboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<Video>,
+    /// Set when Studio could not capture the still, so Hangar's app took it from Studio's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<FromWindow>,
+}
+
+/// A still taken from Studio's window, as Studio could not capture it: `why` it could not, and
+/// whether it shows the `viewport` alone rather than all of the window. It shows what the window
+/// does, so BillboardGuis and SurfaceGuis, and Studio's own overlays too.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct FromWindow {
+    pub why: String,
+    pub viewport: bool,
 }
 
 /// How a storyboard's frames sit in its image: `columns` across, left to right then top to bottom,
-/// each taken `at` milliseconds after the first. `same` when every frame came out identical.
+/// each taken `at` milliseconds after the first, or for a video's, into the video. `same` when
+/// every frame came out identical.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Storyboard {
     pub columns: u32,
@@ -2054,5 +2095,17 @@ mod tests {
         let file = pick_studio(&studios, Some("Shop.rbxl")).unwrap_err();
         assert!(file.contains("places open file opens it"), "{file}");
         assert!(pick_studio(&[], None).unwrap_err().starts_with("No Studio is connected"));
+    }
+
+    #[test]
+    fn video_records_when_true_and_names_a_saved_one_as_a_path() {
+        let render = |video: Value| serde_json::from_value::<Render>(json!({ "video": video })).unwrap();
+        let recorded = render(json!(true));
+        assert!(recorded.records() && recorded.saved().is_none());
+        assert_eq!(serde_json::to_value(&recorded).unwrap()["video"], json!(true), "as older hosts read it");
+        let saved = render(json!("videos/video-1.mp4"));
+        assert!(!saved.records());
+        assert_eq!(saved.saved(), Some(Path::new("videos/video-1.mp4")));
+        assert!(!render(json!(false)).records());
     }
 }

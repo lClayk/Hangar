@@ -51,6 +51,8 @@
 //! engine.select(&id, file)?;                           // select what a file makes in Studio
 //! engine.status(&id).unwrap().sync.selection;          // what is selected there, with its files
 //! engine.render(&id, &Render { instance: Some(path), ..Default::default() })?; // framed in Studio's viewport
+//!                                                      // (a still Studio cannot capture: its window's)
+//! engine.storyboard(folder, &Render { video: Some(VideoAsk::Saved(file)), .. })?; // a saved video's span
 //!
 //! // Studio (blocking)
 //! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync
@@ -116,6 +118,8 @@ mod studio_sound;
 mod unsaved;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod video_read;
 #[cfg(windows)]
 mod video_sound;
 

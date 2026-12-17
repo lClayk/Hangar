@@ -158,7 +158,7 @@ impl Handler for Attach {
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
         self.cwd(session)?;
-        self.server.render(&self.target, &call).map_err(ControlError::bad)
+        self.server.render(&self.target, &call).map_err(|error| ControlError::bad(error.to_string()))
     }
 
     fn sync(&self, session: SessionId, call: SyncCall) -> Result<SyncReply, ControlError> {

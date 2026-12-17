@@ -1076,6 +1076,42 @@ fn running(edit: Option<&str>, players: Option<u64>, server: Option<u64>) -> Opt
     }
 }
 
+/// Why `Server::render` failed: `Studio` once Studio was asked and could not capture (its error, or
+/// no answer in time), such as a multiplayer client without screenshot permission or a flat
+/// capture, which Hangar's app can take from Studio's window instead; `Other` before it was asked
+/// (the call's arguments, a bridge too old, no playtest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenderError {
+    Studio(String),
+    Other(String),
+}
+
+impl RenderError {
+    pub fn message(&self) -> &str {
+        match self {
+            RenderError::Studio(message) | RenderError::Other(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl From<String> for RenderError {
+    fn from(message: String) -> Self {
+        RenderError::Other(message)
+    }
+}
+
+impl From<&str> for RenderError {
+    fn from(message: &str) -> Self {
+        RenderError::Other(message.into())
+    }
+}
+
 fn no_playtest(id: &TargetId) -> String {
     format!("No playtest is running in {id}'s Studio. Start one with playtest, then use its server.")
 }
@@ -3137,10 +3173,11 @@ impl Server {
     /// Render the target's Studio viewport to images in the data folder's renders (see `Render`):
     /// in Edit mode, once file changes have synced as far as they can, framed on what is at
     /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
-    /// or what a playtest client's player sees. With `seconds`, a storyboard of that span.
-    pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
-        if call.records() {
-            return Err("Only Hangar's app records video, as it reads Studio's window".into());
+    /// or what a playtest client's player sees. With `seconds`, a storyboard of that span. A
+    /// failure once Studio was asked is `RenderError::Studio`.
+    pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, RenderError> {
+        if call.records() || call.saved().is_some() {
+            return Err("Only Hangar's app records or reads video, as it uses Windows' media".into());
         }
         let context = crate::context(call.context);
         // A storyboard's span and frames, each frame as wide as its column of the whole width.
@@ -3212,28 +3249,30 @@ impl Server {
                         let what = "Render in a multiplayer client";
                         self.require(server, CAPTURE_BRIDGE, what)?;
                         self.require(edit, CAPTURE_BRIDGE, what)?;
-                        let allowed = self.link.run(edit, "allowScreenshots", json!({}), EXPORT_TIMEOUT)?;
-                        if allowed.get("allowed").and_then(Value::as_bool) == Some(false) {
-                            return Err(
+                        let allowed = self.link.run(edit, "allowScreenshots", json!({}), EXPORT_TIMEOUT);
+                        if allowed.map_err(RenderError::Studio)?.get("allowed").and_then(Value::as_bool) == Some(false)
+                        {
+                            return Err(RenderError::Studio(
                                 "Studio does not let Hangar's plugin take screenshots (refused when Studio asked, \
                                  or its screenshot setting is off), which a multiplayer client's render needs."
                                     .into(),
-                            );
+                            ));
                         }
                         args["own"] = json!(true);
-                        self.run_for_upload(server, "render", args)?
+                        self.run_for_upload(server, "render", args).map_err(RenderError::Studio)?
                     }
                     // A client captures but cannot read its captures; Edit mode in the same Studio reads them.
                     _ => {
                         self.require(server, version, what)?;
                         let width = args["width"].clone();
-                        let taken = self.link.run(server, "render", args, EXPORT_TIMEOUT)?;
+                        let taken =
+                            self.link.run(server, "render", args, EXPORT_TIMEOUT).map_err(RenderError::Studio)?;
                         let captures = json!({ "captures": taken["captures"], "width": width });
-                        self.run_for_upload(edit, "render", captures)?
+                        self.run_for_upload(edit, "render", captures).map_err(RenderError::Studio)?
                     }
                 }
             }
-            _ => self.run_for_upload(edit, "render", args)?,
+            _ => self.run_for_upload(edit, "render", args).map_err(RenderError::Studio)?,
         };
         let last = instance.and_then(|i| hangar_core::path_parts(i).pop());
         let last = last.or(call.player.as_deref()).unwrap_or("view");
@@ -3244,10 +3283,10 @@ impl Server {
         if storyboard.is_some() {
             let (image, board) =
                 crate::render::storyboard(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-            return Ok(Rendered { images: vec![image], files, storyboard: Some(board), video: None });
+            return Ok(Rendered { images: vec![image], files, storyboard: Some(board), video: None, window: None });
         }
         let images = crate::render::save(&folder, &format!("{name}-{at}"), &upload, call.format, call.quality)?;
-        Ok(Rendered { images, files, storyboard: None, video: None })
+        Ok(Rendered { images, files, storyboard: None, video: None, window: None })
     }
 
     /// The viewport's size in pixels in the Studio a call uses (see `edit_bridge`), which a video
