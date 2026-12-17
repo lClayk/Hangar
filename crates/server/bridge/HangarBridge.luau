@@ -3109,6 +3109,13 @@ local function count(value: any): number
 	return if type(value) == "number" then value else 0
 end
 
+-- The first line of `text`, at most `most` characters.
+local function firstLine(text: string, most: number): string
+	local line = string.match(text, "^[^\n]*") or text
+	local cut = utf8.offset(line, most + 1)
+	return if cut then string.sub(line, 1, cut - 1) .. "..." else line
+end
+
 -- "3 changed · 1 only in Studio": the first-connect differences, leaving out what is none.
 local function differences(pending: { [string]: any }): string
 	local parts = {}
@@ -3122,14 +3129,21 @@ local function differences(pending: { [string]: any }): string
 			table.insert(parts, `{count(part[1])} {part[2]}`)
 		end
 	end
-	return table.concat(parts, " · ")
-end
-
--- The first line of `text`, at most `most` characters.
-local function firstLine(text: string, most: number): string
-	local line = string.match(text, "^[^\n]*") or text
-	local cut = utf8.offset(line, most + 1)
-	return if cut then string.sub(line, 1, cut - 1) .. "..." else line
+	-- The first few (bridge 24): where each is, and what differs.
+	local lines = { table.concat(parts, " · ") }
+	local marks = { differs = "Changed", filesOnly = "Only in files", studioOnly = "Only in Studio" }
+	if type(pending.examples) == "table" then
+		for _, example in pending.examples do
+			if type(example) == "table" and type(example.instance) == "string" then
+				local line = `{marks[example.kind] or "Differs"}: {example.instance}`
+				if type(example.detail) == "string" then
+					line ..= `, {firstLine(example.detail, 80)}`
+				end
+				table.insert(lines, line)
+			end
+		end
+	end
+	return table.concat(lines, "\n")
 end
 
 -- What the widget shows for the connection as it is now.

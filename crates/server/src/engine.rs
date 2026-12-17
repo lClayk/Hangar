@@ -142,6 +142,9 @@ const ANGLE_BRIDGE: u32 = 23;
 /// The first bridge whose MicroProfiler records across calls (`record`), for up to 30 s, and
 /// describes the slowest frames, and whose input acts on a GUI element by `path`.
 const SPIKES_BRIDGE: u32 = 24;
+/// How many of a Studio's differences from the files its widget lists beside the first-connect
+/// choice, after their counts.
+const PENDING_EXAMPLES: usize = 6;
 /// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
 /// (`seconds`); an older one would call the tool unknown and take one image.
 pub const PROFILER_BRIDGE: u32 = 21;
@@ -1808,9 +1811,16 @@ impl Server {
             let takes = target.hangar.is_some() && b.takes_sync(target);
             let revision = takes.then_some((target.revision, b.sync.at));
             let count = |kind: DivergenceKind| b.diverged.iter().filter(|d| d.kind == kind).count();
+            // The first few, so the widget shows what the choice changes (bridge 24).
+            let examples: Vec<Value> = b
+                .diverged
+                .iter()
+                .take(PENDING_EXAMPLES)
+                .map(|d| json!({ "kind": d.kind, "instance": d.instance, "detail": d.detail }))
+                .collect();
             let pending = b.sync.choosing.then(|| {
                 json!({ "differs": count(DivergenceKind::Differs), "filesOnly": count(DivergenceKind::FilesOnly),
-                    "studioOnly": count(DivergenceKind::StudioOnly) })
+                    "studioOnly": count(DivergenceKind::StudioOnly), "examples": examples })
             });
             (id, revision, pending)
         };
