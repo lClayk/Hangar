@@ -43,11 +43,19 @@ thread_local! {
     /// Each tool call runs on a thread of its own; `tools::run` adds the note to that tool's reply
     /// once.
     static UNVERIFIED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Paths this thread's Studio calls read where several siblings share a name, read as the first
+    /// (bridge 23), each said once; `tools::run` adds them to the tool's reply.
+    static AMBIGUOUS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Takes the note this thread's Studio calls left (see `UNVERIFIED`).
 pub fn take_unverified() -> Option<String> {
     UNVERIFIED.take()
+}
+
+/// Takes what this thread's Studio calls said of shared names (see `AMBIGUOUS`).
+pub fn take_ambiguous() -> Vec<String> {
+    AMBIGUOUS.take()
 }
 
 /// Runs a Studio tool. A missing Studio, outside the app, gets how to connect one.
@@ -57,6 +65,14 @@ pub fn call(session: &Session, tool: StudioTool, args: Value, context: LuauConte
     if let Some(note) = reply.unverified.clone().or(unsynced) {
         UNVERIFIED.set(Some(note));
     }
+    let said = reply.result.get("ambiguous").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    AMBIGUOUS.with_borrow_mut(|ambiguous| {
+        for said in said {
+            if !ambiguous.iter().any(|known| known == said) {
+                ambiguous.push(said.to_string());
+            }
+        }
+    });
     Ok(reply)
 }
 
@@ -685,7 +701,15 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
 }
 
 /// The `input` tool: always in a client.
-pub fn input(session: &Session, args: Value) -> Result<String, String> {
+pub fn input(session: &Session, mut args: Value) -> Result<String, String> {
+    // Positions are in the client's last render, whose size lets the bridge map each axis onto the
+    // screen (bridge 23; an older one ignores it).
+    let player = args["player"].as_str().unwrap_or_default().to_string();
+    if args.get("x").is_some()
+        && let Some((width, height)) = session.view(&player)
+    {
+        args["image"] = json!([width, height]);
+    }
     let result = call(session, StudioTool::Input, args, LuauContext::Client)?.result;
     Ok(match (result["position"].as_str(), result["reached"].as_bool()) {
         (Some(at), Some(false)) => format!("Walked, but did not get there in time; now at {at}."),
@@ -922,6 +946,12 @@ fn scene_text(result: &Value) -> String {
             _ => value["Size"].to_string(),
         };
         let _ = write!(out, "\n{indent}{name}: {size}");
+        // Which asset to fix, for audio and animations.
+        match &value["AssetId"] {
+            Value::String(id) if !id.is_empty() => _ = write!(out, " (asset {id})"),
+            Value::Number(id) => _ = write!(out, " (asset {id})"),
+            _ => {}
+        }
         for child in value["Children"].as_array().into_iter().flatten() {
             node(out, child, depth + 1);
         }
@@ -1045,6 +1075,13 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             if let Some(kept) = result["scripts"].as_array() {
                 let _ = write!(out, "\nKept {} scripts; read them before playing:", kept.len());
                 out.push_str(&script_lines(kept));
+            }
+            // Bridge 23: a package link left in would let a package update bring the scripts back.
+            if let Some(links) = result["links"].as_array() {
+                let _ = write!(out, "\nTook out {} package links with them:", links.len());
+                for link in links {
+                    let _ = write!(out, "\n  {}", text(link));
+                }
             }
             wrote(&mut out, reply.wrote.as_ref(), false);
             out
@@ -1705,6 +1742,13 @@ pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
     let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.records();
     let asked = still.then_some(asked);
     let rendered = session.call(&call).map_err(|error| hint(session, error))?;
+    // A client's one image is what input positions are in (see `input`).
+    if call.context == LuauContext::Client
+        && still
+        && let [image] = rendered.images.as_slice()
+    {
+        session.saw_view(call.player.as_deref().unwrap_or_default(), (image.width, image.height));
+    }
     let mut text = rendered_text(&rendered, asked);
     let full = rendered
         .video
@@ -1989,10 +2033,12 @@ mod tests {
     #[test]
     fn a_scene_report_reads_as_indented_sizes() {
         let result = json!({"triangles": {"Name": "TriangleComposition", "Sizes": {"Drawcalls": 8},
-            "Children": [{"Name": "Sky", "Sizes": {"Drawcalls": 4}}, "... 2 more"]}, "audio": "(failed: beta off)"});
+            "Children": [{"Name": "Sky", "Sizes": {"Drawcalls": 4}}, "... 2 more"]}, "audio": "(failed: beta off)",
+            "animations": {"Name": "Animations", "Size": 3, "Children": [{"Name": "Run", "Size": 2, "AssetId": "123456"}]}});
         assert_eq!(
             scene_text(&result),
-            "audio: (failed: beta off)\ntriangles:\n  TriangleComposition: Drawcalls 8\n    Sky: Drawcalls 4\n    ... 2 more"
+            "animations:\n  Animations: 3\n    Run: 2 (asset 123456)\naudio: (failed: beta off)\ntriangles:\n  \
+             TriangleComposition: Drawcalls 8\n    Sky: Drawcalls 4\n    ... 2 more"
         );
     }
 

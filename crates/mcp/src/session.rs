@@ -19,7 +19,7 @@
 //! has quit the app, `wait_for_host` lets an agent wait for it to come back. The session ends
 //! when stdin closes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +74,9 @@ struct Live {
     /// The last Output line read, so studio_output shows only newer ones. A new registration
     /// starts over: another host numbers its lines anew.
     output_seen: u64,
+    /// The size of each playtest client's last render, by the player asked for ("" for the first),
+    /// which input positions are in (see `studio::input`).
+    views: BTreeMap<String, (u32, u32)>,
 }
 
 /// What a call needs from the live session.
@@ -353,6 +356,21 @@ impl Session {
         }
     }
 
+    /// Records the size of a render of `player`'s client ("" for the first).
+    pub fn saw_view(&self, player: &str, size: (u32, u32)) {
+        if let Phase::Live(live) = &mut self.state().phase {
+            live.views.insert(player.to_string(), size);
+        }
+    }
+
+    /// The size of the last render of `player`'s client ("" for the first), if any.
+    pub fn view(&self, player: &str) -> Option<(u32, u32)> {
+        match &self.state().phase {
+            Phase::Live(live) => live.views.get(player).copied(),
+            _ => None,
+        }
+    }
+
     /// Whether this process hosts the bridge itself.
     pub fn hosting(&self) -> bool {
         matches!(&self.state().phase, Phase::Live(live) if live.hosted.is_some())
@@ -439,7 +457,7 @@ fn connect(port: u16, register: &Register, wait: bool) -> Result<Live, String> {
 /// The live session `client`'s answer to `Register` makes.
 fn registered(client: Client, reply: Result<Registered, ClientError>) -> Result<Live, String> {
     let registered = reply.map_err(|error| error.to_string())?;
-    Ok(Live { client, registered, hosted: None, output_seen: 0 })
+    Ok(Live { client, registered, hosted: None, output_seen: 0, views: BTreeMap::new() })
 }
 
 /// How long a session that could not take the port looks for the host that just took it.

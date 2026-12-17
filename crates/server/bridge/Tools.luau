@@ -54,6 +54,8 @@ local SERVICES = {
 	"LocalizationService",
 }
 local MAX_NODES, MAX_RESULTS, MAX_LINES = 1000, 200, 5
+-- Seconds a search works before it yields a frame.
+local SEARCH_SLICE = 0.008
 -- Children named in an error about a path that does not exist.
 local NAMED_CHILDREN = 12
 
@@ -160,8 +162,13 @@ end
 -- reads what an edit will change (`strict`), so a change never lands on an arbitrary one of them.
 local strict = false
 
+-- What a read outside `strict` took the first of several siblings sharing a name for, which the
+-- tool's reply says (see `Tools.run`), so an agent knows which one it read.
+local ambiguous: { string } = {}
+
 -- The child of `at` that `name` names. "Name[n]" is the nth child named Name, in the order Studio
--- keeps them, unless a child is named so itself.
+-- keeps them, unless a child is named so itself. Several sharing `name` refuse it while `strict`,
+-- and are noted in `ambiguous` otherwise.
 local function childNamed(at: Instance, name: string): Instance?
 	local child = at:FindFirstChild(name)
 	local base, nth = string.match(name, "^(.+)%[(%d+)%]$")
@@ -177,7 +184,7 @@ local function childNamed(at: Instance, name: string): Instance?
 		end
 		return nil
 	end
-	if child and strict then
+	if child then
 		local count = 0
 		for _, each in at:GetChildren() do
 			if each.Name == name then
@@ -187,11 +194,18 @@ local function childNamed(at: Instance, name: string): Instance?
 		if count > 1 then
 			local where = if at == game then "The place" else pathOf(at)
 			local shown = escaped(name)
-			error(
-				`{where} has {count} children named {shown}, so a change could land on the wrong one. Name one as `
-					.. `{shown}[1] to {shown}[{count}], in the order they are in Studio, or rename them.`,
-				0
-			)
+			if strict then
+				error(
+					`{where} has {count} children named {shown}, so a change could land on the wrong one. Name one as `
+						.. `{shown}[1] to {shown}[{count}], in the order they are in Studio, or rename them.`,
+					0
+				)
+			end
+			local said = `{where} has {count} children named {shown}; this read the first, {shown}[1]. `
+				.. `{shown}[2] to {shown}[{count}] name the others, in the order they are in Studio.`
+			if not table.find(ambiguous, said) then
+				table.insert(ambiguous, said)
+			end
 		end
 	end
 	return child
@@ -804,10 +818,17 @@ function handlers.search(args)
 			table.insert(found, entry)
 		end
 	end
+	-- A big place takes a while: yield after each slice of work, so Studio keeps drawing and a search
+	-- past its time can be stopped (the bridge stops only a worker that yields).
+	local slice = os.clock()
 	for _, root in roots(args.under) do
 		visit(root)
 		for _, each in root:GetDescendants() do
 			visit(each)
+			if os.clock() - slice > SEARCH_SLICE then
+				task.wait()
+				slice = os.clock()
+			end
 		end
 	end
 	-- Nothing found may be a misspelled class.
@@ -1447,13 +1468,26 @@ function handlers.insert(args)
 	local position = if args.position ~= nil then decode(args.position, Vector3.zero) else nil
 	local objects = loadAsset(args.asset)
 	local scripts = scriptsIn(objects)
+	-- Package links go with the scripts: an update to the package would bring them back.
+	local links = {}
 	if not args.keep then
 		local kept = {}
 		for _, each in scripts do
 			each.instance:Destroy()
 		end
 		for _, object in objects do
-			if not object:IsA("LuaSourceContainer") then
+			local all = object:GetDescendants()
+			table.insert(all, 1, object)
+			for _, each in all do
+				if each:IsA("PackageLink") then
+					local path = pathInAsset(each)
+					if not pcall(each.Destroy, each) then
+						error(`Could not take out the package link at {path}, so nothing was inserted`, 0)
+					end
+					table.insert(links, path)
+				end
+			end
+			if not object:IsA("LuaSourceContainer") and not object:IsA("PackageLink") then
 				table.insert(kept, object)
 			end
 		end
@@ -1479,17 +1513,29 @@ function handlers.insert(args)
 			inserted = inserted,
 			stripped = if args.keep or #listed == 0 then nil else listed,
 			scripts = if args.keep and #listed > 0 then listed else nil,
+			links = if #links > 0 then links else nil,
 		}
 	end
 end
 
--- Write a script's source: through its editor, which keeps an open one in step, else its Source.
-local function writeSource(instance: Instance, text: string)
-	local ok = pcall(ScriptEditorService.UpdateSourceAsync, ScriptEditorService, instance :: LuaSourceContainer, function()
-		return text
+-- Set a script's source to `text`, through its editor so an open one keeps its undo history, else
+-- its Source. With `expect`, only while the source is still that text, compared inside the update
+-- where nothing can change it before `text` lands, so what the user typed meanwhile is never
+-- overwritten. Read back after: an update Studio dropped is an error, not a success.
+local function writeSource(instance: Instance, text: string, expect: string?)
+	local updated = pcall(ScriptEditorService.UpdateSourceAsync, ScriptEditorService, instance :: LuaSourceContainer, function(old)
+		-- nil cancels the update.
+		return if expect == nil or old == expect then text else nil
 	end)
-	if not ok then
-		(instance :: any).Source = text
+	if updated and sourceOf(instance) == text then
+		return
+	end
+	if expect ~= nil and sourceOf(instance) ~= expect then
+		error(`{pathOf(instance)} changed while this edit was made, so nothing was written. Read it again, then edit.`, 0)
+	end
+	(instance :: any).Source = text
+	if sourceOf(instance) ~= text then
+		error(`Studio did not take the new source of {pathOf(instance)}`, 0)
 	end
 end
 
@@ -1502,10 +1548,7 @@ function handlers.write(args)
 	if type(args.source) ~= "string" then
 		error("write needs source", 0)
 	end
-	if args.expect ~= nil and args.expect ~= before then
-		error(`{pathOf(instance)} changed while this edit was made, so nothing was written. Read it again, then edit.`, 0)
-	end
-	writeSource(instance, args.source)
+	writeSource(instance, args.source, if type(args.expect) == "string" then args.expect else nil)
 	note({ kind = "source", instance = instance, before = before, after = sourceOf(instance) })
 	return function()
 		return brief(instance)
@@ -1844,10 +1887,46 @@ local function steer(input: any, seconds: number, toward: () -> Vector3?): boole
 	return arrived
 end
 
--- A position in the client's last render, as viewport pixels.
+-- The whole screen VirtualInput takes positions on, in its pixels: a frame filling a ScreenGui that
+-- ignores every inset. Under Device Simulator that is the device's screen, wider or taller than the
+-- camera's viewport (its safe area); otherwise the viewport. nil when it never lays out.
+local function fullScreen(): Vector2?
+	local probe = Instance.new("ScreenGui")
+	probe.Name = "HangarScreenProbe"
+	probe.IgnoreGuiInset = true
+	probe.ScreenInsets = Enum.ScreenInsets.None
+	pcall(function()
+		probe.SafeAreaCompatibility = Enum.SafeAreaCompatibility.None
+	end)
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromScale(1, 1)
+	frame.BackgroundTransparency = 1
+	frame.Parent = probe
+	probe.Parent = game:GetService("CoreGui")
+	local size = frame.AbsoluteSize
+	local started = os.clock()
+	while (size.X <= 0 or size.Y <= 0) and os.clock() - started < 0.5 do
+		task.wait()
+		size = frame.AbsoluteSize
+	end
+	probe:Destroy()
+	return if size.X > 0 and size.Y > 0 then size else nil
+end
+
+-- A position in the client's last render, in the pixels VirtualInput takes. A render shows the whole
+-- screen, so with that render's size (args.image, from hosts since bridge 23) each axis maps on its
+-- own: under Device Simulator the screen is wider than the viewport, and a capture keeps neither's
+-- shape exactly. Otherwise the viewport pixels per pixel of the render.
 local function at(args): Vector2
 	if type(args.x) ~= "number" or type(args.y) ~= "number" then
 		error("Give x and y, pixels in this client's last render", 0)
+	end
+	local image = args.image
+	if type(image) == "table" and type(image[1]) == "number" and type(image[2]) == "number" and image[1] > 0 and image[2] > 0 then
+		local screen = fullScreen()
+		if screen then
+			return Vector2.new(args.x * screen.X / image[1], args.y * screen.Y / image[2])
+		end
 	end
 	local scale = Tools.state.viewScale
 	return Vector2.new(args.x * scale, args.y * scale)
@@ -2293,7 +2372,26 @@ local SCENES = {
 	audio = "GetAudioMemoryAsync",
 }
 
--- At most `top` entries of each list in `value`, to `depth` levels, so a report stays readable.
+-- What a scene report's entry costs: its Size, else its triangles, else the sum of its Sizes.
+local function costOf(entry: any): number
+	if type(entry) ~= "table" then
+		return 0
+	elseif type(entry.Size) == "number" then
+		return entry.Size
+	elseif type(entry.Sizes) ~= "table" then
+		return 0
+	elseif type(entry.Sizes.Triangles) == "number" then
+		return entry.Sizes.Triangles
+	end
+	local sum = 0
+	for _, size in entry.Sizes do
+		sum += if type(size) == "number" then size else 0
+	end
+	return sum
+end
+
+-- The `top` costliest entries of each list in `value`, costliest first, to `depth` levels, so a
+-- report stays readable and names what costs most.
 local function trimmed(value: any, top: number, depth: number): any
 	if type(value) ~= "table" then
 		return encode(value)
@@ -2302,13 +2400,19 @@ local function trimmed(value: any, top: number, depth: number): any
 	end
 	local out = {}
 	for key, item in value do
-		if type(key) == "number" and key > top then
-			continue
+		if type(key) ~= "number" then
+			out[key] = trimmed(item, top, depth - 1)
 		end
-		out[key] = trimmed(item, top, depth - 1)
 	end
-	if #value > top then
-		out[top + 1] = `... {#value - top} more`
+	local list = table.move(value, 1, #value, 1, {})
+	table.sort(list, function(a, b)
+		return costOf(a) > costOf(b)
+	end)
+	for index = 1, math.min(#list, top) do
+		out[index] = trimmed(list[index], top, depth - 1)
+	end
+	if #list > top then
+		out[top + 1] = `... {#list - top} more`
 	end
 	return out
 end
@@ -2550,7 +2654,7 @@ local function undo(op: any, state: { parents: { [Instance]: any }, values: { [I
 			error(`{path}'s source changed since`, 0)
 		end
 		set("source", op.before, function()
-			writeSource(instance, op.before)
+			writeSource(instance, op.before, op.after)
 		end)
 	elseif kind == "tags" then
 		local tags = now("tags", function()
@@ -2673,8 +2777,11 @@ function Tools.run(args)
 	openStep = undoStep
 	recording = if edit and CHANGES[tool] and tool ~= "revert" then {} else nil
 	strict = CHANGES[tool] == true or args.strict == true
+	table.clear(ambiguous)
 	local ok, result = pcall(handler, args)
 	strict = false
+	local read = if #ambiguous > 0 then table.clone(ambiguous) else nil
+	table.clear(ambiguous)
 	local ops = recording
 	recording = nil
 	openStep = nil
@@ -2691,7 +2798,12 @@ function Tools.run(args)
 		if ops and #ops > 0 then
 			answer.change = remember(ops)
 		end
+		answer.ambiguous = read
 		return answer
+	end
+	-- Only on a reply that is an object, never a list.
+	if read and type(result) == "table" and result[1] == nil then
+		result.ambiguous = read
 	end
 	return result
 end
