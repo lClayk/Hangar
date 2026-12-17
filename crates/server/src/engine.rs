@@ -29,7 +29,7 @@ use crate::bridge::{
     self, BridgePort, Changes, Context, Diverged, Level, OutputBatch, Poll, Removed, Reported, RojoLink, Selection,
     SyncTool,
 };
-use crate::link::{Held, KEPT, Late, Link};
+use crate::link::{Held, KEPT, Late, Link, Report};
 use crate::noise;
 use crate::sourcemap::WatchedTree;
 
@@ -3364,13 +3364,16 @@ impl Server {
         connection: Option<Connection>,
         closed: &dyn Fn() -> bool,
     ) -> Value {
-        let mut result = poll.result.take().map(|result| {
+        let outcome = |result: crate::bridge::CommandResult| {
             let outcome = match result.ok {
                 true => Ok(result.value),
                 false => Err(result.value.as_str().unwrap_or("The command failed in Studio").to_string()),
             };
             (result.id, outcome)
-        });
+        };
+        // Bridge 25's server brings every result since its last poll, and what it still runs.
+        let results = poll.result.take().into_iter().chain(std::mem::take(&mut poll.results));
+        let mut report = Some(Report { results: results.map(outcome).collect(), running: poll.running.take() });
         // A bridge's first poll, and the one that starts it choosing a side, are answered at once,
         // so its widget shows them; so is the poll after a hydrate, so its Studio's edits are sent
         // back again (none are while it hydrates).
@@ -3396,7 +3399,7 @@ impl Server {
             let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
             let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
-            let (command, woken) = match self.link.hold_while(id, result.take(), hold, closed) {
+            let (command, woken) = match self.link.hold_while(id, report.take(), hold, closed) {
                 Held::Superseded => return json!({}),
                 Held::Command(command) => (Some(command), false),
                 Held::Woken => (None, true),
@@ -3856,7 +3859,7 @@ fn divergences(tree: &Tree, folder: &Path, bridge: u64, diverged: &Diverged) -> 
 }
 
 /// The Studio tools that change the place; the others only read it.
-const CHANGE_TOOLS: [&str; 11] =
+pub(crate) const CHANGE_TOOLS: [&str; 11] =
     ["set", "create", "delete", "clone", "move", "insert", "write", "batch", "load", "generate", "revert"];
 
 /// The bridge a Studio tool call needs. Before bridge 20 a change resolved a name several siblings

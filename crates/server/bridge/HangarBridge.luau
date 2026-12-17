@@ -105,7 +105,7 @@ local Sync = require(script.Sync)
 local Tools = require(script.Tools)
 local Widget = require(script.Widget)
 
-local VERSION = 24
+local VERSION = 25
 -- This build's id, which Hangar writes in when it builds the plugin (BRIDGE_BUILD in plugin.rs). Hangar
 -- counts another build of this VERSION as the one before it.
 local BUILD = ""
@@ -692,7 +692,8 @@ local function gameRunner(): BindableFunction
 		error("This client has no PlayerScripts to run code in", 0)
 	end
 	local runner = container:FindFirstChild(GAME_RUNNER)
-	local run = runner and runner:FindFirstChild("Run")
+	-- One another command is starting (a playtest's server runs several) makes its Run soon.
+	local run = runner and (runner:FindFirstChild("Run") or runner:WaitForChild("Run", 5))
 	if run and run:IsA("BindableFunction") then
 		return run
 	end
@@ -839,6 +840,10 @@ end
 local bridgeId = Random.new():NextInteger(1, 2 ^ 31 - 1)
 local synced: number? = nil
 
+-- The command each thread runWithin starts serves: its id, and when runWithin stops it (nil when it
+-- names no time). A playtest's server runs several at once (bridge 25), so each knows its own.
+local commandOf: { [thread]: { id: number, ends: number? } } = setmetatable({}, { __mode = "k" }) :: any
+
 -- POST `body` as JSON to Hangar's `path`. Returns whether Hangar took it, and why not.
 local function post(path: string, body: any): (boolean, string?)
 	local encoded, json = pcall(HttpService.JSONEncode, HttpService, body)
@@ -858,6 +863,16 @@ local function post(path: string, body: any): (boolean, string?)
 		return false, tostring(response)
 	end
 	return response.Success, if response.Success then nil else response.StatusMessage
+end
+
+-- POST a command's large result to Hangar's /upload, naming the command it belongs to (bridge 25):
+-- a playtest's server may run several.
+local function upload(body: any): (boolean, string?)
+	local current = commandOf[coroutine.running()]
+	if current then
+		body.command = current.id
+	end
+	return post(`upload/{bridgeId}`, body)
 end
 
 -- Hangar holds each poll until it has something for this Studio, so a change in what the poll
@@ -881,9 +896,7 @@ end
 
 -- Tools post large results (a saved model) through it; a client cannot.
 if RunService:IsEdit() or RunService:IsServer() then
-	Tools.state.upload = function(body: any): (boolean, string?)
-		return post(`upload/{bridgeId}`, body)
-	end
+	Tools.state.upload = upload
 end
 
 -- A container's archivable children (but `skip`) as a base64 binary model; "" for none. Children
@@ -949,7 +962,7 @@ local function export()
 			table.insert(roots, { path = { name }, className = service.ClassName, children = serialized(service, skip, skipped) })
 		end
 	end
-	local ok, problem = post(`upload/{bridgeId}`, { roots = roots })
+	local ok, problem = upload({ roots = roots })
 	if not ok then
 		error(`Hangar did not take the place: {problem}`, 0)
 	end
@@ -1077,7 +1090,7 @@ local function captureRoots(args)
 	if #instances > 0 then
 		data = buffer.tostring(EncodingService:Base64Encode(SerializationService:SerializeInstancesAsync(instances)))
 	end
-	local ok, problem = post(`upload/{bridgeId}`, { entries = entries, missing = missing, data = data })
+	local ok, problem = upload({ entries = entries, missing = missing, data = data })
 	if not ok then
 		error(`Hangar did not take the instances: {problem}`, 0)
 	end
@@ -1230,7 +1243,7 @@ local function unsaved(args)
 	-- The next post, and its size before base64.
 	local body: { groups: { any }, terrain: { string } }, size = { groups = {}, terrain = {} }, 0
 	local function send()
-		local ok, problem = post(`upload/{bridgeId}`, body)
+		local ok, problem = upload(body)
 		if not ok then
 			error(`Hangar did not take the models: {problem}`, 0)
 		end
@@ -1589,7 +1602,7 @@ local function postSnapshots(shots: { any })
 		local rgba = buffer.tostring(EncodingService:Base64Encode(shot.pixels))
 		table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = shot.label, at = shot.at })
 	end
-	local posted, problem = post(`upload/{bridgeId}`, { images = images })
+	local posted, problem = upload({ images = images })
 	if not posted then
 		error(`Hangar did not take the render: {problem}`, 0)
 	end
@@ -1779,13 +1792,12 @@ end
 local CLIENT_REMOTE = "HangarClient"
 local CLIENT_ATTRIBUTE = "HangarBridge"
 -- How long a command waits for a client to be ready, and for its answer when the command names no
--- time of its own (see commandEnds).
+-- time of its own (see commandOf).
 local CLIENT_WAIT = 10
 local CLIENT_TIMEOUT = 50
--- When runWithin stops the command running now; a client's answer is waited for until CLIENT_MARGIN
--- seconds before then, so a long run in a client gets the whole time the command has, and a client
--- that takes longer is reported before the command is stopped. Nil while no command names a time.
-local commandEnds: number? = nil
+-- A client's answer is waited for until CLIENT_MARGIN seconds before runWithin stops its command
+-- (see commandOf), so a long run in a client gets the whole time the command has, and a client that
+-- takes longer is reported before the command is stopped.
 local CLIENT_MARGIN = 1
 
 local clientRemote: RemoteFunction? = nil
@@ -1864,7 +1876,8 @@ local function invokeClient(player: Player, action: string, args: any, timeout: 
 		end
 		done = true
 	end)
-	local ends = commandEnds
+	local current = commandOf[coroutine.running()]
+	local ends = current and current.ends
 	local allowed = timeout or (if ends then math.max(1, ends - CLIENT_MARGIN - os.clock()) else CLIENT_TIMEOUT)
 	local deadline = os.clock() + allowed
 	while not done and os.clock() < deadline do
@@ -2221,7 +2234,7 @@ local serverActions = {
 			result.data = readHeld(player, 1, result.length, "capture", 0)
 			result.length = nil
 		end
-		local posted, problem = post(`upload/{bridgeId}`, result)
+		local posted, problem = upload(result)
 		if not posted then
 			error(`Hangar did not take the capture: {problem}`, 0)
 		end
@@ -2249,7 +2262,7 @@ local serverActions = {
 			local label = if type(shot.label) == "string" then shot.label else nil
 			table.insert(images, { width = shot.width, height = shot.height, rgba = rgba, label = label })
 		end
-		local posted, problem = post(`upload/{bridgeId}`, { images = images })
+		local posted, problem = upload({ images = images })
 		if not posted then
 			error(`Hangar did not take the render: {problem}`, 0)
 		end
@@ -2284,13 +2297,14 @@ end
 local function runWithin(handlers, command)
 	local limit = tonumber(command.seconds)
 	local seconds = if limit then math.max(1, limit - COMMAND_MARGIN) else nil
-	commandEnds = if seconds then os.clock() + seconds else nil
 	if not seconds then
 		return run(handlers, command)
 	end
 	local caller = coroutine.running()
 	local answer = nil
+	local ends = os.clock() + seconds
 	local worker = task.spawn(function()
+		commandOf[coroutine.running()] = { id = command.id, ends = ends }
 		local result = run(handlers, command)
 		if answer == nil then
 			answer = result
@@ -2425,11 +2439,34 @@ local takeKeepCursor: (answer: boolean?) -> boolean = function()
 	return false
 end
 
+-- `answer`, or why it cannot go with a poll when it is too large for one.
+local function sendable(answer: any): any
+	local encoded, json = pcall(HttpService.JSONEncode, HttpService, answer)
+	if encoded and #json <= MAX_POLL_BYTES then
+		return answer
+	end
+	return {
+		id = answer.id,
+		ok = false,
+		value = if encoded
+			then `The result is too large to send ({#json} bytes; at most {MAX_POLL_BYTES}). Return less.`
+			else `The result could not be sent: {json}`,
+	}
+end
+
 local function poll(context: string, mine: number)
 	polling = true
 	local edit = context == "edit"
 	-- A playtest's server applies file changes too, when Hangar sends them (playtest sync).
 	local syncing = edit or context == "server"
+	-- A playtest's server runs several commands at once (bridge 25), each in a thread of its own: a
+	-- poll brings the results of those that ended since the last, says which still run, and goes
+	-- at once when one ends (wake). Edit mode runs one at a time, since its commands sync.
+	local several = context == "server"
+	local running: { [number]: boolean } = {}
+	local finished: { any } = {}
+	-- Whether a poll is out: a command that ends meanwhile wakes it; otherwise the next one says.
+	local out = false
 	local result = nil
 	local syncError: string? = nil
 	-- Why this Studio must match the files again (see Sync.takeRematch), until a poll delivers it.
@@ -2460,7 +2497,21 @@ local function poll(context: string, mine: number)
 			lockedBy = if edit then syncLock() else nil,
 			keepCursor = if edit then keepCursorNext elseif context == "server" then keepingCursor == true else nil,
 		}
+		local sending: { any }? = nil
+		if several then
+			local ids = {}
+			for id in running do
+				table.insert(ids, id)
+			end
+			sending, finished = finished, {}
+			report.results, report.running = sending, ids
+		end
 		local encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
+		-- Results that ended together go over several polls when one would be too large.
+		while sending and #sending > 1 and encoded and #json > MAX_POLL_BYTES do
+			table.insert(finished, 1, table.remove(sending))
+			encoded, json = pcall(HttpService.JSONEncode, HttpService, report)
+		end
 		if result and (not encoded or #json > MAX_POLL_BYTES) then
 			local problem = if encoded
 				then `The result is too large to send ({#json} bytes; at most {MAX_POLL_BYTES}). Return less.`
@@ -2468,16 +2519,19 @@ local function poll(context: string, mine: number)
 			report.result = { id = result.id, ok = false, value = problem }
 			json = HttpService:JSONEncode(report)
 		end
+		out = true
 		local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 			Url = url(`bridge/{bridgeId}`),
 			Method = "POST",
 			Headers = { ["Content-Type"] = "application/json" },
 			Body = json,
 		})
+		out = false
 		local body = nil
 		if session ~= mine then
 			break -- disconnected while the poll was held
 		end
+		local delivered = ok and response.Success
 		if ok and response.Success then
 			local decoded, value = pcall(HttpService.JSONDecode, HttpService, response.Body)
 			body = if decoded and type(value) == "table" then value else nil
@@ -2492,6 +2546,12 @@ local function poll(context: string, mine: number)
 				result = { id = result.id, ok = false, value = "The result was too large for Hangar to take. Return less." }
 				shrunk = true
 			end
+			for index, sent in sending or {} do
+				if sent.ok ~= false then
+					sending[index] = { id = sent.id, ok = false, value = "The result was too large for Hangar to take. Return less." }
+					shrunk = true
+				end
+			end
 			local fewer = if diverged then trimmed(diverged) else nil
 			if fewer then
 				diverged, shrunk = fewer, true
@@ -2500,6 +2560,11 @@ local function poll(context: string, mine: number)
 				warnedTooLarge = true
 				warn("Hangar could not take a poll this large, so it was sent again with less.")
 			end
+		end
+		if sending and not delivered then
+			-- They go again with the next poll, before those that ended meanwhile.
+			table.move(finished, 1, #finished, #sending + 1, sending)
+			finished = sending
 		end
 		misses = if body or shrunk then 0 else misses + 1
 		if syncing and body and body.hydrate ~= nil then
@@ -2547,7 +2612,18 @@ local function poll(context: string, mine: number)
 			-- nil when Hangar did not answer.
 			keepChanged = takeKeepCursor(if body then body.keepCursor == true else nil)
 		end
-		if body and type(body.command) == "table" then
+		if body and type(body.command) == "table" and several then
+			local command = body.command
+			running[command.id] = true
+			task.spawn(function()
+				local answer = sendable(runWithin(serverActions, command))
+				running[command.id] = nil
+				table.insert(finished, answer)
+				if out then
+					wake()
+				end
+			end)
+		elseif body and type(body.command) == "table" then
 			result = runWithin(if edit then actions else serverActions, body.command)
 		elseif body == nil and not shrunk then
 			-- Hangar is not running: ask again, further apart the longer it stays away.
