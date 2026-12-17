@@ -6,7 +6,9 @@ use std::path::Path;
 
 use common::{UTIL, id, open, open_fixture, read};
 use hangar_sync::{Change, Dialect, FileAction, Format, ID_ATTRIBUTE, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
-use rbx_dom_weak::types::{Attributes, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
+use rbx_dom_weak::types::{
+    AssetContentMap, Attributes, BinaryString, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3,
+};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
 
@@ -769,6 +771,41 @@ fn a_binary_model_is_rewritten_as_it_was_and_keeps_refs_between_its_instances() 
     assert_eq!(weld.properties.get(&"Part0".into()), Some(&Variant::Ref(a.referent())));
     assert_eq!(weld.properties.get(&"Part1".into()), Some(&Variant::Ref(b.referent())));
     assert_eq!(b.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+}
+
+#[test]
+fn a_binary_model_keeps_an_asset_content_map_through_a_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ServerStorage": {"$path": "assets"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let mut voxels = AssetContentMap::new();
+    voxels.insert("chunk".into(), BinaryString::from(vec![0u8, 1, 2, 255]));
+    voxels.set_bundle_asset_id(Some(123456));
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let island = dom.insert(root, InstanceBuilder::new("Model").with_name("Island"));
+    let terrain = InstanceBuilder::new("Terrain").with_name("Terrain");
+    dom.insert(island, terrain.with_property("VoxelGridAssetContentMap", voxels.clone()));
+    dom.insert(island, InstanceBuilder::new("Part").with_name("Rock"));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[island]).unwrap();
+    std::fs::write(dir.path().join("assets/Island.rbxm"), bytes).unwrap();
+    let mut tree = open(dir.path());
+    // Read: the build carries the map as the file holds it.
+    let built = read(&tree.build(Format::Rbxl).unwrap());
+    let kept = |dom: &WeakDom| {
+        let terrain = dom.descendants().find(|i| i.class == "Terrain").unwrap();
+        terrain.properties.get(&"VoxelGridAssetContentMap".into()).cloned()
+    };
+    assert_eq!(kept(&built), Some(Variant::AssetContentMap(voxels.clone())));
+    // Write: an edit elsewhere in the model rewrites it with the map untouched.
+    let rock = id(&tree, "ServerStorage/Island/Rock");
+    let anchored = model(InstanceBuilder::new("Part").with_name("Rock").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Properties { id: rock, model: Some(anchored) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let written = read(&std::fs::read(dir.path().join("assets/Island.rbxm")).unwrap());
+    assert_eq!(kept(&written), Some(Variant::AssetContentMap(voxels)));
 }
 
 #[test]

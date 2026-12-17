@@ -2400,7 +2400,8 @@ fn numbers(xs: &[f32]) -> Option<Value> {
     xs.iter().map(|x| number(*x)).collect::<Option<Vec<_>>>().map(Value::Array)
 }
 
-/// A value fully qualified, `{"Vector3": [1, 2, 3]}`, as Rojo and Hangar read it.
+/// A value fully qualified, `{"Vector3": [1, 2, 3]}`, as Rojo and Hangar read it. None for the
+/// opaque types only a binary model keeps (an `AssetContentMap`, such as Terrain's voxel grid).
 fn qualified(value: &Variant) -> Option<Value> {
     if matches!(
         value.ty(),
@@ -2411,6 +2412,7 @@ fn qualified(value: &Variant) -> Option<Value> {
             | VariantType::SecurityCapabilities
             | VariantType::MaterialColors
             | VariantType::BinaryString
+            | VariantType::AssetContentMap
     ) {
         return None;
     }

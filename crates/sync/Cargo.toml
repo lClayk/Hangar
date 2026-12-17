@@ -9,12 +9,12 @@ rust-version.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-rbx_dom_weak = "4.2"
-rbx_binary = "3"
-rbx_xml = "3"
-rbx_types = { version = "3.1", features = ["serde"] }
+rbx_dom_weak = "4.3"
+rbx_binary = "3.1"
+rbx_xml = "3.1"
+rbx_types = { version = "3.2", features = ["serde"] }
 rbx_reflection = "7"
-rbx_reflection_database = "3"
+rbx_reflection_database = "3.0.2"
 base64 = "0.22"
 globset = "0.4"
 jsonc-parser = { version = "0.34", features = ["serde"] }

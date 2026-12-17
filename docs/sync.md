@@ -17,7 +17,8 @@ connects.
   (`legacyServerScript`, `legacyClientScript`, `runContextServerScript`, `runContextClientScript`,
   whatever `emitLegacyScripts` says), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
   project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
-  properties newer than its reflection database. A property place files never save is kept as the
+  properties newer than its reflection database, and binary models keep an `AssetContentMap` (Terrain's
+  `VoxelGridAssetContentMap` with Expanded Terrain) as they hold it; JSON never holds one. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
   `WorldPivot` as `WorldPivotData`, `Transparency` as `BackgroundTransparency`, `TextColor` as
   `TextColor3`, `Pitch` as `PlaybackSpeed`, `Health` as `Health_XML`), and a key Roblox replaced
@@ -322,7 +323,7 @@ Who owns what, and so where an edit goes:
   `Door.local` under Rojo's rules) is refused. A Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
-  value, the subtree has refs inside it, or two children share a name. A script file that gains a
+  value (an `AssetContentMap` included), the subtree has refs inside it, or two children share a name. A script file that gains a
   child becomes a directory with an init file. A new instance is written whole or not at all, and
   without markers (`HangarId`, `__` attributes). One added back where writeback deleted one of the
   same name and class (an undo, a cut and paste) takes the deleted one's form: a `.lua` script
