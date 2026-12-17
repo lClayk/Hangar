@@ -1831,11 +1831,26 @@ local function clientOf(who: any): Player
 	end
 end
 
+-- When each client last said it is there (bridge 24), through the Output remote once a second.
+local clientBeats: { [Player]: number } = {}
+-- How long a client may go without a beat before calls to it are refused.
+local CLIENT_SILENT = 10
+
 -- Run `action` with `args` in `player`'s client and answer its value; errors with the client's.
 local function invokeClient(player: Player, action: string, args: any, timeout: number?): any
 	local remote = clientRemote
 	if not remote then
 		error("This bridge does not pass commands to clients", 0)
+	end
+	-- A client whose window closed keeps its Player a while; its calls would only time out. Only
+	-- checked before the call: one this call keeps busy stops beating too.
+	local beat = clientBeats[player]
+	if beat and os.clock() - beat > CLIENT_SILENT then
+		error(
+			`{player.Name}'s client has not been heard from for {math.floor(os.clock() - beat)} seconds: its window `
+				.. "closed, or a script that never yields froze it.",
+			0
+		)
 	end
 	local done, ok, value = false, false, nil :: any
 	task.spawn(function()
@@ -2624,6 +2639,7 @@ local function relayClientOutput()
 	remote.Name = OUTPUT_REMOTE
 	remote.Archivable = false
 	remote.OnServerEvent:Connect(function(player: Player, lines: any)
+		clientBeats[player] = os.clock()
 		if type(lines) ~= "table" then
 			return
 		end
@@ -2657,6 +2673,13 @@ local function forwardClientOutput()
 		local remote = child :: RemoteEvent
 		collectOutput("client", function(lines)
 			remote:FireServer(lines)
+		end)
+		-- So the server can tell a client that is gone from one that is busy (see invokeClient).
+		task.spawn(function()
+			while remote.Parent do
+				remote:FireServer({})
+				task.wait(1)
+			end
 		end)
 	end
 	added = storage.ChildAdded:Connect(found)
@@ -2845,6 +2868,9 @@ local overPublished = false
 
 -- Whether the Output has said why a request to Hangar failed, which it says once a session.
 local warnedRefused = false
+-- Why the last request to Hangar failed, when Studio refused it rather than finding nothing on the
+-- port (bridge 24): the widget shows it while it waits for an answer.
+local refusedWhy: string? = nil
 
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
@@ -2856,12 +2882,17 @@ local function ask(path: string, body: any): { [string]: any }?
 	})
 	-- While Hangar is not running the connection fails, as expected. Anything else (Studio refusing
 	-- the request) would leave the bridge asking in silence.
-	if not ok and not warnedRefused then
+	if not ok then
 		local problem = tostring(response)
 		if not string.find(problem, "ConnectFail", 1, true) and not string.find(problem, "NetFail", 1, true) then
-			warnedRefused = true
-			warn(`Hangar Sync could not reach Hangar: {problem}`)
+			refusedWhy = problem
+			if not warnedRefused then
+				warnedRefused = true
+				warn(`Hangar Sync could not reach Hangar: {problem}`)
+			end
 		end
+	else
+		refusedWhy = nil
 	end
 	if not ok or not response.Success then
 		return nil
@@ -3112,6 +3143,15 @@ local function view(): Widget.View
 		}
 	end
 	if answer == nil then
+		if refusedWhy then
+			return {
+				tone = "error",
+				title = lastProject or lastHost or "Connecting",
+				state = `Studio refused the request, retrying: {firstLine(refusedWhy, 140)}`,
+				detail = `port {hangarPort}`,
+				controls = "stop",
+			}
+		end
 		if lastHost then
 			return {
 				tone = "busy",

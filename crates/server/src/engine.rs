@@ -2648,7 +2648,8 @@ impl Server {
         stopped.then_some(()).ok_or_else(|| {
             format!(
                 "{id}'s Studio was told to stop its playtest but is not back in Edit mode after {} seconds. It may \
-                 still be ending: playtest status shows when it is over.",
+                 still be ending: playtest status shows when it is over. A game:BindToClose handler that yields \
+                 holds a playtest open until it returns.",
                 STOP_TIMEOUT.as_secs()
             )
         })
@@ -3845,7 +3846,10 @@ fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     } else if (tool == "selection" && args.contains_key("mode")) || (tool == "generate" && args.contains_key("groups"))
     {
         return ANGLE_BRIDGE;
-    } else if tool == "input" && args.contains_key("path") {
+    } else if (tool == "input" && args.contains_key("path"))
+        || (tool == "search" && (args.contains_key("property") || args.contains_key("files")))
+        || (tool == "source" && args.contains_key("paths"))
+    {
         return SPIKES_BRIDGE;
     }
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";

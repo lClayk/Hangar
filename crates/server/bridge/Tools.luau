@@ -54,6 +54,8 @@ local SERVICES = {
 	"LocalizationService",
 }
 local MAX_NODES, MAX_RESULTS, MAX_LINES = 1000, 200, 5
+-- The most scripts a search for source lists with `files` (bridge 24), each a path and a count.
+local MAX_FILES = 1000
 -- Seconds a search works before it yields a frame.
 local SEARCH_SLICE = 0.008
 -- Children named in an error about a path that does not exist.
@@ -785,20 +787,41 @@ local function knownClass(name: string): boolean
 	return has(name) or not has("Part")
 end
 
+-- Whether a property's value is `wanted` (bridge 24): text holds it (any case), anything else
+-- reads as `wanted` does in the form inspect shows (any case, so "plastic" finds Plastic).
+local function valueIs(value: any, wanted: any): boolean
+	if wanted == nil then
+		return true
+	elseif type(value) == "string" and type(wanted) == "string" then
+		return string.find(string.lower(value), string.lower(wanted), 1, true) ~= nil
+	elseif type(value) == "number" and type(wanted) == "number" then
+		return math.abs(value - wanted) < 1e-6
+	end
+	local wantedText = if type(wanted) == "string" then wanted else encodedText(wanted)
+	return string.lower(encodedText(value)) == string.lower(wantedText)
+end
+
 -- Instances under `under` (the main services without it) whose name contains `name` (any case),
--- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, and, for
--- scripts, whose Source has a line matching `source` (see patternOf: plain text unless `match`
--- says otherwise); with `source`, the matching lines. At most `limit`; `total` counts them all.
+-- that are a `class` (IsA), have the CollectionService `tag`, have the `attribute`, have the
+-- `property` (with `value`, see valueIs; bridge 24) and, for scripts, whose Source has a line
+-- matching `source` (see patternOf: plain text unless `match` says otherwise); with `source`, the
+-- matching lines, or with `files` only how many (up to MAX_FILES scripts). At most `limit`;
+-- `total` counts them all.
 function handlers.search(args)
 	local name = if type(args.name) == "string" then string.lower(args.name) else nil
 	local class = if type(args.class) == "string" then args.class else nil
 	local tag = if type(args.tag) == "string" and args.tag ~= "" then args.tag else nil
 	local attribute = if type(args.attribute) == "string" and args.attribute ~= "" then args.attribute else nil
+	local property = if type(args.property) == "string" and args.property ~= "" then args.property else nil
 	local source = if type(args.source) == "string" and args.source ~= "" then patternOf(args.source, args.match) else nil
-	if not name and not class and not tag and not attribute and not source then
-		error("search needs name, class, tag, attribute or source", 0)
+	if not name and not class and not tag and not attribute and not property and not source then
+		error("search needs name, class, tag, attribute, property or source", 0)
 	end
-	local limit = bounded(args.limit, 50, MAX_RESULTS)
+	if args.value ~= nil and not property then
+		error("value goes with property: the property whose value to match", 0)
+	end
+	local files = source ~= nil and args.files == true
+	local limit = if files then bounded(args.limit, MAX_FILES, MAX_FILES) else bounded(args.limit, 50, MAX_RESULTS)
 	local around = if type(args.around) == "number" then math.clamp(math.floor(args.around), 0, 10) else 0
 	local found, total = {}, 0
 	local function visit(instance: Instance)
@@ -810,6 +833,14 @@ function handlers.search(args)
 		end
 		if (tag and not instance:HasTag(tag)) or (attribute and instance:GetAttribute(attribute) == nil) then
 			return
+		end
+		local shown = nil
+		if property then
+			local ok, value = read(instance, property)
+			if not ok or not valueIs(value, args.value) then
+				return
+			end
+			shown = string.sub(encodedText(value), 1, 200)
 		end
 		local lines = nil
 		if source then
@@ -827,7 +858,7 @@ function handlers.search(args)
 				table.insert(all, line)
 				if string.find(line, source) then
 					hits += 1
-					if #matched < MAX_LINES then
+					if #matched < MAX_LINES and not files then
 						table.insert(matched, #all)
 					end
 				end
@@ -854,6 +885,7 @@ function handlers.search(args)
 			if lines then
 				entry.lines, entry.hits = lines.shown, lines.hits
 			end
+			entry.value = shown
 			table.insert(found, entry)
 		end
 	end
@@ -1017,6 +1049,17 @@ function handlers.inspect(args)
 end
 
 function handlers.source(args)
+	-- Several at once (bridge 24), as a find and replace reads every script it changes.
+	if type(args.paths) == "table" then
+		local scripts = {}
+		for _, path in args.paths do
+			local instance = resolve(path)
+			local entry = brief(instance)
+			entry.source = sourceOf(instance)
+			table.insert(scripts, entry)
+		end
+		return { scripts = scripts }
+	end
 	local instance = resolve(args.path)
 	local result = brief(instance)
 	result.source = sourceOf(instance)
@@ -1482,15 +1525,22 @@ function handlers.preview(args)
 		return entry
 	end
 	local roots = {}
+	-- How many of each class, over every instance, not only those the tree shows (bridge 24).
+	local classes = {}
 	for _, object in objects do
-		total += #object:GetDescendants() + 1
+		local all = object:GetDescendants()
+		table.insert(all, object)
+		total += #all
+		for _, each in all do
+			classes[each.ClassName] = (classes[each.ClassName] or 0) + 1
+		end
 		table.insert(roots, node(object, 0))
 	end
 	local scripts = scriptList(scriptsIn(objects))
 	for _, object in objects do
 		object:Destroy()
 	end
-	return { roots = roots, total = total, scripts = scripts }
+	return { roots = roots, total = total, scripts = scripts, classes = classes }
 end
 
 -- Insert a Creator Store asset under `parent` (Workspace by default). Its scripts are taken out

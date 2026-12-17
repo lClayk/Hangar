@@ -18,7 +18,7 @@ use hangar_control::{
     VideoSound,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::session::{OUTSIDE, Session};
 use crate::tools::Reply;
@@ -1123,6 +1123,7 @@ pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> 
         let pause = args.get("pause").and_then(Value::as_bool).unwrap_or(false);
         args.insert("pause".into(), json!(pause));
     }
+    let asked = args["line"].as_u64();
     let result = call(session, StudioTool::Breakpoint, args, context)?.result;
     let point = |b: &Value| {
         let kind = if b["log"].is_string() { "Logpoint" } else { "Breakpoint" };
@@ -1151,7 +1152,12 @@ pub fn breakpoint(session: &Session, mut args: Value) -> Result<String, String> 
     } else if let Some(removed) = result["removed"].as_bool() {
         if removed { "Removed.".into() } else { "There was no breakpoint there.".into() }
     } else {
-        point(&result)
+        let mut out = point(&result);
+        // Studio puts one on a blank or comment line on the next line with code.
+        if let Some(asked) = asked.filter(|asked| result["line"].as_u64().is_some_and(|line| line != *asked)) {
+            let _ = write!(out, "\nStudio moved it there from line {asked}, which runs no code.");
+        }
+        out
     })
 }
 
@@ -1191,7 +1197,11 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
             let result = call(session, StudioTool::Preview, raw, LuauContext::Edit)?.result;
             let shown = tree(&session.folder(), &result)
                 .replace("Pass a deeper path, or a larger depth or limit,", "Pass a larger depth (at most 10)");
-            let mut out = format!("{} instances:\n{shown}", result["total"]);
+            let mut out = format!("{} instances", result["total"]);
+            if let Some(classes) = result["classes"].as_object() {
+                out.push_str(&class_counts(classes));
+            }
+            let _ = write!(out, ":\n{shown}");
             let scripts = result["scripts"].as_array().map(Vec::as_slice).unwrap_or_default();
             match scripts.is_empty() {
                 true => out.push_str("\nNo scripts."),
@@ -1242,6 +1252,18 @@ pub fn asset(session: &Session, args: AssetArgs, mut raw: Value) -> Result<Reply
 }
 
 /// Scripts found in an asset, a line each: "  Model/Script [Script] 12 lines".
+/// " (40 Part, 12 MeshPart, ...)": an asset's most common classes, at most 10.
+fn class_counts(classes: &Map<String, Value>) -> String {
+    let mut counts: Vec<(&String, u64)> = classes.iter().map(|(class, n)| (class, n.as_u64().unwrap_or(0))).collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let shown: Vec<String> = counts.iter().take(10).map(|(class, n)| format!("{n} {class}")).collect();
+    let more = match counts.len().saturating_sub(10) {
+        0 => String::new(),
+        more => format!(" and {more} more classes"),
+    };
+    format!(" ({}{more})", shown.join(", "))
+}
+
 fn script_lines(scripts: &[Value]) -> String {
     let mut out = String::new();
     for s in scripts {
@@ -1314,7 +1336,16 @@ pub fn search(cwd: &Path, result: &Value) -> String {
     out.push(':');
     for item in found {
         let _ = write!(out, "\n{}", line(cwd, text(&item["path"]), item));
+        // A property's value (bridge 24), as inspect shows it.
+        if let Some(value) = item["value"].as_str() {
+            let _ = write!(out, " = {value}");
+        }
         let lines = item["lines"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // Only counted (files, bridge 24).
+        if lines.is_empty() && item["hits"].as_u64().is_some() {
+            let _ = write!(out, " ({} lines)", item["hits"]);
+            continue;
+        }
         // A line shown around a match (bridge 23) reads "12-", as grep writes it.
         let around = |line: &Value| line["context"] == true;
         for line in lines {
@@ -2052,15 +2083,26 @@ fn find_replace(session: &Session, args: FindReplace) -> Result<String, String> 
     if total > MAX_REPLACED_SCRIPTS {
         return Err(format!("{total} scripts match; narrow it with under or class (at most {MAX_REPLACED_SCRIPTS})"));
     }
-    let mut scripts = Vec::new();
-    let mut paths = Vec::new();
-    for hit in found["results"].as_array().into_iter().flatten() {
-        let script = Script::read(session, text(&hit["path"]), true)?;
-        if !args.preview {
-            script.editable()?;
+    let paths: Vec<String> =
+        found["results"].as_array().into_iter().flatten().map(|hit| text(&hit["path"]).to_string()).collect();
+    // All in one call (bridge 24), else one by one.
+    let read = call(session, StudioTool::Source, json!({ "paths": paths, "strict": true }), LuauContext::Edit);
+    let scripts: Vec<Script> = match read {
+        Ok(reply) => {
+            let places = folders(session);
+            let read = reply.result["scripts"].as_array().map(Vec::as_slice).unwrap_or_default();
+            read.iter().map(|result| Script::from(cwd, &places, result)).collect()
         }
-        scripts.push(script);
-        paths.push(text(&hit["path"]).to_string());
+        Err(error) if too_old(&error) => {
+            paths.iter().map(|path| Script::read(session, path, true)).collect::<Result<_, _>>()?
+        }
+        Err(error) => return Err(error),
+    };
+    if scripts.len() != paths.len() {
+        return Err("Studio did not read every script that matched; run it again.".into());
+    }
+    if !args.preview {
+        scripts.iter().try_for_each(Script::editable)?;
     }
     let befores = scripts.iter().map(Script::before).collect::<Result<Vec<_>, _>>()?;
     // Line endings as the files have them; the bridge works on \n.
@@ -2296,6 +2338,15 @@ mod tests {
             "lines": [{"line": 3, "text": "local a = 1", "context": true}, {"line": 4, "text": "\tfind()"}]}]});
         let out = search(Path::new("C:/MyGame"), &result);
         assert!(out.ends_with("\n  3- local a = 1\n  4: \tfind()\n  ... 1 more lines"), "{out}");
+
+        // With files, only how many lines match; a property search shows the value it matched.
+        let result = json!({"total": 2, "results": [{"path": "ServerScriptService/Main", "class": "Script",
+            "hits": 4, "lines": []}, {"path": "Workspace/Door", "class": "Part", "value": "false"}]});
+        let out = search(Path::new("C:/MyGame"), &result);
+        assert!(
+            out.ends_with(":\nServerScriptService/Main [Script] (4 lines)\nWorkspace/Door [Part] = false"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2313,6 +2364,18 @@ mod tests {
         assert_eq!(
             line_diff(before, "x\ny\nz", 2),
             ["     1 - local a = old()", "     1 + x", "       ... 4 more changed lines"]
+        );
+    }
+
+    #[test]
+    fn an_asset_preview_names_its_most_common_classes() {
+        let mut classes: Map<String, Value> = (1..=12).map(|n| (format!("Class{n:02}"), json!(1))).collect();
+        classes.insert("Part".into(), json!(40));
+        classes.insert("Script".into(), json!(3));
+        assert_eq!(
+            class_counts(&classes),
+            " (40 Part, 3 Script, 1 Class01, 1 Class02, 1 Class03, 1 Class04, 1 Class05, 1 Class06, 1 Class07, \
+             1 Class08 and 4 more classes)"
         );
     }
 

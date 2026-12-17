@@ -244,21 +244,28 @@ fn all() -> Vec<(Offered, Value)> {
         Offered::All.tool(
             "search",
             Effect::Reads,
-            "Find instances by name (part of it, any case), class (IsA), tag, attribute name, or \
-                script source (shows the matching lines), anywhere or under a path.",
+            "Find instances by name (part of it, any case), class (IsA), tag, attribute name, \
+                property value, or script source (shows the matching lines, or with files only how many), \
+                anywhere or under a path.",
             &[],
             json!({
                 "name": {"type": "string"},
                 "class": {"type": "string", "description": "BasePart finds every part"},
                 "tag": {"type": "string"},
                 "attribute": {"type": "string"},
+                "property": {"type": "string", "description": "Instances that have it; with value, set to it"},
+                "value": {"description": "With property: text contains it (any case); anything else as inspect \
+                    shows it, such as false, 5, Plastic, #FF0000 or Vector3(0, 10, 0)"},
                 "source": {"type": "string"},
+                "files": {"type": "boolean", "description": "With source: list the scripts with how many lines \
+                    match, up to 1000"},
                 "match": {"type": "string", "enum": ["exact", "any_case", "pattern"], "description": "How source \
                     matches; default exact. pattern: a Lua pattern"},
                 "around": {"type": "integer", "minimum": 0, "maximum": 10, "description": "With source: lines \
                     shown before and after each matching line; default 0"},
                 "under": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 50"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Default 50, at \
+                    most 200; with files default and most 1000"},
                 "context": context,
                 "player": player
             }),
