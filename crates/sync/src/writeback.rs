@@ -1224,38 +1224,71 @@ impl<'a> Plan<'a> {
         if new == node.name {
             return Ok(());
         }
-        check_name(new)?;
+        let dialect = self.tree.dialect;
+        // The name its files carry, and the one they will (see `stem_for`).
+        let stem = node.stem.as_deref().unwrap_or(&node.name);
+        let new_stem = stem_for(dialect, new)?;
+        // Argon's `originalName`, in the meta file, where the files' name differs from the new one.
+        let original = match (new_stem != new, node.stem.is_some()) {
+            (true, _) => Some(Some(new)),
+            (false, true) => Some(None),
+            (false, false) => None,
+        };
         let parent = self.tree.parent_id(id).unwrap_or_default();
         self.left_at(&self.child_path(parent, new), new, &node.class)?;
         match place {
             Where::Model { file, root } if root != id => {
                 drop(self.model(&file, &root).names.insert(id.into(), new.into()))
             }
+            Where::Model { .. } if new_stem != new => {
+                return Err(Refusal::StudioOnly(format!(
+                    "\"{new}\" cannot be a file name, and a model file has no meta file to keep it in"
+                )));
+            }
             Where::Model { file, .. } | Where::File(file) => {
                 let file_name = file_name(&file);
-                let suffix =
-                    file_name.strip_prefix(node.name.as_str()).ok_or("its file name does not start with its name")?;
+                let suffix = file_name.strip_prefix(stem).ok_or("its file name does not start with its name")?;
                 // The new name must read back as this instance: a ModuleScript named "Main.server"
                 // would come back as a Script named "Main". (Files a custom sync rule names are
                 // left to that rule.)
-                if file_for(self.tree.dialect, &node.name, suffix).is_ok() {
-                    file_for(self.tree.dialect, new, suffix)?;
+                if file_for(dialect, stem, suffix).is_ok() {
+                    file_for(dialect, &new_stem, suffix)?;
                 }
-                let meta = meta_for(self.tree.dialect, node, &file);
-                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
-                let meta_name = format!("{new}{}", ending.unwrap_or(".meta.json"));
+                let meta = meta_for(dialect, node, &file);
+                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(stem));
+                let meta_name = format!("{new_stem}{}", ending.unwrap_or(".meta.json"));
                 if meta.is_file() {
                     self.free(&meta, &meta_name)?;
                 }
-                self.rename(id, &file, format!("{new}{suffix}"))?;
+                self.rename(id, &file, format!("{new_stem}{suffix}"))?;
+                if let Some(original) = original {
+                    self.original_name(meta.clone(), original)?;
+                }
                 self.rename_meta(id, meta, meta_name);
             }
-            Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
+            Where::Dir(dir) => {
+                self.rename(id, &dir, new_stem.clone())?;
+                if let Some(original) = original {
+                    self.original_name(dir_meta(node, &dir), original)?;
+                }
+            }
             Where::Project => return Err(self.declared()),
         }
         let parent = self.tree.parent_id(id).unwrap_or_default().to_string();
         self.shifts(&parent, Some(id));
         self.follow_move(id, node, parent, new);
+        Ok(())
+    }
+
+    /// Set (or with None remove) Argon's `originalName` in the meta file `path` (see `stem_for`).
+    /// Written before renames run, so it moves with a meta file or folder the batch renames.
+    fn original_name(&mut self, path: PathBuf, name: Option<&str>) -> Result<(), String> {
+        let mut map = self.read_meta(&path)?;
+        match name {
+            Some(name) => drop(map.insert("originalName".into(), json!(name))),
+            None => drop(map.remove("originalName")),
+        }
+        self.write_meta(path, map);
         Ok(())
     }
 
@@ -1528,8 +1561,9 @@ impl<'a> Plan<'a> {
         if let Some(dir) = self.converted.get(id) {
             return Ok(dir.clone());
         }
-        let dir = file.with_file_name(&node.name);
-        let suffix = file_name(file).strip_prefix(node.name.as_str()).map(str::to_string);
+        let stem = node.stem.as_deref().unwrap_or(&node.name);
+        let dir = file.with_file_name(stem);
+        let suffix = file_name(file).strip_prefix(stem).map(str::to_string);
         let suffix = suffix.ok_or_else(|| Refusal::StudioOnly("its file name does not start with its name".into()))?;
         if dir.exists() {
             return Err(Refusal::Retry(format!("{} already exists", self.shown(&dir))));
@@ -1567,14 +1601,16 @@ impl<'a> Plan<'a> {
         let instance = dom.get_by_ref(r).expect("children exist");
         let root = dom.root().children().first() == Some(&r);
         let name = instance.name.as_str();
-        check_name(name)?;
+        let dialect = self.tree.dialect;
+        // The name its files carry, and its own where that differs (see `stem_for`).
+        let stem = stem_for(dialect, name)?;
+        let original = (stem != name).then_some(name);
         let class = instance.class.as_str();
         let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
         let children = instance.children().to_vec();
         let apart = !shared_names(dom, &children);
         let former = self.former(dir, name, class);
         let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
-        let dialect = self.tree.dialect;
         let script = is_script(class).then(|| script_suffix(class, context, self.tree.legacy_in(dir), dialect));
         // A script no script file reads back as goes into a model file.
         if let Some((suffix, implied)) = script.flatten().filter(|_| children.is_empty() || apart) {
@@ -1595,9 +1631,9 @@ impl<'a> Plan<'a> {
                 _ => suffix,
             };
             let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
-                true => (None, dir.join(file_for(dialect, name, suffix)?), dir.join(format!("{name}.meta.json"))),
+                true => (None, dir.join(file_for(dialect, &stem, suffix)?), dir.join(format!("{stem}.meta.json"))),
                 false => {
-                    let folder = dir.join(name);
+                    let folder = dir.join(&stem);
                     (Some(folder.clone()), folder.join(format!("init{suffix}")), folder.join("init.meta.json"))
                 }
             };
@@ -1605,25 +1641,31 @@ impl<'a> Plan<'a> {
                 return Ok(());
             }
             self.push(ADD, Op::Write { path: file, bytes: source.into_bytes() });
-            self.new_meta(dom, r, meta, class, props, false)?;
+            self.new_meta(name, meta, class, props, false, original)?;
             for child in children {
                 self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
         } else if apart
             && !is_script(class)
             && (class == "Folder"
-                || ((holds || former == Some(Form::Dir) || holds_script(dom, r)) && fits_json(class, &props)))
+                || ((holds || former == Some(Form::Dir) || holds_script(dom, r) || original.is_some())
+                    && fits_json(class, &props)))
         {
             // A directory without an init script is a Folder unless its init.meta.json names a class.
-            let folder = dir.join(name);
+            // One whose name a file can't hold is one too, its init.meta.json keeping that name.
+            let folder = dir.join(&stem);
             if !self.claim_new(&folder, root)? {
                 return Ok(());
             }
             self.push(ADD, Op::MakeDir { path: folder.clone() });
-            self.new_meta(dom, r, folder.join("init.meta.json"), class, props, class != "Folder")?;
+            self.new_meta(name, folder.join("init.meta.json"), class, props, class != "Folder", original)?;
             for child in children {
                 self.create(&folder, dom, child, false)?;
             }
+        } else if original.is_some() {
+            return Err(Refusal::StudioOnly(format!(
+                "\"{name}\" cannot be a file name, and the model file it needs has no meta file to keep it in"
+            )));
         } else {
             let mut inside = HashSet::new();
             collect_refs(dom, r, &mut inside);
@@ -1655,24 +1697,27 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// A meta file for a new script or directory, when it has properties or attributes to hold, or
-    /// `names_class` (a directory of another class than Folder).
+    /// A meta file for the new instance `at` (a script or directory), when it has properties or
+    /// attributes to hold, `names_class` (a directory of another class than Folder), or an
+    /// `original` name its file's can't hold (Argon's `originalName`, see `stem_for`).
     fn new_meta(
         &mut self,
-        dom: &WeakDom,
-        r: Ref,
+        at: &str,
         path: PathBuf,
         class: &str,
         mut props: Props,
         names_class: bool,
+        original: Option<&str>,
     ) -> Result<(), String> {
-        let at = dom.get_by_ref(r).map_or_else(String::new, |i| i.name.clone());
         let mut map = Map::new();
         if names_class {
             map.insert("className".into(), json!(class));
         }
+        if let Some(name) = original {
+            map.insert("originalName".into(), json!(name));
+        }
         if let Some(Variant::Attributes(attributes)) = props.remove("Attributes") {
-            let attributes = self.attributes_json(&at, &attributes);
+            let attributes = self.attributes_json(at, &attributes);
             if !attributes.is_empty() {
                 map.insert("attributes".into(), Value::Object(attributes));
             }
@@ -1681,7 +1726,7 @@ impl<'a> Plan<'a> {
         for (key, value) in props {
             match json_value(class, &key, &value) {
                 Some(json) => drop(properties.insert(key, json)),
-                None => self.skip(at.clone(), format!("{key} cannot be written to a .meta.json")),
+                None => self.skip(at.to_string(), format!("{key} cannot be written to a .meta.json")),
             }
         }
         if !properties.is_empty() {
@@ -2878,7 +2923,11 @@ fn is_model_file(name: &str) -> bool {
 /// sync rule named it).
 fn meta_for(dialect: Dialect, node: &Node, file: &Path) -> PathBuf {
     // A project node's name is its key in the project file, not the file's.
-    let name = if node.declared { instance_name(dialect, file) } else { node.name.clone() };
+    let name = match (node.declared, &node.stem) {
+        (true, _) => instance_name(dialect, file),
+        (false, Some(stem)) => stem.clone(),
+        (false, None) => node.name.clone(),
+    };
     node.meta.clone().unwrap_or_else(|| file.with_file_name(format!("{name}.meta.json")))
 }
 
@@ -2933,10 +2982,12 @@ fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
     }
 }
 
+/// Characters no file name can hold on Windows (which also refuses control characters).
+const FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
 /// Whether an instance name can be a file or directory name everywhere Rojo runs, and is not one
 /// Rojo reads as something else (`init`).
 fn check_name(name: &str) -> Result<(), String> {
-    const BAD: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     // Windows reserves the superscript digits too.
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
@@ -2945,13 +2996,43 @@ fn check_name(name: &str) -> Result<(), String> {
     ];
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     let bad = name.is_empty()
-        || name.chars().any(|c| BAD.contains(&c) || c.is_control())
+        || name.chars().any(|c| FORBIDDEN.contains(&c) || c.is_control())
         || name.ends_with(['.', ' '])
         || RESERVED.contains(&stem.as_str())
         || stem == "INIT";
     match bad {
         true => Err(format!("\"{name}\" cannot be a file name")),
         false => Ok(()),
+    }
+}
+
+/// The name an instance's files carry: its own, or under Argon's rules, where it can't be a file
+/// name, the one Argon renames it to (see `clean_name`), its own then going in its meta file's
+/// `originalName`. Rojo reads no `originalName`, so under its rules such a name is refused.
+fn stem_for(dialect: Dialect, name: &str) -> Result<String, String> {
+    match check_name(name) {
+        Ok(()) => Ok(name.to_string()),
+        Err(_) if dialect == Dialect::Argon => Ok(clean_name(name)),
+        Err(why) => Err(why),
+    }
+}
+
+/// A name that can't be a file name made into one, as Argon's `rename_instances` does: without the
+/// characters a file name can't hold. Trailing dots and spaces go too, a name Windows reserves (or
+/// `init`, which would read as its folder's) gets `_` after its first part, and nothing left is
+/// `_`.
+fn clean_name(name: &str) -> String {
+    let kept: String = name.chars().filter(|c| !FORBIDDEN.contains(c) && !c.is_control()).collect();
+    let kept = kept.trim_end_matches(['.', ' ']);
+    if kept.is_empty() {
+        return "_".into();
+    }
+    match check_name(kept) {
+        Ok(()) => kept.to_string(),
+        Err(_) => match kept.split_once('.') {
+            Some((first, rest)) => format!("{first}_.{rest}"),
+            None => format!("{kept}_"),
+        },
     }
 }
 
@@ -2995,4 +3076,18 @@ fn script_suffix(
         (_, _, false) => (".server.luau", Some("Server")),
         (_, _, true) => (".server.luau", None),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_a_file_cant_hold_are_cleaned_into_ones_it_can() {
+        let cleaned = ["What?", "A:B", "Door. ", "???", "CON", "con.backup", "init", "Fine"].map(clean_name);
+        assert_eq!(cleaned, ["What", "AB", "Door", "_", "CON_", "con_.backup", "init_", "Fine"]);
+        assert!(cleaned.iter().all(|name| check_name(name).is_ok()), "{cleaned:?}");
+        assert_eq!(stem_for(Dialect::Argon, "What?"), Ok("What".to_string()));
+        assert!(stem_for(Dialect::Rojo, "What?").is_err());
+    }
 }

@@ -330,7 +330,14 @@ Who owns what, and so where an edit goes:
   beside `.server.luau` where `emitLegacyScripts` is off, Plugin under Argon's rules, which have no
   `.plugin` file. Where it is off a LocalScript has no script file, so it goes to a `.model.json`.
   A name that would read back as another instance (a ModuleScript named `Door.server`, or
-  `Door.local` under Rojo's rules) is refused. A Folder, or a container (such as a Ctrl+G
+  `Door.local` under Rojo's rules) is refused. A name a file can't hold (one of `< > : " / \ | ? *`
+  or a control character, a name Windows reserves such as `CON`, `init`, or a trailing dot or space)
+  is refused under Rojo's rules, which read no `originalName`. Under Argon's it goes under the name
+  Argon's `rename_instances` gives it, those characters removed (trailing dots and spaces too, `_`
+  after a reserved name, `_` for nothing left), with its own name as `originalName` in its meta file
+  (a folder's `init.meta.json`); one that would need a model file, which takes no meta file, is a
+  directory naming its class when JSON holds it, and is refused otherwise. A rename does the same,
+  and edits, renames and removals find its files by the name they carry. A Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
   value (an `AssetContentMap` included), the subtree has refs inside it, or two children share a name. A script file that gains a

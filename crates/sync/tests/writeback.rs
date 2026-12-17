@@ -1491,6 +1491,75 @@ fn an_argon_model_json_loses_its_tags_and_pascal_attributes_keys_once_studio_wri
 }
 
 #[test]
+fn names_a_file_cant_hold_are_written_clean_with_their_original_name_under_argon() {
+    let dir = project(&[]);
+    let file = dir.path().join("default.project.json");
+    let mut tree = Tree::open_as(&file, Dialect::Argon).unwrap();
+    let what = || model(InstanceBuilder::new("ModuleScript").with_name("What?").with_property("Source", "return 1"));
+    let folder = InstanceBuilder::new("Folder")
+        .with_name("A:B")
+        .with_child(InstanceBuilder::new("Script").with_name("C").with_property("Source", "print(1)"));
+    let part = InstanceBuilder::new("Part").with_name("CON").with_property("Anchored", true);
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![added(at.clone(), what()), added(at.clone(), model(folder)), added(at, model(part))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/What.luau"), "return 1");
+    assert_eq!(json(dir.path(), "src/What.meta.json"), json!({ "originalName": "What?" }));
+    assert_eq!(json(dir.path(), "src/AB/init.meta.json"), json!({ "originalName": "A:B" }));
+    assert_eq!(text(dir.path(), "src/AB/C.server.luau"), "print(1)");
+    // Not a Folder and no model file to keep the name: a directory naming its class.
+    let con = json!({ "className": "Part", "originalName": "CON", "properties": { "Anchored": true } });
+    assert_eq!(json(dir.path(), "src/CON_/init.meta.json"), con);
+    for path in ["What?", "A:B/C", "CON"] {
+        assert!(common::has(&tree, &format!("ServerScriptService/{path}")), "{path}: {}", tree.hydrate());
+    }
+
+    // Later edits find its files.
+    let copy = InstanceBuilder::new("ModuleScript")
+        .with_name("What?")
+        .with_property("Attributes", attributes(&[("Level", Variant::Float64(2.0))]));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let what = id(t, "ServerScriptService/What?");
+        vec![
+            Change::Source { id: what.clone(), source: "return 2".into() },
+            Change::Properties { id: what, model: Some(model(copy)) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/What.luau"), "return 2");
+    let meta = json!({ "originalName": "What?", "attributes": { "Level": 2 } });
+    assert_eq!(json(dir.path(), "src/What.meta.json"), meta);
+    // A rename to another such name keeps the meta file beside it; to a plain one, it loses originalName.
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Name { id: id(t, "ServerScriptService/What?"), name: "Why?".into() }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(!dir.path().join("src/What.luau").exists() && !dir.path().join("src/What.meta.json").exists());
+    let meta = json!({ "originalName": "Why?", "attributes": { "Level": 2 } });
+    assert_eq!(json(dir.path(), "src/Why.meta.json"), meta);
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Name { id: id(t, "ServerScriptService/Why?"), name: "Fine".into() },
+            Change::Name { id: id(t, "ServerScriptService/A:B"), name: "Kit".into() },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Fine.luau"), "return 2");
+    assert_eq!(json(dir.path(), "src/Fine.meta.json"), json!({ "attributes": { "Level": 2 } }));
+    assert!(dir.path().join("src/Kit/C.server.luau").is_file() && !dir.path().join("src/Kit/init.meta.json").exists());
+    let done = write_back(dir.path(), &mut tree, |t| vec![Change::Removed { id: id(t, "ServerScriptService/CON") }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(!dir.path().join("src/CON_").exists());
+
+    // Rojo reads no originalName, so under its rules the name is refused, as before.
+    let dir = project(&[]);
+    let done = write_back(dir.path(), &mut open(dir.path()), |t| vec![added(id(t, "ServerScriptService"), what())]);
+    assert!(done.skipped.len() == 1 && done.skipped[0].reason.contains("cannot be a file name"), "{:?}", done.skipped);
+}
+
+#[test]
 fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let game = r#"{"name": "MyGame", "emitLegacyScripts": false,

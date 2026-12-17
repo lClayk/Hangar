@@ -47,6 +47,9 @@ pub(crate) struct Node {
     /// Made by its directory's init file (`owner`), so its meta file and children are that
     /// directory's.
     pub init: bool,
+    /// The name its file or directory gives it, where Argon's `originalName` in its meta file
+    /// names it otherwise (a name a file can't hold).
+    pub stem: Option<String>,
     pub children: ChildList,
 }
 
@@ -1064,7 +1067,7 @@ impl<'a> Builder<'a> {
         node.paths.push(path.to_path_buf());
         node.meta = Some(path.to_path_buf());
         if let Some(name) = &meta.original_name {
-            node.name = name.clone();
+            node.stem = Some(std::mem::replace(&mut node.name, name.clone()));
         }
         if let Some(class) = &meta.class_name {
             if node.class == "Folder" {
