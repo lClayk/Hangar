@@ -517,6 +517,10 @@ Polls also report `gameId` (the universe, for Import place) and `lockedBy` (see 
 
 ### Playtest sync
 
+An Edit Studio keeps syncing while its playtest runs: file edits reach it, its edits (the agent's
+`instance`, `script` and `run_luau` in edit too) reach the files, and both stay after the playtest
+ends. The playtest's own copy of the place takes none of it unless playtest sync is on.
+
 Per place, off by default (`Place::playtest_sync`, lanes follow their place). On, a playtest's
 server bridge (bridge 6) gets `hydrate` and `sync` like an Edit Studio, so file edits reach the
 running game. Patches apply without undo recordings. A running script does not restart when its
