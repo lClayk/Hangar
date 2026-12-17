@@ -11,7 +11,7 @@ use rbx_dom_weak::types::{Attributes, Enum, Tags, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
-use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json};
+use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json_value};
 use crate::props::Props;
 use crate::value;
 use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
@@ -966,7 +966,10 @@ impl<'a> Builder<'a> {
                 node
             }
             Middleware::Msgpack => self.parsed_bytes(path, msgpack_module)?,
-            Middleware::Json => self.parsed(path, |t| Ok(data_module(lua::from_json(&parse_json(t)?))))?,
+            Middleware::Json => self.parsed_leaving(path, |b| {
+                let value = parse_json_value(text(b)?)?;
+                Ok(value.map(|value| (data_module(lua::from_json(&value)), Vec::new())))
+            })?,
             Middleware::Toml => self.parsed(path, |t| {
                 let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
                 Ok(data_module(lua::from_toml(&toml::Value::Table(table))))
@@ -979,9 +982,10 @@ impl<'a> Builder<'a> {
             Middleware::JsonModel => {
                 let lenient = ctx.dialect == Dialect::Argon;
                 self.parsed_leaving(path, |b| {
+                    let Some(model) = JsonModel::parse(text(b)?, lenient)? else { return Ok(None) };
                     let mut left = Vec::new();
-                    let node = json_model(&JsonModel::parse(text(b)?)?, true, lenient.then_some(&mut left))?;
-                    Ok((node, left))
+                    let node = json_model(&model, true, lenient.then_some(&mut left))?;
+                    Ok(Some((node, left)))
                 })?
             }
             Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
@@ -1028,19 +1032,23 @@ impl<'a> Builder<'a> {
 
     /// The node the file `path` parses to, every node of it owned by the file, as cached.
     fn parsed_bytes(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Node, String>) -> Option<Node> {
-        self.parsed_leaving(path, |b| Ok((parse(b)?, Vec::new())))
+        self.parsed_leaving(path, |b| Ok(Some((parse(b)?, Vec::new()))))
     }
 
     /// `parsed_bytes` for a file that can leave parts out and still load (see `Parsed::Node`): each
-    /// build that reads it lists them as its errors.
+    /// build that reads it lists them as its errors. A parse that finds nothing (see
+    /// `Parsed::Empty`) makes no instance.
     fn parsed_leaving(
         &mut self,
         path: &Path,
-        parse: impl FnOnce(&[u8]) -> Result<(Node, Vec<String>), String>,
+        parse: impl FnOnce(&[u8]) -> Result<Option<(Node, Vec<String>)>, String>,
     ) -> Option<Node> {
-        let owned = |(mut node, left): (Node, Vec<String>)| {
-            node.set_owner(path);
-            Parsed::Node(node, left)
+        let owned = |parsed: Option<(Node, Vec<String>)>| match parsed {
+            Some((mut node, left)) => {
+                node.set_owner(path);
+                Parsed::Node(node, left)
+            }
+            None => Parsed::Empty,
         };
         let parsed = self.vfs.load(path, |b| Ok(owned(parse(b)?)))?;
         let Parsed::Node(node, left) = &*parsed else { return None };
@@ -1271,6 +1279,9 @@ fn json_model(model: &JsonModel, root: bool, mut left: Option<&mut Vec<String>>)
     };
     let mut node = Node::new(name, &model.class_name);
     node.rojo_id = model.id.clone().filter(|_| root);
+    if let Some(tags) = &model.tags {
+        node.props.insert("Tags".into(), Variant::Tags(Tags::from(tags.clone())));
+    }
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
     let mut errors: Vec<String> = errors.into_iter().map(|(_, e)| e).collect();
     if !model.attributes.is_empty() {

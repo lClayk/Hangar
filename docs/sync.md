@@ -16,7 +16,9 @@ connects.
   `emitLegacyScripts` rather than its parent's, the script `use` values of `syncRules`
   (`legacyServerScript`, `legacyClientScript`, `runContextServerScript`, `runContextClientScript`,
   whatever `emitLegacyScripts` says), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
-  project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
+  project without `name` taking its folder's (a default project) or file's name. A `.model.json`,
+  `.json` or meta file holding no JSON value (empty, whitespace or comments only) makes no instance
+  or sets nothing, rather than failing. `.rbxmx` files keep
   properties newer than its reflection database, and binary models keep an `AssetContentMap` (Terrain's
   `VoxelGridAssetContentMap` with Expanded Terrain) as they hold it; JSON never holds one. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
@@ -773,7 +775,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   Argon has no `.jsonc`, `.plugin`, `.local` or `.legacy` forms, so `Door.local.luau` is a
   ModuleScript named `Door.local`. A `.model.json` value that does not read is left out and listed
   while the rest of the file loads, as Argon reads it; under Rojo's rules it fails the file, as
-  `rojo build` does. Every project also reads the implicit values Argon writes: keypoint lists for
+  `rojo build` does. Under Argon's rules a `.model.json` also takes `tags`, `Attributes` as well as
+  `attributes`, and no `className` for a Folder; writeback drops `tags` and `Attributes` once it
+  writes that instance's tags or attributes, so they never read back over Studio's. Every project also reads the implicit values Argon writes: keypoint lists for
   sequences, `"Default"` or an object for PhysicalProperties, a BrickColor's name or number, Faces
   and Axes as lists of names, a part's `Color` as 0-255 bytes (when a channel is over 1), Ray and
   Region3 as nested lists, `"null"` for an empty OptionalCFrame, and a SharedString as text. A project with `syncRules` uses those alone, and a nested project

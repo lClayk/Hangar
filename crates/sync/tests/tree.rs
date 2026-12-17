@@ -1251,6 +1251,49 @@ fn a_bad_model_json_value_fails_the_file_under_rojo_and_only_itself_under_argon(
 }
 
 #[test]
+fn empty_json_files_make_nothing_and_set_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{ "name": "MyGame", "tree": { "$path": "src" } }"#);
+    write(&dir.path().join("src/Lamp.model.json"), "");
+    write(&dir.path().join("src/Config.json"), "  \n");
+    write(&dir.path().join("src/Door.luau"), "return 1");
+    write(&dir.path().join("src/Door.meta.json"), "\n");
+    for tree in [Tree::open(&project).unwrap(), Tree::open_as(&project, Dialect::Argon).unwrap()] {
+        assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+        assert!(!has(&tree, "Lamp") && !has(&tree, "Config") && has(&tree, "Door"), "{}", tree.hydrate());
+    }
+    // One that gains a value makes its instance.
+    let mut tree = Tree::open(&project).unwrap();
+    let lamp = dir.path().join("src/Lamp.model.json");
+    write(&lamp, r#"{ "className": "Part" }"#);
+    tree.refresh(&[lamp]).unwrap();
+    assert!(has(&tree, "Lamp"), "{}", tree.hydrate());
+}
+
+#[test]
+fn argon_model_json_takes_tags_pascal_attributes_and_no_class_as_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{ "name": "MyGame", "tree": { "$path": "src" } }"#);
+    let crate_json = r#"{ "tags": ["Loot"], "Attributes": { "Weight": 3 },
+        "children": [{ "name": "Lid", "className": "Part" }] }"#;
+    write(&dir.path().join("src/Crate.model.json"), crate_json);
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    assert!(argon.errors().is_empty(), "{:?}", argon.errors());
+    let dom = common::read(&argon.build(Format::Rbxm).unwrap());
+    let found = dom.descendants().find(|i| i.name == "Crate").unwrap();
+    assert_eq!(found.class.as_str(), "Folder");
+    assert_eq!(found.properties.get(&"Tags".into()), Some(&Variant::Tags(vec!["Loot".to_string()].into())));
+    assert_eq!(attribute(&dom, found.referent(), "Weight"), Some(Variant::Float64(3.0)));
+    // Rojo's rules need a className, as `rojo build` does.
+    let rojo = Tree::open(&project).unwrap();
+    assert!(!has(&rojo, "Crate") && rojo.errors().len() == 1, "{:?}", rojo.errors());
+}
+
+#[test]
 fn an_unnamed_jsonc_default_project_is_named_after_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("MyGame");

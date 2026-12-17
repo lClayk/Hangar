@@ -1472,6 +1472,25 @@ fn new_files_are_named_by_the_rules_the_place_reads_them_with() {
 }
 
 #[test]
+fn an_argon_model_json_loses_its_tags_and_pascal_attributes_keys_once_studio_writes_them() {
+    let crate_json = r#"{ "className": "Part", "tags": ["Loot"], "Attributes": { "Weight": 3, "Rojo_Id": "crate" } }"#;
+    let dir = project(&[("Crate.model.json", crate_json)]);
+    let file = dir.path().join("default.project.json");
+    let mut tree = Tree::open_as(&file, Dialect::Argon).unwrap();
+    let copy = InstanceBuilder::new("Part")
+        .with_name("Crate")
+        .with_property("Tags", Tags::new())
+        .with_property("Attributes", attributes(&[("Weight", Variant::Float64(4.0))]));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Properties { id: id(t, "ServerScriptService/Crate"), model: Some(model(copy)) }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    // Left there, the old tags would read back; Rojo's reference attributes stay.
+    let expected = json!({ "className": "Part", "attributes": { "Weight": 4, "Rojo_Id": "crate" } });
+    assert_eq!(json(dir.path(), "src/Crate.model.json"), expected);
+}
+
+#[test]
 fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back() {
     let dir = tempfile::tempdir().unwrap();
     let game = r#"{"name": "MyGame", "emitLegacyScripts": false,

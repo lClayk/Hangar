@@ -89,9 +89,14 @@ pub(crate) fn roblox_ts_out(dir: &Path) -> Option<PathBuf> {
 
 /// Parses JSON the way Rojo does: comments and trailing commas allowed.
 pub(crate) fn parse_json(text: &str) -> Result<Value, String> {
+    parse_json_value(text)?.ok_or_else(|| "file contains no JSON value".to_string())
+}
+
+/// Parses JSON as [`parse_json`] does; None for a file holding no value (empty, whitespace or
+/// comments only), which a model, data or meta file may be.
+pub(crate) fn parse_json_value(text: &str) -> Result<Option<Value>, String> {
     let options = jsonc_parser::ParseOptions::default();
-    let value: Option<Value> = jsonc_parser::parse_to_serde_value(text, &options).map_err(|e| e.to_string())?;
-    value.ok_or_else(|| "file contains no JSON value".to_string())
+    jsonc_parser::parse_to_serde_value(text, &options).map_err(|e| e.to_string())
 }
 
 /// A `*.project.json` (or `.jsonc`) file.
@@ -415,8 +420,9 @@ pub(crate) struct Meta {
 }
 
 impl Meta {
+    /// Parses a meta file; one holding no JSON value sets nothing.
     pub fn parse(text: &str) -> Result<Meta, String> {
-        let value = parse_json(text)?;
+        let Some(value) = parse_json_value(text)? else { return Ok(Meta::default()) };
         let map = value.as_object().ok_or("a meta file must be a JSON object")?;
         Ok(Meta {
             class_name: map.get("className").map(|v| string(v, "className")).transpose()?,
@@ -442,30 +448,46 @@ pub(crate) struct JsonModel {
     pub id: Option<String>,
     pub properties: Map<String, Value>,
     pub attributes: Map<String, Value>,
+    /// Argon's `tags`; a `Tags` property wins over them.
+    pub tags: Option<Vec<String>>,
     pub children: Vec<JsonModel>,
 }
 
 impl JsonModel {
-    pub fn parse(text: &str) -> Result<JsonModel, String> {
-        Self::from_value(&parse_json(text)?)
+    /// Parses a `.model.json`; None when it holds no JSON value. `argon` reads it as Argon does
+    /// besides: `tags`, `Attributes` as well as `attributes`, and no `className` for a Folder.
+    pub fn parse(text: &str, argon: bool) -> Result<Option<JsonModel>, String> {
+        parse_json_value(text)?.map(|value| Self::from_value(&value, argon)).transpose()
     }
 
     /// Rojo accepts both camelCase and the older PascalCase keys (except for attributes).
-    fn from_value(value: &Value) -> Result<JsonModel, String> {
+    fn from_value(value: &Value, argon: bool) -> Result<JsonModel, String> {
         let map = value.as_object().ok_or("a model must be a JSON object")?;
         let get = |a: &str, b: &str| map.get(a).or_else(|| map.get(b));
+        let class_name = match get("className", "ClassName") {
+            Some(class) => string(class, "className")?,
+            None if argon => "Folder".to_string(),
+            None => return Err("a model has no \"className\"".into()),
+        };
+        // Rojo has no PascalCase spelling for attributes and ignores "Attributes"; Argon reads it.
+        let attributes = match argon {
+            true => get("attributes", "Attributes"),
+            false => map.get("attributes"),
+        };
         Ok(JsonModel {
             name: get("name", "Name").map(|v| string(v, "name")).transpose()?,
-            class_name: string(get("className", "ClassName").ok_or("a model has no \"className\"")?, "className")?,
+            class_name,
             id: map.get("id").map(|v| string(v, "id")).transpose()?,
             properties: get("properties", "Properties")
                 .map(|v| object(v, "properties"))
                 .transpose()?
                 .unwrap_or_default(),
-            // Rojo has no PascalCase spelling for attributes and ignores "Attributes".
-            attributes: map.get("attributes").map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
+            attributes: attributes.map(|v| object(v, "attributes")).transpose()?.unwrap_or_default(),
+            tags: map.get("tags").filter(|_| argon).map(|v| strings(v, "tags")).transpose()?,
             children: match get("children", "Children") {
-                Some(Value::Array(items)) => items.iter().map(JsonModel::from_value).collect::<Result<_, _>>()?,
+                Some(Value::Array(items)) => {
+                    items.iter().map(|item| JsonModel::from_value(item, argon)).collect::<Result<_, _>>()?
+                }
                 Some(_) => return Err("children must be an array".into()),
                 None => Vec::new(),
             },

@@ -1803,13 +1803,14 @@ impl<'a> Plan<'a> {
                 own_content(&mut own, &file);
             }
             let name = file_name(&file);
+            let argon = self.tree.dialect == Dialect::Argon;
             let bytes = if name.ends_with(".model.json") {
                 // The file's own JSON is edited in place, so keys Hangar does not read stay.
                 let mut lost = Vec::new();
                 let read = std::fs::read(&file).ok().and_then(|b| String::from_utf8(b).ok());
                 let json = match read.and_then(|text| parse_json(&text).ok()) {
                     Some(mut json) if same_shape(&json, &own) => {
-                        patch_json(&mut json, &own, &edit.root, &edit, &mut lost);
+                        patch_json(&mut json, &own, &edit.root, &edit, argon, &mut lost);
                         json
                     }
                     _ => {
@@ -1952,8 +1953,16 @@ fn key<'k>(map: &Map<String, Value>, camel: &'k str, pascal: &'k str) -> &'k str
 }
 
 /// Apply a model file's edits to its JSON, `json` being the instance `id` (see [`same_shape`]).
-/// Values JSON cannot hold are left out and listed in `lost`.
-fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &mut Vec<(String, String)>) {
+/// Values JSON cannot hold are left out and listed in `lost`. Under Argon's rules (`argon`) the
+/// file may hold `tags` and `Attributes`, which go once Studio's tags or attributes are written.
+fn patch_json(
+    json: &mut Value,
+    node: &Node,
+    id: &str,
+    edit: &ModelEdit,
+    argon: bool,
+    lost: &mut Vec<(String, String)>,
+) {
     let Some(map) = json.as_object_mut() else { return };
     let mut changes = edit.props.get(id).cloned().unwrap_or_default();
     if let Some(source) = edit.sources.get(id) {
@@ -1970,9 +1979,15 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
                     }
                 }
             }
+            if argon && let Some(pascal) = map.remove("Attributes") {
+                map.entry("attributes").or_insert(pascal);
+            }
             let properties_key = key(map, "properties", "Properties");
             put_attributes(map, properties_key, attributes);
             continue;
+        }
+        if argon && property == "Tags" {
+            map.remove("tags");
         }
         let properties_key = key(map, "properties", "Properties");
         let properties = map.entry(properties_key).or_insert_with(|| json!({}));
@@ -2000,7 +2015,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
             std::mem::take(children).into_iter().zip(node.children.iter()).zip(&ids)
         {
             if !edit.removed.contains(child_id) {
-                patch_json(&mut child, child_node, child_id, edit, lost);
+                patch_json(&mut child, child_node, child_id, edit, argon, lost);
                 children.push(child);
             }
         }
