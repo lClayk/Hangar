@@ -144,7 +144,8 @@ HP\\/MP. Siblings sharing a name are Door[1], Door[2].
 - In Edit mode every call first waits until Studio has your latest file edits. While sync is stuck, changes are \
 refused and other calls run with a note saying so.
 - playtest run plays, runs your code in the server and clients, stops, and returns the Output, all in one call. While \
-a playtest runs (yours or the user's), pass context server or client (player picks whose) to work there.
+a playtest runs (yours or the user's), pass context server or client (player picks whose) to work there; changes \
+there end with the playtest. Changes in edit stay in the place, so fix a bug without stopping the playtest.
 - studio_output returns the lines since your last read; level error returns only errors. Lines start with [edit], \
 [server] or [client], and (x5) is one line 5 times in a row.
 - render shows the viewport, render seconds shows motion as a storyboard, and profile microprofiler shows what slow \
@@ -158,6 +159,8 @@ names them. Read a file again before you edit it after that.
 sources: compiled output is never written.
 - Where Studio and the files disagree, sync status lists the divergences, and Studio's edits there wait until sync \
 resolve settles them.
+- File edits keep reaching Studio while a playtest runs. The running game keeps its own copy unless sync status \
+shows playtest sync on; then they reach its server too, though running scripts keep their old code.
 - A Studio on a place that servePlaceIds or blockedPlaceIds refuses gets the tools but no sync.";
 
 const ROJO: &str =
