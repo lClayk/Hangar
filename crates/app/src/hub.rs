@@ -3686,6 +3686,11 @@ impl Handler for Hub {
     }
 
     fn render(&self, session: SessionId, call: Render) -> Result<Rendered, ControlError> {
+        // A saved video needs no Studio, only the agent's folder (or Hangar's videos) to read it from.
+        if call.saved().is_some() {
+            let folder = Self::session(&self.lock(), session)?.folder().to_path_buf();
+            return self.engine.storyboard(&folder, &call).map_err(ControlError::bad);
+        }
         self.lane_of(session)?.run(|target| self.engine.render(target, &call)).map_err(ControlError::bad)
     }
 

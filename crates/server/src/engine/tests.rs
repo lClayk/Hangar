@@ -231,7 +231,7 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     assert_eq!(server.status(&lane).unwrap().playtest, Some(Playtest::Multiplayer(2)));
     // Its clients render their own view only from bridge 21; a bridge 20 is never asked to.
     let client = Render { context: LuauContext::Client, ..Render::default() };
-    assert!(server.render(&lane, &client).unwrap_err().contains("needs Hangar bridge 21"));
+    assert!(server.render(&lane, &client).unwrap_err().message().contains("needs Hangar bridge 21"));
     server.report_bridge(1, studio(None), None);
     assert_eq!(server.status(&lane).unwrap().playtest, None);
     assert!(server.server_bridge(&lane).is_err(), "its server is gone");
@@ -295,9 +295,9 @@ fn a_picked_studio_reaches_its_own_playtest_and_output() {
     server.report_bridge(1, edit(Some("play")), None);
     server.report_bridge(3, playing(1), None);
     let storyboard = Render { context: LuauContext::Client, seconds: Some(1.0), ..Render::default() };
-    let solo = server.render(&lane, &storyboard).unwrap_err();
+    let solo = server.render(&lane, &storyboard).unwrap_err().to_string();
     assert!(solo.starts_with("A storyboard needs Hangar bridge 21"), "{solo}");
-    let multi = aimed(Some(2), || server.render(&lane, &storyboard)).unwrap_err();
+    let multi = aimed(Some(2), || server.render(&lane, &storyboard)).unwrap_err().to_string();
     assert!(multi.starts_with("A storyboard needs a solo playtest's client"), "{multi}");
 }
 

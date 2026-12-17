@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_control::{
-    FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, RECORD_SECS, ReadOutput, Record,
-    Render, Rendered, RunLuau, StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video,
-    VideoSound,
+    FilesSynced, HostKind, Level, LuauContext, LuauResult, MAX_RENDER_WIDTH, OutputLine, Playtest, RECORD_SECS,
+    RENDER_WIDTH, ReadOutput, Record, Render, Rendered, RunLuau, StudioCall, StudioReply, StudioTool, StudioWrite,
+    SyncCall, SyncReply, Video, VideoSound,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,9 +25,6 @@ use crate::tools::Reply;
 
 /// Lines `script read` shows at most.
 const MAX_READ_LINES: usize = 400;
-/// A render's width when none is asked for, and the most asked for (as the bridge has them).
-const RENDER_WIDTH: u32 = 768;
-const MAX_RENDER_WIDTH: u32 = 1600;
 /// Output lines a read shows at most, the newest; a Luau run's own prints too.
 pub const OUTPUT_LINES: u32 = 200;
 /// Characters of a Luau run's return value a reply shows at most.
@@ -1956,17 +1953,23 @@ pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
     // The width as the bridge reads it. With devices each image takes its device's shape instead,
     // and a storyboard's frames (a video's too) share it.
     let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
-    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.records();
+    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none();
+    let still = still && !call.records() && call.saved().is_none();
     let asked = still.then_some(asked);
     let rendered = session.call(&call).map_err(|error| hint(session, error))?;
-    // A client's one image is what input positions are in (see `input`).
+    // A client's one image is what input positions are in (see `input`), unless it shows all of
+    // Studio's window rather than the viewport.
     if call.context == LuauContext::Client
         && still
+        && rendered.window.as_ref().is_none_or(|window| window.viewport)
         && let [image] = rendered.images.as_slice()
     {
         session.saw_view(call.player.as_deref().unwrap_or_default(), (image.width, image.height));
     }
     let mut text = rendered_text(&rendered, asked);
+    if let Some(saved) = call.saved() {
+        text = format!("A new storyboard of {}:\n{text}", saved.display());
+    }
     let full = rendered
         .video
         .as_ref()
@@ -1986,8 +1989,8 @@ pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
 }
 
 /// What a render saved: a video first, then one line per image; how a storyboard's frames sit in
-/// its image; when it is narrower than `asked` (a render without devices), why; and whether Studio
-/// had the latest file edits.
+/// its image; that it came from Studio's window, and why; when it is narrower than `asked` (a
+/// render without devices), why; and whether Studio had the latest file edits.
 fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
     let mut lines: Vec<String> = rendered
         .images
@@ -2014,6 +2017,16 @@ fn rendered_text(rendered: &Rendered, asked: Option<u32>) -> String {
                  after a playtest; lane open with hidden false shows it)."
                     .into(),
             );
+        }
+    }
+    if let Some(window) = &rendered.window {
+        lines.push(format!(
+            "Studio could not capture this itself ({}), so Hangar took it from Studio's window: BillboardGuis and \
+             SurfaceGuis show, and so do Studio's own overlays.",
+            window.why.trim_end_matches('.')
+        ));
+        if !window.viewport {
+            lines.push("It shows all of Studio's window, as Hangar could not find the viewport in it.".into());
         }
     }
     // The bridge only shrinks a capture, rounding down, so a pixel short is not a cap.
@@ -2495,18 +2508,35 @@ mod tests {
     fn a_render_says_when_the_viewport_capped_it_whether_studio_had_the_files_and_what_a_video_holds() {
         let image = |width| hangar_control::RenderedImage { path: "a.png".into(), width, height: 473, label: None };
         let failed = Some(FilesSynced::Failed("Lobby's Studio has not applied revision 3".into()));
-        let rendered = Rendered { images: vec![image(841)], files: failed, storyboard: None, video: None };
+        let rendered =
+            Rendered { images: vec![image(841)], files: failed, storyboard: None, video: None, window: None };
         assert_eq!(
             rendered_text(&rendered, Some(1280)),
             "saved a.png (841x473).\nCapped at 841 wide, not the 1280 asked: a render is no wider than Studio's \
              viewport, which a larger Studio window makes wider.\nStudio may lack your latest file edits, so this can \
              show older files: Lobby's Studio has not applied revision 3"
         );
-        let rendered =
-            Rendered { images: vec![image(1279)], files: Some(FilesSynced::Synced), storyboard: None, video: None };
+        let rendered = Rendered {
+            images: vec![image(1279)],
+            files: Some(FilesSynced::Synced),
+            storyboard: None,
+            video: None,
+            window: None,
+        };
         assert_eq!(rendered_text(&rendered, Some(1280)), "saved a.png (1279x473).\nStudio had your latest file edits.");
+        let why = "Studio cannot capture Player2's view: StudioCaptureService refuses.".to_string();
+        let window = Some(hangar_control::FromWindow { why, viewport: false });
+        let taken = Rendered { images: vec![image(1279)], files: None, storyboard: None, video: None, window };
+        assert_eq!(
+            rendered_text(&taken, Some(1280)),
+            "saved a.png (1279x473).\nStudio could not capture this itself (Studio cannot capture Player2's view: \
+             StudioCaptureService refuses), so Hangar took it from Studio's window: BillboardGuis and SurfaceGuis \
+             show, and so do Studio's own overlays.\nIt shows all of Studio's window, as Hangar could not find the \
+             viewport in it."
+        );
         let board = hangar_control::Storyboard { columns: 2, at: vec![0, 1500, 3020], same: true };
-        let rendered = Rendered { images: vec![image(1200)], files: None, storyboard: Some(board), video: None };
+        let rendered =
+            Rendered { images: vec![image(1200)], files: None, storyboard: Some(board), video: None, window: None };
         assert_eq!(
             rendered_text(&rendered, None),
             "saved a.png (1200x473).\nA storyboard of 3 frames, 2 across, left to right then top to bottom, taken at \

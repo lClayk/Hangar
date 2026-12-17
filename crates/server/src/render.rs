@@ -1,6 +1,8 @@
 //! Renders for agents: the bridge captures Studio's viewport (CaptureService) and posts it as
 //! base64 RGBA; Hangar saves it as a PNG or JPEG in the data folder's `renders`, keeping the newest
 //! few. A storyboard (bridge 21) posts several timed captures, which Hangar tiles into one image.
+//! Hangar's app makes some images itself (a still of Studio's window, a video's storyboard), which
+//! are saved the same way.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +51,21 @@ pub fn save(
             write(folder, &name, &frame(image)?, format, quality.unwrap_or(QUALITY))
         })
         .collect();
+    prune(folder);
+    saved
+}
+
+/// Save an image Hangar made itself (a still of Studio's window) as `<folder>/<name>.png` (or
+/// `.jpg`), then delete all but the newest KEPT renders there.
+pub fn save_frame(
+    folder: &Path,
+    name: &str,
+    frame: &Frame,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<RenderedImage, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+    let saved = write(folder, name, frame, format, quality.unwrap_or(QUALITY));
     prune(folder);
     saved
 }

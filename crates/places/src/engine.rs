@@ -26,8 +26,8 @@ use hangar_core::{
 };
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Exit, Host, Keep, LogLine, MAX_PLACE_NAME,
-    OutputBatch, OutputPage, Playtest, Poll, Removed, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT, Server,
-    Sourcemap, StudioOnly, SyncTool, TargetId, Unchecked, dialect, file_stem, project_file, short_hash,
+    OutputBatch, OutputPage, Playtest, Poll, Removed, RenderError, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT,
+    Server, Sourcemap, StudioOnly, SyncTool, TargetId, Unchecked, dialect, file_stem, project_file, short_hash,
 };
 use hangar_sync::Dialect;
 use serde::{Deserialize, Serialize};
@@ -2850,13 +2850,18 @@ impl Engine {
     }
 
     /// Render the target's Studio viewport, or a playtest client's, to images in the data folder's
-    /// renders (see `Server::render`).
+    /// renders (see `Server::render`). A still Studio could not capture is taken from its window
+    /// instead, where that is shown (see `still_of_window`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
         if call.records() {
             return self.explain(id, self.record(id, call));
         }
-        let mut rendered = self.explain(id, self.server.render(id, call))?;
+        let mut rendered = match self.server.render(id, call) {
+            Ok(rendered) => rendered,
+            Err(RenderError::Studio(why)) if from_window_fits(call) => self.still_of_window(id, call, why)?,
+            Err(error) => return self.explain(id, Err(error.to_string())),
+        };
         // Rojo or Argon: the server had nothing to wait on.
         if call.context == LuauContext::Edit
             && let Some(why) = self.unverified(id)?
@@ -2864,6 +2869,108 @@ impl Engine {
             rendered.files = Some(FilesSynced::Unverified(why));
         }
         Ok(rendered)
+    }
+
+    /// `render` with a saved video (see `Render::saved`): a new storyboard of it, which needs no
+    /// Studio. The path the call names starts at the agent's `folder`, and the video must be an MP4
+    /// inside that or the data folder's videos (see `saved_video`).
+    pub fn storyboard(&self, folder: &Path, call: &Render) -> Result<Rendered, String> {
+        let asked = call.saved().ok_or("render names no saved video")?;
+        let file = saved_video(asked, folder, &self.data_dir.join("videos"))?;
+        #[cfg(windows)]
+        return crate::video_read::storyboard(&file, call, &self.data_dir);
+        #[cfg(not(windows))]
+        {
+            let _ = file;
+            Err("Reading a video needs Windows".into())
+        }
+    }
+
+    /// A still of the Studio window a render shows (see `window_of`), for one Studio could not
+    /// capture itself (`why`), with whether Studio had the latest files as an Edit-mode render has
+    /// it. Fails with `why`, and why the window cannot stand in, when it cannot: hidden or
+    /// minimized, say, or a client whose window Hangar cannot tell.
+    #[cfg(windows)]
+    fn still_of_window(&self, id: &TargetId, call: &Render, why: String) -> Result<Rendered, String> {
+        use hangar_control::{FromWindow, MAX_RENDER_WIDTH, RENDER_WIDTH};
+        let width = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
+        let taken = self.window_of(id, call).and_then(|(window, view)| crate::video::window_still(window, view, width));
+        let (frame, viewport) = taken.map_err(|instead| {
+            let why = why.trim_end_matches('.');
+            format!("{why}. Hangar could not take it from Studio's window instead: {instead}.")
+        })?;
+        let files = if call.context == LuauContext::Edit { self.server.files_synced(id) } else { None };
+        let name = call.player.as_deref().unwrap_or("view");
+        let name: String =
+            name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(40).collect();
+        let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let folder = self.data_dir.join("renders");
+        let image =
+            hangar_server::render::save_frame(&folder, &format!("{name}-{at}"), &frame, call.format, call.quality)?;
+        let window = Some(FromWindow { why, viewport });
+        Ok(Rendered { images: vec![image], files, storyboard: None, video: None, window })
+    }
+
+    /// Windows only: elsewhere a still Studio could not capture fails with why.
+    #[cfg(not(windows))]
+    fn still_of_window(&self, _: &TargetId, _: &Render, why: String) -> Result<Rendered, String> {
+        Err(why)
+    }
+
+    /// The window a still of the target's Studio is taken from (its raw handle), with the size of
+    /// the viewport in it where a bridge says: in Edit mode and a solo playtest that Studio's own,
+    /// in a multiplayer playtest the client's (see `client_window`). Refused while hidden.
+    #[cfg(windows)]
+    fn window_of(&self, id: &TargetId, call: &Render) -> Result<(isize, Option<(u32, u32)>), String> {
+        let bridge = self.server.edit_bridge(id)?;
+        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
+        let pid = pid.ok_or("Hangar can't tell which process that Studio is")?;
+        let multiplayer = matches!(self.server.playtest(id)?, Some(Playtest::Multiplayer(_)));
+        let (pid, view) = match call.context {
+            LuauContext::Client if multiplayer => self.client_window(id, pid, call.player.as_deref())?,
+            _ => (pid, self.server.viewport(id)),
+        };
+        let window = studio_process::main_window(pid).ok_or("that Studio has no window yet")?;
+        if studio_process::hidden(pid) == Some(true) {
+            return Err("that Studio is hidden (lane open with hidden false shows it)".into());
+        }
+        Ok((window, view))
+    }
+
+    /// The process of a multiplayer playtest's client `player` (None: the first), whose window a
+    /// still is taken from, with its viewport's size. Each client is a Studio of its own, started by
+    /// the playtest's server Studio, itself started by the Edit Studio `edit` (its process). Nothing
+    /// outside a client names its player: every client's window is titled by its place ("Place1 -
+    /// Roblox Studio"), and their command lines differ only by a launch index (-instanceId
+    /// StudioPlayer_0, StudioPlayer_1), which need not follow the Player1, Player2 names the server
+    /// gives clients as they join. So the client says when its process started (Roblox's
+    /// elapsedTime counts from then, about 45 ms after Windows' creation time, as seen with real
+    /// multiplayer playtests), and its window is that of the one Studio under `edit` that started
+    /// then (see `started_at`). Studio starts a playtest's clients about a second apart.
+    #[cfg(windows)]
+    fn client_window(
+        &self,
+        id: &TargetId,
+        edit: u32,
+        player: Option<&str>,
+    ) -> Result<(u32, Option<(u32, u32)>), String> {
+        let code = "local view = workspace.CurrentCamera.ViewportSize\n\
+                    return { started = DateTime.now().UnixTimestampMillis - elapsedTime() * 1000, width = view.X, \
+                    height = view.Y }";
+        let player = player.map(str::to_string);
+        let ask = RunLuau { code: code.into(), context: LuauContext::Client, player, game: false, timeout: Some(10) };
+        // Its own error is the render's already, such as no client by that name.
+        let reply = self.server.run_luau(id, &ask).map_err(|_| "its client did not answer")?;
+        let said = |key: &str| reply.get("returnValue").and_then(|value| value.get(key)).and_then(Value::as_f64);
+        let started = said("started").filter(|ms| *ms > 0.0).ok_or("its client did not say when it started")?;
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs_f64(started / 1000.0);
+        let side = |key: &str| said(key).filter(|side| (1.0..=16384.0).contains(side)).map(|side| side.round() as u32);
+        let studios = |pid: u32| procs::children(pid).into_iter().filter(|child| procs::is_studio(*child));
+        let clients = studios(edit).flat_map(studios);
+        let clients: Vec<(u32, SystemTime)> =
+            clients.filter_map(|pid| Some((pid, studio_process::started(pid)?))).collect();
+        let pid = started_at(&clients, started).ok_or("Hangar could not tell which window is that player's")?;
+        Ok((pid, side("width").zip(side("height"))))
     }
 
     /// Record the window of the target's Studio (the one a call uses) for `render` with video (see
@@ -2960,7 +3067,7 @@ impl Engine {
             let rendered = thread.join().unwrap_or_else(|_| Err("Recording Studio's window failed".into()));
             return rendered.and(Err("The video stopped as it began; Studio's window gave no frame in time".into()));
         }
-        let begun = Rendered { images: Vec::new(), files: files.clone(), storyboard: None, video: None };
+        let begun = Rendered { images: Vec::new(), files: files.clone(), storyboard: None, video: None, window: None };
         recordings().insert(pid, Recording { control, thread, files });
         Ok(begun)
     }
@@ -3264,6 +3371,50 @@ fn kept_open(id: &TargetId, error: &str) -> String {
     )
 }
 
+/// Whether a still can be taken from Studio's window when Studio cannot capture it: one of what the
+/// viewport shows now, so not framed on an instance, nor per device, nor a storyboard.
+fn from_window_fits(call: &Render) -> bool {
+    call.instance.is_none() && call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none()
+}
+
+/// How far a client's own idea of when its process started may be from Windows' (see
+/// `Engine::client_window`): Roblox's clock starts about 45 ms after the process does, and Studio
+/// starts a playtest's clients about a second apart.
+#[cfg(windows)]
+const START_SLACK: Duration = Duration::from_millis(300);
+
+/// Of `processes`, each with when it started, the one that started at `at`: the only one within
+/// START_SLACK of it. None when none is, or several are.
+#[cfg(windows)]
+fn started_at(processes: &[(u32, SystemTime)], at: SystemTime) -> Option<u32> {
+    let apart = |started: SystemTime| started.duration_since(at).unwrap_or_else(|before| before.duration());
+    let mut near = processes.iter().filter(|(_, started)| apart(*started) <= START_SLACK);
+    match (near.next(), near.next()) {
+        (Some((pid, _)), None) => Some(*pid),
+        _ => None,
+    }
+}
+
+/// The saved video a render names (`asked`, starting at the agent's `folder`): an MP4 file inside
+/// that folder or `videos`, Hangar's own, with links followed. Refused anywhere else, so render
+/// reads no other file.
+fn saved_video(asked: &Path, folder: &Path, videos: &Path) -> Result<PathBuf, String> {
+    let file = folder.join(asked);
+    let found = std::fs::canonicalize(&file).map_err(|_| format!("No video at {}", asked.display()))?;
+    let inside = |root: &Path| std::fs::canonicalize(root).is_ok_and(|root| found.starts_with(root));
+    if !inside(folder) && !inside(videos) {
+        return Err(format!(
+            "{} is outside your folder and Hangar's videos ({}); render reads saved videos only there",
+            asked.display(),
+            videos.display()
+        ));
+    }
+    if !found.is_file() || !found.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("mp4")) {
+        return Err(format!("{} is not an MP4 file", asked.display()));
+    }
+    Ok(file)
+}
+
 /// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's
 /// server and clients), which would otherwise run on unseen. Answers when it had started, where that
 /// is known. Every Studio shares one sign-in credential that Roblox replaces as Studio signs in and
@@ -3312,6 +3463,37 @@ fn pulled_files(pulled: &Pulled) -> String {
 mod tests {
     use super::*;
     use hangar_server::OutputBatch;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_client_is_the_one_process_that_started_when_it_says() {
+        let at = |ms: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(1_000_000 + ms);
+        // Two clients a second apart; each says it started about 45 ms after Windows created it.
+        let clients = [(4760, at(0)), (26272, at(1_009))];
+        assert_eq!(started_at(&clients, at(42)), Some(4760));
+        assert_eq!(started_at(&clients, at(1_054)), Some(26272));
+        // Between them, or two clients started together: no guess.
+        assert_eq!(started_at(&clients, at(500)), None);
+        assert_eq!(started_at(&[(1, at(0)), (2, at(100))], at(50)), None);
+    }
+
+    #[test]
+    fn a_saved_video_is_read_only_from_the_agents_folder_or_hangars_videos() {
+        let (folder, videos, elsewhere) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for dir in [&folder, &videos, &elsewhere] {
+            std::fs::write(dir.path().join("clip.mp4"), b"video").unwrap();
+        }
+        std::fs::write(folder.path().join("notes.txt"), b"text").unwrap();
+        let read = |asked: &Path| saved_video(asked, folder.path(), videos.path());
+        assert_eq!(read(Path::new("clip.mp4")), Ok(folder.path().join("clip.mp4")), "relative to the agent's folder");
+        assert!(read(&videos.path().join("clip.mp4")).is_ok());
+        assert!(read(&elsewhere.path().join("clip.mp4")).unwrap_err().contains("outside your folder"));
+        let escape = Path::new("..").join(elsewhere.path().file_name().unwrap()).join("clip.mp4");
+        assert!(read(&escape).unwrap_err().contains("outside your folder"));
+        assert!(read(Path::new("notes.txt")).unwrap_err().contains("not an MP4"));
+        assert!(read(Path::new("missing.mp4")).unwrap_err().starts_with("No video at"));
+    }
 
     #[test]
     fn ports_skip_those_taken() {
