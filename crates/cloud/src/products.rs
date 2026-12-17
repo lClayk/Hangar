@@ -139,6 +139,28 @@ impl Client {
         Ok(Page { items, next_page_token: token(list.next_page_token) })
     }
 
+    /// The developer product or game pass named `name` (any case), among the first 1000.
+    pub fn item_named(
+        &self,
+        key: &ApiKey,
+        universe_id: u64,
+        kind: ItemKind,
+        name: &str,
+    ) -> Result<Option<Item>, Error> {
+        let mut page_token = None;
+        for _ in 0..20 {
+            let Page { items, next_page_token } = self.list_items(key, universe_id, kind, page_token.as_deref())?;
+            if let Some(item) = items.into_iter().find(|item| item.name.eq_ignore_ascii_case(name)) {
+                return Ok(Some(item));
+            }
+            match next_page_token {
+                Some(next) => page_token = Some(next),
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
     /// One developer product or game pass.
     pub fn get_item(&self, key: &ApiKey, universe_id: u64, kind: ItemKind, id: u64) -> Result<Item, Error> {
         self.get::<ItemJson>(key, &format!("{}/{id}/creator", kind.collection(universe_id))).map(Item::from)

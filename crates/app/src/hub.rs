@@ -5830,6 +5830,19 @@ fn execute(
         }
         CloudCall::CreateProduct { fields } | CloudCall::CreatePass { fields } => {
             let kind = if matches!(call, CloudCall::CreateProduct { .. }) { ItemKind::Product } else { ItemKind::Pass };
+            // Roblox deletes neither, so a second of the same name would stay for good. A key that may
+            // create but not list skips the check.
+            if let Some(name) = &fields.name
+                && let Ok(Some(same)) = cloud.item_named(&secret, universe, kind, name)
+            {
+                let what = if kind == ItemKind::Product { "developer product" } else { "game pass" };
+                return Err(format!(
+                    "This experience already has a {what} named {} (ID {}). Roblox can't delete one, so give this \
+                     one another name, or edit that one.",
+                    same.name, same.id
+                )
+                .into());
+            }
             let icon = icon(fields)?;
             let created = cloud.create_item(&secret, universe, kind, &item_update(fields, &icon)).map_err(fail)?;
             Ok(item_json(&created))
