@@ -1,9 +1,12 @@
 //! Rojo's file formats that describe instances: project files, `.meta.json` and `.model.json`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use globset::{Glob, GlobMatcher};
 use serde_json::{Map, Value};
 
+use crate::value;
 use crate::vfs::normalize;
 
 /// The files that make their folder a project, in Rojo's order of preference.
@@ -100,6 +103,118 @@ pub(crate) struct Project {
     pub glob_ignore_paths: Vec<String>,
     pub sync_rules: Vec<SyncRule>,
     pub emit_legacy_scripts: Option<bool>,
+    pub syncback: Arc<Syncback>,
+}
+
+/// What two-way sync leaves in Studio, as Rojo's `syncbackRules` (`ignoreTrees`, `ignorePaths`,
+/// `ignoreProperties`) and Argon's `syncback` (`ignoreGlobs`, `ignoreNames`, `ignoreClasses`,
+/// `ignoreProperties`) leave it to their syncback. The root project's apply: writeback refuses
+/// what they name, and leaves it out of what it adds.
+#[derive(Debug, Default)]
+pub(crate) struct Syncback {
+    /// Instance paths from below the root ("ServerStorage/Secrets"): those, and what is in them.
+    trees: Vec<String>,
+    /// Globs on file paths from the project's folder (`X/**` matches `X` too), whether `!`
+    /// re-includes (Rojo's), and the setting: the last match wins.
+    paths: Vec<(GlobMatcher, bool, &'static str)>,
+    names: Vec<String>,
+    classes: Vec<String>,
+    /// Properties by class, subclasses included (Rojo's), or of every class (Argon's, None).
+    properties: Vec<(Option<String>, String)>,
+}
+
+impl Syncback {
+    fn parse(map: &Map<String, Value>) -> Result<Syncback, String> {
+        let mut rules = Syncback::default();
+        let list = |settings: &Map<String, Value>, keys: &[&str], what: &str| {
+            keys.iter().find_map(|key| settings.get(*key)).map_or(Ok(Vec::new()), |value| strings(value, what))
+        };
+        if let Some(settings) = map.get("syncbackRules") {
+            let settings = object(settings, "syncbackRules")?;
+            rules.trees = list(&settings, &["ignoreTrees"], "syncbackRules ignoreTrees")?;
+            for pattern in list(&settings, &["ignorePaths"], "syncbackRules ignorePaths")? {
+                let (negated, body) = match (pattern.strip_prefix('!'), pattern.strip_prefix('\\')) {
+                    (Some(body), _) => (true, body),
+                    (None, Some(body)) if body.starts_with('!') => (false, body),
+                    _ => (false, pattern.as_str()),
+                };
+                rules.glob(body, negated, "syncbackRules ignorePaths")?;
+            }
+            if let Some(by_class) = settings.get("ignoreProperties") {
+                for (class, names) in object(by_class, "syncbackRules ignoreProperties")? {
+                    let names = strings(&names, "syncbackRules ignoreProperties entries")?;
+                    rules.properties.extend(names.into_iter().map(|name| (Some(class.clone()), name)));
+                }
+            }
+        }
+        if let Some(settings) = map.get("syncback") {
+            let settings = object(settings, "syncback")?;
+            for pattern in list(&settings, &["ignoreGlobs", "excludeGlobs"], "syncback ignoreGlobs")? {
+                rules.glob(&pattern, false, "syncback ignoreGlobs")?;
+            }
+            rules.names = list(&settings, &["ignoreNames", "skipInstanceNames"], "syncback ignoreNames")?;
+            rules.classes = list(&settings, &["ignoreClasses"], "syncback ignoreClasses")?;
+            let names = list(&settings, &["ignoreProperties"], "syncback ignoreProperties")?;
+            rules.properties.extend(names.into_iter().map(|name| (None, name)));
+        }
+        Ok(rules)
+    }
+
+    fn glob(&mut self, pattern: &str, negated: bool, key: &'static str) -> Result<(), String> {
+        let glob = |pattern: &str| match Glob::new(pattern) {
+            Ok(glob) => Ok(glob.compile_matcher()),
+            Err(e) => Err(format!("{key}: {e}")),
+        };
+        self.paths.push((glob(pattern)?, negated, key));
+        if let Some(dir) = pattern.strip_suffix("/**") {
+            self.paths.push((glob(dir)?, negated, key));
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.trees.is_empty()
+            && self.paths.is_empty()
+            && self.names.is_empty()
+            && self.classes.is_empty()
+            && self.properties.is_empty()
+    }
+
+    /// Why the instance at `path` (as `Tree::instance_path` writes it), named `name`, of `class`,
+    /// stays in Studio; None when writeback may write it.
+    pub fn instance(&self, path: &str, name: &str, class: &str) -> Option<String> {
+        let under = |tree: &String| {
+            path.strip_prefix(tree.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let key = if self.trees.iter().any(under) {
+            "syncbackRules ignoreTrees"
+        } else if self.names.iter().any(|n| n == name) {
+            "syncback ignoreNames"
+        } else if self.classes.iter().any(|c| c == class) {
+            "syncback ignoreClasses"
+        } else {
+            return None;
+        };
+        Some(format!("the project's {key} leaves it to Studio"))
+    }
+
+    /// Why the file or directory at `relative` (from the project's folder) stays as it is.
+    pub fn file(&self, relative: &Path) -> Option<String> {
+        let mut found = None;
+        for (glob, negated, key) in &self.paths {
+            if glob.is_match(relative) {
+                found = (!negated).then_some(*key);
+            }
+        }
+        found.map(|key| format!("the project's {key} leaves it to Studio"))
+    }
+
+    /// Whether writeback leaves `class.property` to Studio.
+    pub fn property(&self, class: &str, property: &str) -> bool {
+        self.properties
+            .iter()
+            .any(|(of, name)| name == property && of.as_deref().is_none_or(|of| value::is_a(class, of)))
+    }
 }
 
 /// One of a project's `syncRules`: Rojo's (`use`) or Argon's (`type`, `childPattern`, and `exclude`
@@ -250,7 +365,8 @@ impl Project {
         };
         let legacy = map.get("emitLegacyScripts").or_else(|| map.get("legacyScripts"));
         let emit_legacy_scripts = legacy.and_then(Value::as_bool);
-        Ok(Project { name, places, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts })
+        let syncback = Arc::new(Syncback::parse(map)?);
+        Ok(Project { name, places, tree, glob_ignore_paths, sync_rules, emit_legacy_scripts, syncback })
     }
 }
 

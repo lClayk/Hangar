@@ -1376,3 +1376,106 @@ fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back(
     assert_eq!(script_class(&dom, "Hud"), ("LocalScript".into(), 0));
     assert_eq!(script_class(&dom, "Old"), ("Script".into(), 0));
 }
+
+/// A place project with `settings` beside its tree, ServerScriptService made from `src`.
+fn project_with(settings: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = project(files);
+    let project = format!(
+        r#"{{"name": "MyGame", {settings}, "tree": {{"$className": "DataModel", "ServerScriptService": {{"$path": "src"}}}}}}"#
+    );
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    dir
+}
+
+fn reasons(done: &WriteBack) -> Vec<String> {
+    done.declared.iter().map(|s| format!("{}: {}", s.instance, s.reason)).collect()
+}
+
+#[test]
+fn what_rojos_syncback_rules_leave_to_studio_is_not_written() {
+    let rules = r#""syncbackRules": {"ignoreTrees": ["ServerScriptService/Secrets"],
+        "ignorePaths": ["src/Generated/**", "!src/Generated/Keep.luau"], "ignoreProperties": {"BasePart": ["Color"]}}"#;
+    let lamp = r#"{"className": "Part", "properties": {"Anchored": false, "Color": [1, 1, 1]}}"#;
+    let files = [
+        ("Secrets/Key.luau", "return 1"),
+        ("Generated/Out.luau", "return 1"),
+        ("Generated/Keep.luau", "return 1"),
+        ("Lamp.model.json", lamp),
+    ];
+    let dir = project_with(rules, &files);
+    let mut tree = open(dir.path());
+    let lamp = InstanceBuilder::new("Part")
+        .with_name("Lamp")
+        .with_property("Anchored", true)
+        .with_property("Color", Color3::new(1.0, 0.0, 0.0));
+    let car = InstanceBuilder::new("Model")
+        .with_name("Car")
+        .with_child(InstanceBuilder::new("Part").with_name("Body").with_property("Color", Color3::new(1.0, 0.0, 0.0)));
+    let module = || model(InstanceBuilder::new("ModuleScript").with_name("New").with_property("Source", "return 2"));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = |path: &str| id(t, &format!("ServerScriptService/{path}"));
+        vec![
+            Change::Source { id: at("Secrets/Key"), source: "return 2".into() },
+            Change::Removed { id: at("Secrets/Key") },
+            Change::Source { id: at("Generated/Out"), source: "return 2".into() },
+            Change::Source { id: at("Generated/Keep"), source: "return 2".into() },
+            Change::Properties { id: at("Lamp"), model: Some(model(lamp)) },
+            added(at("Generated"), module()),
+            added(id(t, "ServerScriptService"), model(car)),
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let reasons = reasons(&done);
+    let refused = |what: &str, key: &str| reasons.iter().any(|r| r.starts_with(what) && r.contains(key));
+    assert!(refused("ServerScriptService/Secrets/Key", "ignoreTrees"), "{reasons:?}");
+    assert!(refused("ServerScriptService/Generated/Out", "ignorePaths"), "{reasons:?}");
+    assert!(refused("ServerScriptService/Generated/New", "ignorePaths"), "{reasons:?}");
+    assert!(refused("ServerScriptService/Lamp", "ignoreProperties leaves Color"), "{reasons:?}");
+    assert_eq!(done.unwritten, [0, 1, 2, 4, 5]);
+    assert_eq!(text(dir.path(), "src/Secrets/Key.luau"), "return 1");
+    assert_eq!(text(dir.path(), "src/Generated/Out.luau"), "return 1");
+    assert_eq!(text(dir.path(), "src/Generated/Keep.luau"), "return 2");
+    assert!(!dir.path().join("src/Generated/New.luau").exists());
+    // The other properties of the same copy, and of a new instance, are written without the ones left.
+    assert_eq!(json(dir.path(), "src/Lamp.model.json")["properties"], json!({ "Anchored": true, "Color": [1, 1, 1] }));
+    assert_eq!(json(dir.path(), "src/Car.model.json")["children"][0].get("properties"), None);
+}
+
+#[test]
+fn what_argons_syncback_settings_leave_to_studio_is_not_written() {
+    let settings = r#""syncback": {"excludeGlobs": ["src/Vendor/**"], "ignoreNames": ["Scratch"],
+        "ignoreClasses": ["Part"], "ignoreProperties": ["Anchored"]}"#;
+    let dir = project_with(settings, &[("Util.luau", "return 1"), ("Vendor/Lib.luau", "return 1")]);
+    let mut tree = open(dir.path());
+    let car = InstanceBuilder::new("Model")
+        .with_name("Car")
+        .with_child(InstanceBuilder::new("Part").with_name("Body"))
+        .with_child(InstanceBuilder::new("Folder").with_name("Scratch"))
+        .with_child(InstanceBuilder::new("WedgePart").with_name("Wheel").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = |path: &str| id(t, &format!("ServerScriptService/{path}"));
+        vec![
+            Change::Name { id: at("Util"), name: "Scratch".into() },
+            Change::Source { id: at("Vendor/Lib"), source: "return 2".into() },
+            added(id(t, "ServerScriptService"), model(InstanceBuilder::new("Part").with_name("Crate"))),
+            added(id(t, "ServerScriptService"), model(car)),
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let reasons = reasons(&done);
+    let refused = |what: &str, key: &str| reasons.iter().any(|r| r.starts_with(what) && r.contains(key));
+    assert!(refused("ServerScriptService/Util", "ignoreNames"), "{reasons:?}");
+    assert!(refused("ServerScriptService/Vendor/Lib", "ignoreGlobs"), "{reasons:?}");
+    assert!(refused("ServerScriptService/Crate", "ignoreClasses"), "{reasons:?}");
+    assert_eq!(done.unwritten, [0, 1, 2]);
+    assert!(dir.path().join("src/Util.luau").exists() && !dir.path().join("src/Crate.model.json").exists());
+    assert_eq!(text(dir.path(), "src/Vendor/Lib.luau"), "return 1");
+    // Inside a new instance, what they leave is left out, and Studio learns it is not synced.
+    assert_eq!(
+        json(dir.path(), "src/Car.model.json"),
+        json!({ "className": "Model", "children": [{ "name": "Wheel", "className": "WedgePart" }] })
+    );
+    let car = id(&tree, "ServerScriptService/Car");
+    let wheel = id(&tree, "ServerScriptService/Car/Wheel");
+    assert_eq!(done.adopted, vec![(3, vec![Some(car), None, None, Some(wheel)])]);
+}

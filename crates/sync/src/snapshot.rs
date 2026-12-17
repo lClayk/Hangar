@@ -11,7 +11,7 @@ use rbx_dom_weak::types::{Attributes, Enum, Tags, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
-use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, parse_json};
+use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json};
 use crate::props::Props;
 use crate::value;
 use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
@@ -431,7 +431,7 @@ const ARGON_RULES: &[ArgonRule] = {
 type ArgonRule = (&'static str, &'static str, Middleware, Option<&'static str>, &'static [&'static str]);
 
 /// Whose rules turn files into instances. Hangar reads a project as Rojo does, unless Argon syncs
-/// the place. Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
+/// the place or its toolchain lists Argon (`hangar_server::hangar_dialect`). Argon has built-in rules of its own (`ARGON_RULES`), a project's `syncRules` replace
 /// them rather than coming first, and a nested project starts afresh rather than adding its
 /// `ignoreGlobs` to its parent's. In both, a nested project's `syncRules` and `emitLegacyScripts`
 /// are its own.
@@ -653,6 +653,8 @@ pub(crate) struct Builder<'a> {
     pub legacies: HashMap<PathBuf, bool>,
     /// The root project's place rules.
     pub places: PlaceRules,
+    /// The root project's syncback rules.
+    pub syncback: Arc<Syncback>,
     dialect: Dialect,
     loading: Vec<PathBuf>,
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
@@ -672,6 +674,7 @@ impl<'a> Builder<'a> {
             legacy: true,
             legacies: HashMap::new(),
             places: PlaceRules::default(),
+            syncback: Arc::default(),
             dialect,
             loading: Vec::new(),
             class_hint: None,
@@ -711,6 +714,7 @@ impl<'a> Builder<'a> {
         if self.loading.is_empty() {
             self.legacy = ctx.legacy;
             self.places = project.places.clone();
+            self.syncback = project.syncback.clone();
         }
         self.loading.push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);

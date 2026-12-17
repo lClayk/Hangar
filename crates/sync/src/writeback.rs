@@ -745,7 +745,12 @@ impl<'a> Plan<'a> {
 
     /// Plan one change, recording refusals in `skipped` or `in_project`.
     fn change(&mut self, index: usize, change: &Change) {
-        let result = match change {
+        // An addition is checked for what it adds (see `added`).
+        let left = match change {
+            Change::Added { .. } | Change::Left { .. } => Ok(()),
+            _ => self.left(change.id()),
+        };
+        let result = left.and_then(|()| match change {
             // Written new from Studio's copy where it moved, which holds these as Studio has them.
             Change::Source { id, .. } | Change::Name { id, .. } | Change::Properties { id, .. }
                 if self.replaced.contains(id) =>
@@ -761,7 +766,7 @@ impl<'a> Plan<'a> {
             Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
             Change::Refs { id, refs } => self.refs(id, refs),
             Change::Left { .. } => Err(Refusal::StudioOnly(LEFT.into())),
-        };
+        });
         if let Err(reason) = result {
             let at = match self.tree.instance_path(change.id()) {
                 // The root has no path below itself, so it goes by its name.
@@ -819,6 +824,75 @@ impl<'a> Plan<'a> {
         Ok((node, place))
     }
 
+    /// Refused when the project leaves the instance `id` to Studio (see `Syncback`): by its path,
+    /// name or class, or by the file or directory it comes from.
+    fn left(&self, id: &str) -> Result<(), Refusal> {
+        let tree = self.tree;
+        let Some(node) = tree.node(id).filter(|_| !tree.syncback.is_empty()) else { return Ok(()) };
+        let path = tree.instance_path(id).unwrap_or_default();
+        self.left_at(&path, &node.name, &node.class)?;
+        match node.owner.as_deref().and_then(|file| self.file_left(file)) {
+            Some(why) => Err(Refusal::Declared(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refused when the project leaves an instance at `path` in the place, named `name`, of
+    /// `class`, to Studio.
+    fn left_at(&self, path: &str, name: &str, class: &str) -> Result<(), Refusal> {
+        match self.tree.syncback.instance(path, name, class) {
+            Some(why) => Err(Refusal::Declared(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the project leaves the file or directory `path` as it is, if it does.
+    fn file_left(&self, path: &Path) -> Option<String> {
+        self.tree.syncback.file(path.strip_prefix(&self.base).unwrap_or(path))
+    }
+
+    /// The place path of a child named `name` of the instance `parent`.
+    fn child_path(&self, parent: &str, name: &str) -> String {
+        match self.tree.instance_path(parent).unwrap_or_default() {
+            path if path.is_empty() => path_name(name),
+            path => format!("{path}/{}", path_name(name)),
+        }
+    }
+
+    /// Takes what the project leaves to Studio out of a new subtree from `r` (at `path` in the
+    /// place): instances it leaves, with what is in them, and properties.
+    fn prune(&self, dom: &mut WeakDom, r: Ref, path: &str) {
+        let rules = &self.tree.syncback;
+        if rules.is_empty() {
+            return;
+        }
+        let Some(instance) = dom.get_by_ref_mut(r) else { return };
+        let class = instance.class.to_string();
+        instance.properties.retain(|key, _| !rules.property(&class, key));
+        for child in dom.get_by_ref(r).map(|i| i.children().to_vec()).unwrap_or_default() {
+            let Some(instance) = dom.get_by_ref(child) else { continue };
+            let at = format!("{path}/{}", path_name(&instance.name));
+            match rules.instance(&at, &instance.name, &instance.class) {
+                Some(_) => dom.destroy(child),
+                None => self.prune(dom, child, &at),
+            }
+        }
+    }
+
+    /// Claims the path a new instance is written at (see `claim`). Where the project leaves that
+    /// path to Studio, the addition is refused when the instance is its root, and the instance is
+    /// left out (false) when it is inside it.
+    fn claim_new(&mut self, path: &Path, root: bool) -> Result<bool, Refusal> {
+        match self.file_left(path) {
+            Some(why) if root => Err(Refusal::Declared(why)),
+            Some(_) => Ok(false),
+            None => {
+                self.claim(path)?;
+                Ok(true)
+            }
+        }
+    }
+
     fn model(&mut self, file: &Path, root: &str) -> &mut ModelEdit {
         self.models
             .entry(file.to_path_buf())
@@ -837,6 +911,9 @@ impl<'a> Plan<'a> {
         let (node, place) = self.locate(id)?;
         if !is_script(&node.class) {
             return Err("it is not a script".into());
+        }
+        if self.tree.syncback.property(&node.class, "Source") {
+            return Err(ignored("Source"));
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).sources.insert(id.into(), source.into())),
@@ -877,6 +954,18 @@ impl<'a> Plan<'a> {
         }
         let props = copy.properties.iter().map(|(k, v)| (k.as_str(), v));
         let mut changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
+        // Properties the project leaves to Studio are refused, the copy's others still written.
+        let rules = &self.tree.syncback;
+        let left: Vec<&str> =
+            changes.iter().map(|(key, _)| key.as_str()).filter(|k| rules.property(&node.class, k)).collect();
+        if !left.is_empty() {
+            let refusal = ignored(&left.join(", "));
+            changes.retain(|(key, _)| !rules.property(&node.class, key));
+            if changes.is_empty() {
+                return Err(refusal);
+            }
+            self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
+        }
         // A project override must not prevent the same copy's other properties reaching its $path.
         if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
             let refusal = self.set_there(key);
@@ -1020,6 +1109,8 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         check_name(new)?;
+        let parent = self.tree.parent_id(id).unwrap_or_default();
+        self.left_at(&self.child_path(parent, new), new, &node.class)?;
         match place {
             Where::Model { file, root } if root != id => {
                 drop(self.model(&file, &root).names.insert(id.into(), new.into()))
@@ -1134,7 +1225,13 @@ impl<'a> Plan<'a> {
         let mut dom = read_model(model)?;
         strip_markers(&mut dom);
         let root = dom.root().children()[0];
+        // Of the whole model, as the bridge lists its instances.
+        let shape = shape(&dom, root);
         let (parent_node, place) = self.locate(parent)?;
+        let instance = dom.get_by_ref(root).expect("read_model checks");
+        let path = self.child_path(parent, &instance.name);
+        self.left_at(&path, &instance.name, &instance.class)?;
+        self.prune(&mut dom, root, &path);
         let mark = self.mark();
         let made = match place {
             Where::Dir(dir) => self.create(&dir, &dom, root, holds),
@@ -1143,6 +1240,9 @@ impl<'a> Plan<'a> {
                 self.create(&dir, &dom, root, holds)
             }
             Where::Model { file, root: model_root } => {
+                if let Some(why) = self.file_left(&file) {
+                    return Err(Refusal::Declared(why));
+                }
                 let binary = !file_name(&file).ends_with(".model.json");
                 let mut node = from_dom(&dom)?;
                 clean(&mut node, binary);
@@ -1170,11 +1270,11 @@ impl<'a> Plan<'a> {
         };
         if let Err(error) = made {
             self.back_to(mark);
-            return Err(error.into());
+            return Err(error);
         }
         self.shifts(parent, None);
         let before = self.child_set(parent);
-        self.follows.push(Follow::Added { change: index, parent: parent.into(), shape: shape(&dom, root), before });
+        self.follows.push(Follow::Added { change: index, parent: parent.into(), shape, before });
         Ok(())
     }
 
@@ -1199,6 +1299,10 @@ impl<'a> Plan<'a> {
             _ => None,
         };
         for (name, target) in refs {
+            if self.tree.syncback.property(&node.class, name) {
+                self.refuse(at.clone(), ignored(name));
+                continue;
+            }
             if let Err(reason) = self.reference(id, node, binary.as_ref(), name, target) {
                 self.refuse(at.clone(), reason);
             }
@@ -1341,8 +1445,11 @@ impl<'a> Plan<'a> {
     /// synced instances moving in, else a `.model.json`, or an `.rbxm` when JSON cannot hold it.
     /// Children whose names would share a file keep their parent in one model file, as Rojo's
     /// syncback does, and so does a script no script file reads back as (see `script_suffix`).
-    fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref, holds: bool) -> Result<(), String> {
+    /// A path the project leaves to Studio refuses the addition at its root, and leaves the
+    /// instance out below it (see `claim_new`).
+    fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref, holds: bool) -> Result<(), Refusal> {
         let instance = dom.get_by_ref(r).expect("children exist");
+        let root = dom.root().children().first() == Some(&r);
         let name = instance.name.as_str();
         check_name(name)?;
         let class = instance.class.as_str();
@@ -1378,7 +1485,9 @@ impl<'a> Plan<'a> {
                     (Some(folder.clone()), folder.join(format!("init{suffix}")), folder.join("init.meta.json"))
                 }
             };
-            self.claim(folder.as_deref().unwrap_or(&file))?;
+            if !self.claim_new(folder.as_deref().unwrap_or(&file), root)? {
+                return Ok(());
+            }
             self.push(ADD, Op::Write { path: file, bytes: source.into_bytes() });
             self.new_meta(dom, r, meta, class, props, false)?;
             for child in children {
@@ -1391,7 +1500,9 @@ impl<'a> Plan<'a> {
         {
             // A directory without an init script is a Folder unless its init.meta.json names a class.
             let folder = dir.join(name);
-            self.claim(&folder)?;
+            if !self.claim_new(&folder, root)? {
+                return Ok(());
+            }
             self.push(ADD, Op::MakeDir { path: folder.clone() });
             self.new_meta(dom, r, folder.join("init.meta.json"), class, props, class != "Folder")?;
             for child in children {
@@ -1403,18 +1514,24 @@ impl<'a> Plan<'a> {
             match dom_json(dom, r, true, &inside).filter(|_| former != Some(Form::Xml)) {
                 None if former == Some(Form::Xml) => {
                     let path = dir.join(file_for(dialect, name, ".rbxmx")?);
-                    self.claim(&path)?;
+                    if !self.claim_new(&path, root)? {
+                        return Ok(());
+                    }
                     let bytes = dom::write_xml(dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
                     self.push(ADD, Op::Write { path, bytes });
                 }
                 Some(json) => {
                     let path = dir.join(file_for(dialect, name, ".model.json")?);
-                    self.claim(&path)?;
+                    if !self.claim_new(&path, root)? {
+                        return Ok(());
+                    }
                     self.push(ADD, Op::Write { path, bytes: pretty(&json) });
                 }
                 None => {
                     let path = dir.join(file_for(dialect, name, ".rbxm")?);
-                    self.claim(&path)?;
+                    if !self.claim_new(&path, root)? {
+                        return Ok(());
+                    }
                     self.push(ADD, Op::Write { path, bytes: dom::write(dom, &[r])? });
                 }
             }
@@ -1475,6 +1592,7 @@ impl<'a> Plan<'a> {
             above = self.tree.parent_id(at);
         }
         let (_, to) = self.locate(parent)?;
+        self.left_at(&self.child_path(parent, &node.name), &node.name, &node.class)?;
         let whole = match &from {
             Where::File(file) => Some(file.clone()),
             Where::Dir(dir) => Some(dir.clone()),
@@ -1501,6 +1619,9 @@ impl<'a> Plan<'a> {
             && !crosses
         {
             let name = file_name(&path);
+            if let Some(why) = self.file_left(&dir.join(&name)) {
+                return Err(Refusal::Declared(why));
+            }
             let meta = meta_for(self.tree.dialect, node, &path);
             let file = matches!(from, Where::File(_));
             // Claimed, so another move or a new instance of this batch cannot land on it: a move
@@ -2562,6 +2683,23 @@ fn meta_for(dialect: Dialect, node: &Node, file: &Path) -> PathBuf {
 /// `init.meta.json`.
 fn dir_meta(node: &Node, dir: &Path) -> PathBuf {
     node.meta.clone().unwrap_or_else(|| dir.join("init.meta.json"))
+}
+
+/// Why `properties`, which the project leaves to Studio (see `Syncback`), are not written.
+fn ignored(properties: &str) -> Refusal {
+    Refusal::Declared(format!("the project's ignoreProperties leaves {properties} to Studio"))
+}
+
+/// A name as `Tree::instance_path` writes it: "/" and "\\" escaped by "\\".
+fn path_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '/' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Whether two of `children` would need the same file (names alike but for case).
