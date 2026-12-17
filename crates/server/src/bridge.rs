@@ -1,7 +1,8 @@
 //! The bridge port: a tokenless HTTP server on localhost that Hangar's bridge plugin in Studio polls,
 //! BRIDGE_PORT unless the host picks another. Ported from Rojo Manager's auto-connect server, on its
 //! own port so both apps run side by side. Everything arriving here is untrusted: any local program
-//! can send it.
+//! can send it. `hangar-sync serve --address` also opens it to other machines (see `Opened`), but
+//! only to requests that carry its pairing code.
 //!
 //! - POST /activate     whether a token from a place file is one the host issued (once each)
 //! - POST /serves       whether an Edit Studio connects on its own as it loads (see `Host::connects_studios`),
@@ -21,7 +22,7 @@
 //!   bridges before WAKE_BRIDGE; a newer playtest server reads it from its poll answers
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -307,7 +308,8 @@ pub struct ReportedLine {
 
 /// The running bridge port; dropping it stops serving (requests in progress still finish).
 pub(crate) struct BridgePort {
-    /// Where it listens: 127.0.0.1, and [::1] unless the machine has no IPv6.
+    /// Where it listens: 127.0.0.1, and [::1] unless the machine has no IPv6, and where `Opened`
+    /// names.
     addresses: Vec<SocketAddr>,
     closed: Arc<AtomicBool>,
 }
@@ -318,14 +320,56 @@ impl Drop for BridgePort {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
         for address in &self.addresses {
-            let _ = TcpStream::connect_timeout(address, Duration::from_secs(1));
+            // Windows connects nowhere at 0.0.0.0.
+            let mut address = *address;
+            if address.ip().is_unspecified() {
+                address.set_ip(Ipv4Addr::LOCALHOST.into());
+            }
+            let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
         }
     }
 }
 
-/// Serve the bridges on `port` at 127.0.0.1 and [::1]. Fails when another program holds the port.
-pub(crate) fn serve(engine: Arc<Server>, port: u16) -> io::Result<BridgePort> {
-    serve_within(engine, port, READ_LIMIT)
+/// The bridge port opened to other machines, as `rojo serve --address` opens Rojo's: Studio in a VM,
+/// on another computer, or outside a container. A bridge's requests read and write the project, so
+/// a request from anywhere but this machine needs `code`, the pairing code serve prints, in its
+/// `Hangar-Code` header; a page in a browser cannot send one.
+#[derive(Debug, Clone)]
+pub struct Opened {
+    /// Where to listen besides localhost: an address of this machine, or 0.0.0.0 for all of them.
+    pub address: Ipv4Addr,
+    pub code: String,
+}
+
+/// The letters a pairing code takes: none that read alike (0 and O, 1 and I).
+const CODE_LETTERS: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+impl Opened {
+    /// Open the port at `address` with a new pairing code of 10 letters (50 bits).
+    pub fn new(address: Ipv4Addr) -> io::Result<Opened> {
+        let mut bytes = [0u8; 10];
+        getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+        let code = bytes.iter().map(|byte| CODE_LETTERS[usize::from(byte % 32)] as char).collect();
+        Ok(Opened { address, code })
+    }
+
+    /// Whether a request from `peer` may reach the bridges: any from this machine, others only with
+    /// the code, typed in any case.
+    fn admits(&self, peer: Option<IpAddr>, given: Option<&str>) -> bool {
+        if peer.is_some_and(|peer| peer.is_loopback()) {
+            return true;
+        }
+        let given = given.unwrap_or_default().trim().to_ascii_uppercase();
+        // Compared without stopping at the first difference, so timing does not reveal it.
+        given.len() == self.code.len()
+            && given.bytes().zip(self.code.bytes()).fold(0, |difference, (a, b)| difference | (a ^ b)) == 0
+    }
+}
+
+/// Serve the bridges on `port` at 127.0.0.1 and [::1], and where `opened` says. Fails when another
+/// program holds the port.
+pub(crate) fn serve(engine: Arc<Server>, port: u16, opened: Option<Opened>) -> io::Result<BridgePort> {
+    serve_within(engine, port, READ_LIMIT, opened)
 }
 
 /// `serve`, giving each request `read_limit` to arrive.
@@ -333,9 +377,16 @@ pub(crate) fn serve(engine: Arc<Server>, port: u16) -> io::Result<BridgePort> {
 /// The bridge reaches Hangar at localhost, since Studio refuses HttpService requests to an IP
 /// address. Studio tries localhost's IPv6 address first and waits 200 ms before IPv4, so the port
 /// listens on both. A machine without IPv6 gets IPv4 alone.
-fn serve_within(engine: Arc<Server>, port: u16, read_limit: Duration) -> io::Result<BridgePort> {
-    // std sets no SO_REUSEADDR on Windows, so binding a taken port fails here.
-    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+fn serve_within(
+    engine: Arc<Server>,
+    port: u16,
+    read_limit: Duration,
+    opened: Option<Opened>,
+) -> io::Result<BridgePort> {
+    // std sets no SO_REUSEADDR on Windows, so binding a taken port fails here. 0.0.0.0 takes
+    // 127.0.0.1 in, and on Linux could not listen beside it.
+    let everywhere = opened.as_ref().is_some_and(|opened| opened.address.is_unspecified());
+    let v4 = TcpListener::bind((if everywhere { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST }, port))?;
     let port = v4.local_addr()?.port();
     let v6 = match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
         Ok(listener) => Some(listener),
@@ -343,22 +394,38 @@ fn serve_within(engine: Arc<Server>, port: u16, read_limit: Duration) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
         Err(_) => None,
     };
+    let elsewhere = opened.as_ref().map(|opened| opened.address).filter(|address| !address.is_unspecified());
+    let elsewhere =
+        elsewhere.filter(|address| !address.is_loopback()).map(|address| TcpListener::bind((address, port)));
+    let elsewhere = elsewhere.transpose()?;
+    let opened = opened.map(Arc::new);
     let endpoint = Endpoint::Studio { body_limit, max_drained: MAX_DRAINED };
     // Made first, so a listener that fails to start stops the one already serving as it drops.
     let mut served = BridgePort { addresses: Vec::new(), closed: Arc::new(AtomicBool::new(false)) };
     // One cap for both listeners.
     let cap = http::Cap::new(MAX_CONNECTIONS);
-    for listener in std::iter::once(v4).chain(v6) {
+    for listener in std::iter::once(v4).chain(v6).chain(elsewhere) {
         let address = listener.local_addr()?;
         let engine = Arc::clone(&engine);
         let closed = served.closed.clone();
+        let opened = opened.clone();
         http::serve(listener, closed, endpoint, cap.clone(), read_limit, move |request, stream| {
+            let peer = stream.peer_addr().ok().map(|peer| peer.ip());
+            // Only localhost listens without `Opened`, but a peer never checked is never let in.
+            if !opened.as_deref().map_or(peer.is_some_and(|peer| peer.is_loopback()), |opened| {
+                opened.admits(peer, request.header("Hangar-Code"))
+            }) {
+                return (403, json!({ "error": REFUSED_CODE }));
+            }
             route(&engine, port, request, stream).unwrap_or_else(|error| (400, json!({ "error": error })))
         })?;
         served.addresses.push(address);
     }
     Ok(served)
 }
+
+const REFUSED_CODE: &str =
+    "Hangar refused this Studio: it is on another machine, and its pairing code is missing or wrong.";
 
 /// The most a route's body may hold.
 fn body_limit(route: &str) -> usize {
@@ -498,7 +565,7 @@ mod tests {
     fn studio_accepts_absolute_targets_but_never_a_browser_origin() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Server::new(dir.path().to_path_buf(), Nobody);
-        let served = serve_within(engine, 0, READ_LIMIT).unwrap();
+        let served = serve_within(engine, 0, READ_LIMIT, None).unwrap();
         let port = served.addresses[0].port();
         let get =
             |extra| status_of(port, format!("GET http://localhost/keep-cursor HTTP/1.1\r\n{extra}\r\n").as_bytes());
@@ -507,12 +574,43 @@ mod tests {
         assert_eq!(status_of(port, b"POST /output HTTP/1.1\r\nContent-Length: 1\r\n\r\n{"), "HTTP/1.1 400 Bad Request");
     }
 
+    #[test]
+    fn another_machine_reaches_an_opened_port_only_with_its_pairing_code() {
+        let opened = Opened::new(Ipv4Addr::UNSPECIFIED).unwrap();
+        assert_eq!(opened.code.len(), 10);
+        assert!(opened.code.bytes().all(|letter| CODE_LETTERS.contains(&letter)));
+        let other = Some(IpAddr::from([192, 168, 1, 5]));
+        assert!(opened.admits(Some(Ipv4Addr::LOCALHOST.into()), None));
+        assert!(opened.admits(Some(Ipv6Addr::LOCALHOST.into()), None));
+        assert!(!opened.admits(other, None));
+        assert!(!opened.admits(other, Some("2345678923")));
+        assert!(!opened.admits(None, Some("")));
+        assert!(opened.admits(other, Some(&format!(" {} ", opened.code.to_lowercase()))));
+    }
+
+    #[test]
+    fn a_port_opened_everywhere_still_answers_localhost_and_lets_go_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Server::new(dir.path().to_path_buf(), Nobody);
+        let opened = Opened::new(Ipv4Addr::UNSPECIFIED).unwrap();
+        let served = serve_within(Arc::clone(&engine), 0, READ_LIMIT, Some(opened)).unwrap();
+        let port = served.addresses[0].port();
+        assert!(served.addresses[0].ip().is_unspecified());
+        assert_eq!(status_of(port, b"GET /keep-cursor HTTP/1.1\r\n\r\n"), "HTTP/1.1 200 OK");
+        drop(served);
+        let again = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            serve_within(Arc::clone(&engine), port, READ_LIMIT, None).ok()
+        });
+        assert!(again.is_some(), "the port was let go");
+    }
+
     /// Studio reaches localhost at [::1] first, and waits 200 ms before IPv4 when nothing is there.
     #[test]
     fn the_port_answers_on_both_loopback_addresses() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Server::new(dir.path().to_path_buf(), Nobody);
-        let served = serve_within(engine, 0, READ_LIMIT).unwrap();
+        let served = serve_within(engine, 0, READ_LIMIT, None).unwrap();
         let port = served.addresses[0].port();
         // Hosts without IPv6 (some CI containers) serve IPv4 alone.
         if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
@@ -527,7 +625,7 @@ mod tests {
     fn a_stalled_request_is_dropped_at_its_limit_and_holds_up_no_other() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Server::new(dir.path().to_path_buf(), Nobody);
-        let served = serve_within(engine, 0, Duration::from_millis(300)).unwrap();
+        let served = serve_within(engine, 0, Duration::from_millis(300), None).unwrap();
         let port = served.addresses[0].port();
         // Half-open: a head that never ends, and a body that never comes.
         let mut half = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();

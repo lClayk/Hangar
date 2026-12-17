@@ -1102,7 +1102,7 @@ and import; there is nothing to sync, so the barrier passes at once. A machine w
 `hangar-sync` is Hangar Sync without the app: one binary (`crates/cli`) on Windows, macOS and Linux,
 with no `windows` crate in its tree.
 
-- `serve [project] [--port N] [--one-way] [--open-scripts]`: serve a Rojo project (a folder with a
+- `serve [project] [--port N] [--one-way] [--open-scripts] [--address IP]`: serve a Rojo project (a folder with a
   `*.project.json`, or the file) on the bridge port, 34881 by default, so pick another while the
   app runs. Two-way sync, the journal, the live `sourcemap.json`, the barrier, playtest sync off,
   Team Create lock, first-connect choice, all as in the app; every Studio that connects syncs this project, unless the project's
@@ -1113,7 +1113,15 @@ with no `windows` crate in its tree.
   there, as with Rojo's default, and Keep Studio is refused. `--open-scripts` opens a synced script
   you open in Studio in the program the system opens its file with, and closes Studio's editor for
   it, as Rojo's Open Scripts Externally does. A model project (its tree not a DataModel) is refused,
-  since there is no place to sync; build it instead.
+  since there is no place to sync; build it instead. `--address` also listens at that IPv4 address
+  (0.0.0.0 for all of them), as `rojo serve --address` does, for Studio in a VM, on another computer
+  or outside a container (`bridge::Opened`). A bridge's requests read and write the project, so one
+  from anywhere but this machine needs the pairing code serve prints (10 letters, new each run) in
+  its `Hangar-Code` header, or gets 403. Only the flag opens the port: a project file never does,
+  so a cloned repository cannot. Studio refuses private IP addresses, so the widget's port box
+  takes the machine's name with the port and code (`devbox.local:34872 CODE`), or the port and code
+  through a port forwarded to localhost; the bridge keeps the host on CoreGui and ServerStorage
+  (`HangarHost`, for its playtest's server) and the code in a plugin setting, never in the place.
 - `build [project] -o FILE [--watch]`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel,
   `.rbxm` or `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s). A file error
   (any `Tree::errors`) fails it with nothing written, each listed as `path: message`, as `rojo

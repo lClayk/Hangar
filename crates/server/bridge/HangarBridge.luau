@@ -113,11 +113,23 @@ local BUILD = ""
 -- so a second Hangar can run beside the installed one).
 local DEFAULT_PORT_HANGAR = 34881
 local hangarPort = DEFAULT_PORT_HANGAR
--- localhost: Studio refuses HttpService requests to an IP address such as 127.0.0.1. Hangar listens
--- on [::1] as well as 127.0.0.1, since Studio tries localhost's IPv6 address first and would wait
--- 200 ms for IPv4 on each new connection.
+-- localhost: Studio refuses HttpService requests to a private IP address such as 127.0.0.1. Hangar
+-- listens on [::1] as well as 127.0.0.1, since Studio tries localhost's IPv6 address first and would
+-- wait 200 ms for IPv4 on each new connection. Another machine running hangar-sync serve --address
+-- goes by its name (devbox.local), with the pairing code serve printed, which Hangar needs from
+-- anywhere but its own machine. The code is a plugin setting, never written into the place.
+local hangarHost = "localhost"
+local hangarCode: string? = nil
 local function url(path: string): string
-	return `http://localhost:{hangarPort}/{path}`
+	return `http://{hangarHost}:{hangarPort}/{path}`
+end
+-- The headers of every request to Hangar.
+local function headers(): { [string]: string }
+	return { ["Content-Type"] = "application/json", ["Hangar-Code"] = hangarCode :: any }
+end
+-- Where the widget shows it connects: a port, or another machine's name and port.
+local function address(): string
+	return if hangarHost == "localhost" then `port {hangarPort}` else `{hangarHost}:{hangarPort}`
 end
 -- Ask Hangar to end this DataModel's held poll, so the next poll reports what just changed (set below,
 -- once the bridge has its id).
@@ -234,9 +246,24 @@ local TOKEN_ATTRIBUTE = "HangarToken"
 local ACTIVE_ATTRIBUTE = "HangarActive"
 -- On ServerStorage beside the token, and on CoreGui and ServerStorage while active: Hangar's port.
 local PORT_ATTRIBUTE = "HangarPort"
+-- Beside it, another machine's name (see hangarHost), for a playtest's server and a reloaded plugin.
+local HOST_ATTRIBUTE = "HangarHost"
+-- The plugin settings that remember the widget's host and pairing code between Studio sessions.
+local HOST_SETTING, CODE_SETTING = "HangarHost", "HangarCode"
 -- On ServerStorage beside the token in a place file Hangar built over the published place (a
 -- published lane): "published" (see Sync.collect).
 local BASE_ATTRIBUTE = "HangarBase"
+
+-- A host name from an attribute or setting, if it is one: letters, digits, dots and dashes.
+local function hostIn(value: any): string?
+	return if type(value) == "string" and string.match(value, "^[%w%.%-]+$") then value else nil
+end
+
+-- The pairing code the widget last connected with, if any.
+local function savedCode(): string?
+	local code = plugin:GetSetting(CODE_SETTING)
+	return if type(code) == "string" and string.match(code, "^%w+$") then code else nil
+end
 
 -- A port from an attribute, if it is one. A place file Hangar built holds it as text.
 local function portIn(instance: Instance): number?
@@ -856,7 +883,7 @@ local function post(path: string, body: any): (boolean, string?)
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url(path),
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
+		Headers = headers(),
 		Body = json,
 	})
 	if not ok then
@@ -2394,7 +2421,7 @@ local function sendChanges(changes: { any }): any?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url(`changes/{bridgeId}`),
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
+		Headers = headers(),
 		Body = json,
 	})
 	if not ok or not response.Success then
@@ -2474,6 +2501,35 @@ local function takePlaceIds(ids: any)
 	end
 end
 
+-- Whether the Output has said why a request to Hangar failed, which it says once a session.
+local warnedRefused = false
+-- Why the last request to Hangar failed, when Studio refused it rather than finding nothing on the
+-- port (bridge 24), or Hangar refused a Studio on another machine its pairing code: the widget
+-- shows it while it waits for an answer.
+local refusedWhy: string? = nil
+
+-- Note why a request to Hangar failed, or that it went through.
+local function noteRefusal(ok: boolean, response: any)
+	local problem = nil
+	if not ok then
+		local text = tostring(response)
+		-- While Hangar is not running the connection fails, as expected.
+		if not string.find(text, "ConnectFail", 1, true) and not string.find(text, "NetFail", 1, true) then
+			problem = `Studio refused the request: {text}`
+		end
+	elseif response.StatusCode == 403 then
+		local decoded, reply = pcall(HttpService.JSONDecode, HttpService, response.Body)
+		problem = if decoded and type(reply) == "table" and type(reply.error) == "string"
+			then reply.error
+			else "Hangar refused the request."
+	end
+	refusedWhy = problem
+	if problem and not warnedRefused then
+		warnedRefused = true
+		warn(`Hangar Sync could not reach Hangar: {problem}`)
+	end
+end
+
 local function poll(context: string, mine: number)
 	polling = true
 	local edit = context == "edit"
@@ -2543,7 +2599,7 @@ local function poll(context: string, mine: number)
 		local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 			Url = url(`bridge/{bridgeId}`),
 			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
+			Headers = headers(),
 			Body = json,
 		})
 		out = false
@@ -2552,6 +2608,7 @@ local function poll(context: string, mine: number)
 			break -- disconnected while the poll was held
 		end
 		local delivered = ok and response.Success
+		noteRefusal(ok, response)
 		if ok and response.Success then
 			local decoded, value = pcall(HttpService.JSONDecode, HttpService, response.Body)
 			body = if decoded and type(value) == "table" then value else nil
@@ -2713,7 +2770,7 @@ local function postOutput(context: string, lines: { any })
 		pcall(HttpService.RequestAsync, HttpService, {
 			Url = url("output"),
 			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json" },
+			Headers = headers(),
 			Body = json,
 		})
 	end
@@ -2965,34 +3022,17 @@ end
 -- Whether this place file was built over the published place, taken out with the token at load.
 local overPublished = false
 
--- Whether the Output has said why a request to Hangar failed, which it says once a session.
-local warnedRefused = false
--- Why the last request to Hangar failed, when Studio refused it rather than finding nothing on the
--- port (bridge 24): the widget shows it while it waits for an answer.
-local refusedWhy: string? = nil
 
 -- POST `body` to Hangar's `path` and answer its JSON reply, or nil when there is none.
 local function ask(path: string, body: any): { [string]: any }?
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 		Url = url(path),
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json" },
+		Headers = headers(),
 		Body = HttpService:JSONEncode(body),
 	})
-	-- While Hangar is not running the connection fails, as expected. Anything else (Studio refusing
-	-- the request) would leave the bridge asking in silence.
-	if not ok then
-		local problem = tostring(response)
-		if not string.find(problem, "ConnectFail", 1, true) and not string.find(problem, "NetFail", 1, true) then
-			refusedWhy = problem
-			if not warnedRefused then
-				warnedRefused = true
-				warn(`Hangar Sync could not reach Hangar: {problem}`)
-			end
-		end
-	else
-		refusedWhy = nil
-	end
+	-- A refusal would otherwise leave the bridge asking in silence.
+	noteRefusal(ok, response)
 	if not ok or not response.Success then
 		return nil
 	end
@@ -3112,6 +3152,8 @@ if not RunService:IsEdit() then
 	if RunService:IsServer() then
 		-- A place saved by an older bridge may still carry ACTIVE_ATTRIBUTE; the host decides.
 		hangarPort = portIn(storage) or DEFAULT_PORT_HANGAR
+		hangarHost = hostIn(storage:GetAttribute(HOST_ATTRIBUTE)) or "localhost"
+		hangarCode = savedCode()
 		task.spawn(function()
 			local reply = ask("serves", { placeId = game.PlaceId, context = "server" })
 			if reply and reply.serves == true and loaded then
@@ -3148,6 +3190,9 @@ end
 if storage:GetAttribute(PORT_ATTRIBUTE) ~= nil then
 	setMarker(PORT_ATTRIBUTE, nil)
 end
+if storage:GetAttribute(HOST_ATTRIBUTE) ~= nil then
+	setMarker(HOST_ATTRIBUTE, nil)
+end
 -- After an undo, a redo, or a cancelled recording (a failed patch or tool change), which also takes
 -- back unrecorded writes since the last undo step. For the plugin's whole life, unlike
 -- `connections`, which Disconnect drops: removals stay held too.
@@ -3181,6 +3226,9 @@ hangarPort = if remembered
 	then portIn(coreGui) or DEFAULT_PORT_HANGAR
 	elseif token and stamped then stamped
 	else DEFAULT_PORT_HANGAR
+if remembered then
+	hangarHost, hangarCode = hostIn(coreGui:GetAttribute(HOST_ATTRIBUTE)) or "localhost", savedCode()
+end
 -- The port the widget connects to, remembered between Studio sessions.
 local PORT_SETTING = "HangarPort"
 local function validPort(value: any): boolean
@@ -3260,8 +3308,8 @@ local function view(): Widget.View
 			return {
 				tone = "error",
 				title = lastProject or lastHost or "Connecting",
-				state = `Studio refused the request, retrying: {firstLine(refusedWhy, 140)}`,
-				detail = `port {hangarPort}`,
+				state = `{firstLine(refusedWhy, 160)} Retrying.`,
+				detail = address(),
 				controls = "stop",
 			}
 		end
@@ -3270,7 +3318,7 @@ local function view(): Widget.View
 				tone = "busy",
 				title = lastProject or lastHost,
 				state = `{lastHost} stopped answering. Retrying.`,
-				detail = `port {hangarPort}`,
+				detail = address(),
 				controls = "stop",
 			}
 		end
@@ -3278,7 +3326,7 @@ local function view(): Widget.View
 			tone = "busy",
 			title = "Connecting",
 			state = "Waiting for Hangar or hangar-sync.",
-			detail = `port {hangarPort}`,
+			detail = address(),
 			controls = "stop",
 			stop = "Cancel",
 		}
@@ -3290,8 +3338,8 @@ local function view(): Widget.View
 	local pending = if type(answer.pending) == "table" then answer.pending else nil
 	local title = project or host
 	local detail = if revision and revision > 0
-		then `{host} · port {hangarPort} · revision {revision}`
-		else `{host} · port {hangarPort}`
+		then `{host} · {address()} · revision {revision}`
+		else `{host} · {address()}`
 	if pending then
 		return {
 			tone = "busy",
@@ -3348,16 +3396,28 @@ local choose: (keep: "files" | "studio") -> ()
 local refresh: () -> ()
 
 local widget = Widget.new(plugin, {
+	-- A port; or another machine's name and port, then the pairing code hangar-sync serve
+	-- --address printed (devbox.local:34872 CODE).
 	connect = function(text: string)
-		local port = tonumber(text)
+		local at, code = string.match(text, "^%s*(%S+)%s*(%w*)%s*$")
+		local host, portText = string.match(at or "", "^([%w%.%-]+):(%d+)$")
+		host = if host then string.lower(host) else "localhost"
+		local port = tonumber(portText or at)
 		if not port or port % 1 ~= 0 or port < 1 or port > 65535 then
-			portProblem = "The port is a whole number from 1 to 65535."
+			portProblem = "Type the port, or a machine's name and port with its code: devbox.local:34872 CODE."
+			refresh()
+			return
+		elseif string.match(host, "^[%d%.]+$") then
+			portProblem = "Studio refuses IP addresses: use the machine's name, such as devbox.local."
 			refresh()
 			return
 		end
 		portProblem = nil
+		local given = if code ~= "" then string.upper(code) else nil
 		plugin:SetSetting(PORT_SETTING, port)
-		hangarPort = port
+		plugin:SetSetting(HOST_SETTING, if host ~= "localhost" then host else nil)
+		plugin:SetSetting(CODE_SETTING, given)
+		hangarPort, hangarHost, hangarCode = port, host, given
 		activate()
 	end,
 	choose = function(keep)
@@ -3393,6 +3453,9 @@ activate = function()
 	local custom = if hangarPort ~= DEFAULT_PORT_HANGAR then hangarPort else nil
 	coreGui:SetAttribute(PORT_ATTRIBUTE, custom)
 	setMarker(PORT_ATTRIBUTE, custom)
+	local remote = if hangarHost ~= "localhost" then hangarHost else nil
+	coreGui:SetAttribute(HOST_ATTRIBUTE, remote)
+	setMarker(HOST_ATTRIBUTE, remote)
 	startEdit()
 	refresh()
 end
@@ -3416,6 +3479,8 @@ disconnect = function()
 	coreGui:SetAttribute(ACTIVE_ATTRIBUTE, nil)
 	coreGui:SetAttribute(PORT_ATTRIBUTE, nil)
 	setMarker(PORT_ATTRIBUTE, nil)
+	coreGui:SetAttribute(HOST_ATTRIBUTE, nil)
+	setMarker(HOST_ATTRIBUTE, nil)
 	task.spawn(ask, `disconnect/{bridgeId}`, {})
 	refresh()
 end
@@ -3475,7 +3540,10 @@ if remembered or (token and confirmed(token)) then
 	activate()
 else
 	hangarPort = if token and stamped then stamped else savedPort()
+	if not (token and stamped) then
+		hangarHost, hangarCode = hostIn(plugin:GetSetting(HOST_SETTING)) or "localhost", savedCode()
+	end
 	task.spawn(probe)
 end
-widget.setPort(hangarPort)
+widget.setPort(if hangarHost == "localhost" then tostring(hangarPort) else `{hangarHost}:{hangarPort} {hangarCode or ""}`)
 refresh()
