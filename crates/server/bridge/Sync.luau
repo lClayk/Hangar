@@ -86,6 +86,8 @@ local extras: { [string]: Instance } = {}
 -- First property that differed, or "@" when only attributes or tags differed.
 -- Keep Studio sends the copy and only reports a service property if one really differed.
 local statesDiffer: { [string]: string } = {}
+-- Every own property of a service that differed, by id: Keep Studio sends their values.
+local servicesDiffer: { [string]: { [string]: boolean } } = {}
 -- A service's own properties and attributes ("@" and its name), by name (see stateOf).
 type ServiceState = { [string]: any }
 -- What this Studio opened Hangar's build with (bridge 21, Sync.studioOnly), taken once per place by
@@ -552,12 +554,13 @@ end
 -- What changed of an instance. `props` names its properties by name, attributes as "@" and the
 -- name, tags as "#" and the tag, and "*" for properties not known by name (see Sync.resolve), so a
 -- refusal is kept for exactly what changed (see noteWrites). `refs` names the reference properties
--- (bridge 20), `service` says a service's own properties changed, which Studio cannot copy.
+-- (bridge 20), `service` a service's own properties that changed, which Studio cannot copy, so
+-- they go as values (bridge 25, see serviceValues).
 type Dirty = {
 	name: boolean?,
 	source: boolean?,
 	props: { [string]: boolean }?,
-	service: boolean?,
+	service: { [string]: boolean }?,
 	refs: { [string]: boolean }?,
 }
 
@@ -617,7 +620,7 @@ local function schedule()
 	end
 end
 
-local function mark(instance: Instance, what: "name" | "source" | "service")
+local function mark(instance: Instance, what: "name" | "source")
 	if applying > 0 or not watching then
 		return
 	end
@@ -631,21 +634,17 @@ local function mark(instance: Instance, what: "name" | "source" | "service")
 	schedule()
 end
 
--- A property, attribute or tag changed (`set` "props", `key` as Dirty names it), or a reference
--- property ("refs"), which a copy of the instance alone cannot carry: Hangar is told its name, so
--- the user hears it was not written.
-local function markKey(instance: Instance, set: "props" | "refs", key: string)
+-- A property, attribute or tag changed (`set` "props", `key` as Dirty names it), a service's own
+-- property ("service"), or a reference property ("refs"), which a copy of the instance alone
+-- cannot carry: Hangar is told its name, so the user hears it was not written.
+local function markKey(instance: Instance, set: "props" | "service" | "refs", key: string)
 	if applying > 0 or not watching then
 		return
 	end
 	local entry: Dirty = dirty[instance] or {}
-	local keys: { [string]: boolean } = (if set == "props" then entry.props else entry.refs) or {}
-	keys[key] = true
-	if set == "props" then
-		entry.props = keys
-	else
-		entry.refs = keys
-	end
+	local keys: { [string]: boolean } = (entry :: any)[set] or {}
+	keys[key] = true;
+	(entry :: any)[set] = keys
 	dirty[instance] = entry
 	edits += 1
 	schedule()
@@ -866,8 +865,8 @@ watchOne = function(instance: Instance)
 				elseif refs[property] then
 					markKey(instance, "refs", property)
 				elseif tracked[property] and instance.Parent == game then
-					-- Studio cannot copy a service: its own properties are only named as not written.
-					mark(instance, "service")
+					-- Studio cannot copy a service: its own properties go as values (see serviceValues).
+					markKey(instance, "service", property)
 				elseif tracked[property] then
 					markKey(instance, "props", property)
 				end
@@ -992,18 +991,24 @@ local function same(a: any, b: any): boolean
 	return a == b or (typeof(a) == typeof(b) and tostring(a) == tostring(b))
 end
 
--- A service's own state as a save keeps it: each saved property a plugin can set but aliases,
--- references, world-space ones and VIEW_STATE, and each attribute but markers as "@" and its name.
--- Studio cannot copy a service, so closing compares this with the state at open (see
--- Sync.studioOnly) instead of watching: a handful of reads, and no connection at all.
+-- Whether a save keeps `property` of a service of `className` as its own state: saved, but not an
+-- alias, a reference, a world-space one or VIEW_STATE.
+local function ownState(className: string, property: string): boolean
+	local properties = propertiesOf(className)
+	local aliases = ALIASES[className] or {}
+	local world = string.sub(property, 1, 5) == "World"
+	local kept = properties.saved[property] and not aliases[property]
+	return kept == true and not (properties.refs[property] or VIEW_STATE[property] or world)
+end
+
+-- A service's own state as a save keeps it: each property of ownState a plugin can set or read,
+-- and each attribute but markers as "@" and its name. Studio cannot copy a service, so closing
+-- compares this with the state at open (see Sync.studioOnly) instead of watching: a handful of
+-- reads, and no connection at all.
 local function stateOf(service: Instance): ServiceState
 	local state: ServiceState = {}
-	local properties = propertiesOf(service.ClassName)
-	local aliases = ALIASES[service.ClassName] or {}
-	for property in properties.tracked do
-		local world = string.sub(property, 1, 5) == "World"
-		local kept = properties.saved[property] and not aliases[property]
-		if kept and not (properties.refs[property] or VIEW_STATE[property] or world) then
+	for property in propertiesOf(service.ClassName).tracked do
+		if ownState(service.ClassName, property) then
 			local ok, value = read(service, property)
 			if ok and value ~= nil then
 				state[property] = value
@@ -1028,6 +1033,85 @@ stateOfServices = function(containers: { string }): { [string]: ServiceState }
 		end
 	end
 	return states
+end
+
+-- `list` when every number in it is finite: JSON holds no NaN or infinity.
+local function finite(list: { number }): { number }?
+	for _, x in list do
+		if x ~= x or x == math.huge or x == -math.huge then
+			return nil
+		end
+	end
+	return list
+end
+
+-- A value as a project file writes it, in the forms fromJson reads from a patch's `properties`, so
+-- a service's own properties go back to Hangar as they come from it (bridge 25). nil for a type
+-- with no such form.
+local function toJson(value: any): any
+	local kind = typeof(value)
+	if kind == "boolean" or kind == "string" then
+		return value
+	elseif kind == "number" then
+		local one = finite({ value })
+		return if one then one[1] else nil
+	elseif kind == "EnumItem" then
+		return value.Name
+	elseif kind == "Color3" then
+		return finite({ value.R, value.G, value.B })
+	elseif kind == "Vector3" then
+		return finite({ value.X, value.Y, value.Z })
+	elseif kind == "Vector2" then
+		return finite({ value.X, value.Y })
+	elseif kind == "UDim" then
+		return finite({ value.Scale, value.Offset })
+	elseif kind == "UDim2" then
+		local x, y = finite({ value.X.Scale, value.X.Offset }), finite({ value.Y.Scale, value.Y.Offset })
+		return if x and y then { x, y } else nil
+	elseif kind == "NumberRange" then
+		return finite({ value.Min, value.Max })
+	elseif kind == "CFrame" then
+		return finite({ value:GetComponents() })
+	elseif kind == "Font" then
+		return { family = value.Family, weight = value.Weight.Name, style = value.Style.Name }
+	end
+	return nil
+end
+
+-- The values of a service's own properties `keys` names (see toJson), and the names of those it
+-- cannot send: one a plugin cannot set, or of a type with no JSON form. Hangar answers where those
+-- are set. Its name, aliases, references, world-space ones, VIEW_STATE and what a save does not
+-- keep are no edits of the service's own, so they go nowhere.
+local function serviceValues(service: Instance, keys: { [string]: boolean }): ({ [string]: any }, { string })
+	local values, unsent = {}, {}
+	local className = service.ClassName
+	local properties = propertiesOf(className)
+	for key in keys do
+		local known = properties.tracked[key] == true
+		local aside = key == "Name" or (ALIASES[className] or {})[key] or VIEW_STATE[key] or properties.refs[key]
+		if aside or (known and not ownState(className, key)) then
+			continue
+		end
+		local ok, value = read(service, key)
+		local json = if ok and known and not table.find(properties.fixed, key) then toJson(value) else nil
+		if json ~= nil then
+			values[key] = json
+		else
+			table.insert(unsent, key)
+		end
+	end
+	table.sort(unsent)
+	return values, unsent
+end
+
+-- A service's own properties a plugin can set, as values (see serviceValues): Import place writes
+-- those not at their default as two-way sync writes an edit of one (bridge 25).
+function Sync.ownProperties(service: Instance): { [string]: any }
+	local keys = {}
+	for property in propertiesOf(service.ClassName).tracked do
+		keys[property] = true
+	end
+	return (serviceValues(service, keys))
 end
 
 -- What Hangar wrote of an instance, keyed as Dirty's `props` are, with "Name", "Source" and
@@ -1664,9 +1748,23 @@ local function sendBatch(sender: (changes: { any }) -> any?, resolving: { [Insta
 				sent[#changes] = { instance = instance, keys = what.props, writes = { ["*"] = true }, state = state }
 			end
 			if what.service then
-				-- No copy: Hangar answers where the service's properties are set.
-				table.insert(changes, { kind = "properties", id = id })
-				sent[#changes] = { instance = instance, keys = {} }
+				-- Its own properties as values (bridge 25), since Studio cannot copy a service; one
+				-- without a value goes bare, and Hangar answers where it is set. Closing compares a
+				-- service's state, so neither is noted as unwritten (see keepUnwritten).
+				local values, unsent = serviceValues(instance, what.service)
+				if next(values) ~= nil then
+					local names: { [string]: boolean } = {}
+					for name in values do
+						names[name] = true
+					end
+					table.insert(changes, { kind = "properties", id = id, properties = values })
+					-- Named, so Keep Studio retries a write that failed (see Sync.resolve).
+					sent[#changes] = { instance = instance, keys = names }
+				end
+				if #unsent > 0 then
+					table.insert(changes, { kind = "properties", id = id })
+					sent[#changes] = { instance = instance, keys = {} }
+				end
 			end
 			if what.refs then
 				-- Each as the id it points at; one Luau cannot read is left out, not cleared.
@@ -2179,6 +2277,7 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	end
 	local foundExtras: { [string]: Instance } = {}
 	local statesFound: { [string]: string } = {}
+	local servicesFound: { [string]: { [string]: boolean } } = {}
 	local refsFound: { [string]: { [string]: boolean } } = {}
 	-- Matched nodes with references (bridge 21), compared once every id is matched.
 	local referrers: { { node: any, instance: Instance } } = {}
@@ -2354,8 +2453,14 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 							local hash = hashes[index]
 							if hash and state[index] and hash ~= state[index] and not (also and hash == also[key]) then
 								difference = difference or key
-								statesFound[node.id] = key
-								break
+								statesFound[node.id] = statesFound[node.id] or key
+								if hit.Parent ~= game then
+									break
+								elseif key ~= "@" then
+									local differ = servicesFound[node.id] or {}
+									differ[key] = true
+									servicesFound[node.id] = differ
+								end
 							end
 						end
 					end
@@ -2435,6 +2540,7 @@ function Sync.hydrate(roots: any, keySets: any): (Counts, Diverged)
 	-- connections: a big place is not unwatched and watched again whole on every hydrate.
 	dirty, relocated, added, refused = {}, {}, {}, {}
 	ids, idOf, owned, extras, statesDiffer, refsDiffer = {}, {}, ownedFound, foundExtras, statesFound, refsFound
+	servicesDiffer = servicesFound
 	for id, instance in found do
 		setId(id, instance)
 	end
@@ -2860,6 +2966,7 @@ function Sync.resolve(args: any): any
 				cleared[change.id] = refsDiffer[change.id]
 				update(change)
 				statesDiffer[change.id] = nil
+				servicesDiffer[change.id] = nil
 				refsDiffer[change.id] = nil
 			end
 			for _, addition in ipairs(if type(args.added) == "table" then args.added else {}) do
@@ -2914,8 +3021,14 @@ function Sync.resolve(args: any): any
 					keys["*"] = true
 					entry.props = keys
 				end
-				-- A service's own properties are named as not written, so the user hears it.
-				entry.service = (differs ~= nil and differs ~= "@" and instance.Parent == game) or entry.service
+				-- A service's own properties go as values (see serviceValues).
+				if servicesDiffer[id] then
+					local keys = entry.service or {}
+					for key in servicesDiffer[id] do
+						keys[key] = true
+					end
+					entry.service = keys
+				end
 				if refsDiffer[id] then
 					local refs = entry.refs or {}
 					for name in refsDiffer[id] do
@@ -2949,6 +3062,7 @@ function Sync.resolve(args: any): any
 		end
 		for _, id in ipairs(changed) do
 			statesDiffer[id] = nil
+			servicesDiffer[id] = nil
 			refsDiffer[id] = nil
 		end
 		for _, key in ipairs(extra) do

@@ -258,9 +258,14 @@ Bridge 5 adds:
   cannot carry: each target's id, none for nil, or `unsynced` for an instance outside sync. `holds`
   on `added` says the instance was a container of other instances (a Ctrl+G Model or Folder), so
   it may become a directory. `left` says a synced instance moved under a parent sync does not own;
-  its files stay and it comes back in `skipped`. A properties change without a model carries a
-  service's attributes and tags, on a stand-in Folder. One batch is in flight at a time; when a reply
-  is lost the next poll carries `"rematch": "why"` and Hangar hydrates that Studio again.
+  its files stay and it comes back in `skipped`. Studio cannot copy a service, so a service's
+  properties change carries its attributes and tags on a stand-in Folder as its `model`, and
+  (bridge 25) its own changed properties as `{ "kind": "properties", "id", "properties":
+  {"Gravity": 150} }`, values as a patch's `properties` holds them. A properties change with
+  neither names own properties Studio could not send (one a plugin cannot set, or with no JSON
+  form; every one from an older bridge), and Hangar answers where they are set. One batch is in
+  flight at a time; when a reply is lost the next poll carries `"rematch": "why"` and Hangar
+  hydrates that Studio again.
 
   The reply is `{ "revision": 8, "remap": [["old", "new"]], "adopted": [{ "change": 3, "ids":
   ["id", ...] }], "skipped": ["Workspace/Baseplate: it is declared in default.project.json; change
@@ -269,7 +274,7 @@ Bridge 5 adds:
   lists the changes (1-based) not written whole: refused, partly left out, or every change when a
   file failed. `studioOnly` lists the subset the project or file format cannot accept, including
   generated sources, references outside sync and additions under compiled output.
-  Keep Studio can finish with those edits and service properties still in Studio. A failed
+  Keep Studio can finish with those edits still in Studio. A failed
   write instead causes a fresh comparison. The bridge warns in Output, and in a lane keeps each
   such edit to a synced instance until the files write that instance (see Unsaved).
 
@@ -316,7 +321,9 @@ Who owns what, and so where an edit goes:
   deleted stays deleted. A project node with a `$path` keeps its properties
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
-  Rojo, and Hangar with it, reads one without it as a Folder's.
+  Rojo, and Hangar with it, reads one without it as a Folder's. A service's own properties go the
+  same way, as Argon writes them: its `$path` folder's `init.meta.json`, or (below) its node's
+  `$properties` when it has no `$path`. Bridge 25 sends them as values (see Bridge 25).
 - Project file: the properties, attributes and tags of a node without `$path`, in that node's
   `$properties`, `$attributes` (Rojo's reference attributes kept as the file has them; Argon's
   `Attributes` property folded in) and Argon's `$tags` where it has them, in the project file that
@@ -375,9 +382,8 @@ Who owns what, and so where an edit goes:
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. The first two hold until the project changes, so the log and the
   Studio hear each once per Studio session, but the agent call whose edit it was hears it every
-  time. A service's own properties are among them: Studio cannot copy a
-  service, so the reason names the `init.meta.json` to set them in (its attributes and tags are
-  written there). So is a reference to an instance outside sync, or to one that cannot take a
+  time. A service's own property Studio could not send (see Bridge 25) is among them, and the
+  reason names the `init.meta.json` to set it in. So is a reference to an instance outside sync, or to one that cannot take a
   `Rojo_Id` (declared in the project file without `$id`, or sharing its id with another). Terrain voxels and a
   LocalizationTable's entries are not written either; save them into a model file by hand.
 - Left to Studio, and heard like what the project declares: what the root project's syncback
@@ -550,8 +556,10 @@ would then reach a live game's data.
 `hangar_sync::import` writes a project in `folder`, which must be missing or empty: a
 `default.project.json` declaring each exported service (`$path: "src/<name>"` when it has
 children, Workspace with `$ignoreUnknownInstances`) and the children as files, by the writeback
-rules. Service properties and Terrain stay in Studio. Rules do not gate it: it reads a Studio and
-writes only inside the session's working directory, like build.
+rules. A service's own properties a plugin can set travel as its root's `properties` (bridge 25)
+and go as writeback writes Studio's edit of one: those not at their default, in its folder's
+`init.meta.json`, or its node's `$properties` without one. Terrain stays in Studio. Rules do not
+gate it: it reads a Studio and writes only inside the session's working directory, like build.
 
 ### Check
 
@@ -982,8 +990,9 @@ on a timer; a notice and that row say once it went in.
   services' own state at open: each property a
   service saves and a plugin can set, but aliases (Lighting's `ClockTime` counts as its
   `TimeOfDay`), references, world-space ones and `ShowDevelopmentGui` (View > UI toggles it), and
-  each attribute but markers. Studio cannot copy a service and two-way sync never writes its
-  properties, so close compares that state instead of watching it. Hangar's own writes to a service
+  each attribute but markers. Studio cannot copy a service, so close compares that state instead
+  of watching it, and an edit there counts once the files hold it (two-way sync writes one from
+  bridge 25). Hangar's own writes to a service
   from the files move that state along: each property the write set, and each one that changed with
   it (`TimeOfDay` as `ClockTime` is set); attributes it matches whole, or two-way sync wrote. So the
   rule is one: the Studio closes only when every edit made since it opened is written to a file,
@@ -1054,6 +1063,26 @@ on a timer; a notice and that row say once it went in.
   and any services it lists, and in a published lane `changed`, where a reply without `tracked`
   cannot tell (`Edited::Older`). The close reply says which checks it could not make. Idle close
   leaves a hidden lane kept open that way hidden, since only the update would help.
+
+## Bridge 25: a service's own properties
+
+Studio cannot copy a service, so before bridge 25 a Studio edit to a service's own property
+(`Lighting.Ambient`, `Workspace.Gravity`) was named as not written. Bridge 25 sends them as values,
+in the forms a patch's `properties` carries (`fromJson` read backwards, Sync.luau's `toJson`):
+
+- A live edit marks the property by name and sends its value (`Change::ServiceProperties`) when it
+  is the service's own state as close compares it (saved, not an alias, a reference, world-space
+  or `ShowDevelopmentGui`) and a plugin can set it. One a plugin cannot set, or with no JSON form,
+  goes in a properties change with no values, which Hangar answers with where to set it.
+- Keep Studio sends every own property a hydrate found apart, not only the first.
+- Import place's export carries each service's own properties as its root's `properties`.
+
+Hangar reads each value against the service's class as a project file's, keeps the ones that
+differ from the files (or the class default), and writes them as any property: the `$path`
+folder's `init.meta.json` with `"className"`, or the node's `$properties` through the CST edit,
+leaving out what the root project's syncback rules leave to Studio (`ignoreProperties`) and the
+keys a `$path` node's own `$properties` set. Nothing is gated: an older bridge's properties change
+still comes without values and is refused as before.
 
 ## Attach
 

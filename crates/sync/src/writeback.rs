@@ -54,6 +54,13 @@ pub enum Change {
         id: Id,
         model: Option<Vec<u8>>,
     },
+    /// A service's own properties Studio changed, as a project file writes them (bridge 25): Studio
+    /// cannot copy a service, so they come as the JSON a patch's `properties` carries, read against
+    /// the service's class. Its attributes and tags come apart, as `Properties` on a stand-in.
+    ServiceProperties {
+        id: Id,
+        properties: Map<String, Value>,
+    },
     /// A new subtree under `parent`, as an rbxm with one root. `holds` when synced instances moved
     /// into it (Ctrl+G) and move on their own once it has an id: it becomes a directory they can
     /// move into.
@@ -134,6 +141,15 @@ impl Change {
         Ok(match value.get("kind").and_then(Value::as_str) {
             Some("source") => Change::Source { id: text("id")?, source: text("source")? },
             Some("name") => Change::Name { id: text("id")?, name: text("name")? },
+            // Luau encodes an empty table as [], so an empty list is no properties.
+            Some("properties") if value.get("properties").is_some() => {
+                let properties = match value.get("properties") {
+                    Some(Value::Object(properties)) => properties.clone(),
+                    Some(Value::Array(empty)) if empty.is_empty() => Map::new(),
+                    _ => return Err("\"properties\" must be an object".into()),
+                };
+                Change::ServiceProperties { id: text("id")?, properties }
+            }
             Some("properties") => Change::Properties { id: text("id")?, model: model("model")? },
             Some("added") => Change::Added { parent: text("parent")?, model: needed("model")?, holds },
             Some("removed") => Change::Removed { id: text("id")? },
@@ -150,6 +166,7 @@ impl Change {
             Change::Source { id, .. }
             | Change::Name { id, .. }
             | Change::Properties { id, .. }
+            | Change::ServiceProperties { id, .. }
             | Change::Removed { id }
             | Change::Moved { id, .. }
             | Change::Refs { id, .. }
@@ -767,6 +784,7 @@ impl<'a> Plan<'a> {
             Change::Source { id, source } => self.source(id, source),
             Change::Name { id, name } => self.name(id, name),
             Change::Properties { id, model } => self.properties(id, model.as_deref()),
+            Change::ServiceProperties { id, properties } => self.service_properties(id, properties),
             Change::Added { parent, model, holds } => self.added(index, parent, model, *holds),
             Change::Removed { id } => self.removed(id),
             Change::Moved { id, parent, model } => self.moved(index, id, parent, model),
@@ -954,12 +972,14 @@ impl<'a> Plan<'a> {
 
     fn properties(&mut self, id: &str, model: Option<&[u8]>) -> Result<(), Refusal> {
         let (node, place) = self.locate(id)?;
-        // A service's own properties come without a copy: Studio cannot make one.
+        // A service's own properties without their values: a bridge older than 25, or values it
+        // cannot write as JSON.
         let Some(model) = model else {
             return Err(match &place {
                 Where::Project => self.declared(),
                 Where::Dir(dir) if value::is_service(&node.class) => Refusal::StudioOnly(format!(
-                    "Studio cannot copy a service's properties; set them in {}",
+                    "Studio did not send this service's properties (Hangar bridge 25 sends those it can); \
+                     set them in {}",
                     self.shown(&dir_meta(node, dir))
                 )),
                 _ => "Studio could not copy its properties".into(),
@@ -973,7 +993,50 @@ impl<'a> Plan<'a> {
             return Err(Refusal::Retry(format!("it is a {} in Studio but a {} in files", copy.class, node.class)));
         }
         let props = copy.properties.iter().map(|(k, v)| (k.as_str(), v));
-        let mut changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
+        let changes = changed(node, props.filter(|(k, _)| !stand_in || matches!(*k, "Attributes" | "Tags")));
+        self.write_properties(id, node, place, changes)
+    }
+
+    /// A service's own properties, as the bridge sends them (see `Change::ServiceProperties`): read
+    /// as a project file's, then written where its properties live, as an instance's are: its
+    /// `$path` folder's `init.meta.json`, or its node's `$properties` without one.
+    fn service_properties(&mut self, id: &str, properties: &Map<String, Value>) -> Result<(), Refusal> {
+        let (node, place) = self.locate(id)?;
+        if !value::is_service(&node.class) {
+            return Err(Refusal::Retry(format!(
+                "only a service's properties come as values; this is a {}",
+                node.class
+            )));
+        }
+        let at = self.tree.instance_path(id).unwrap_or_else(|| node.name.clone());
+        let mut values = Vec::new();
+        for (key, json) in properties {
+            match value::property(&node.class, key, json) {
+                Ok(value) => values.push((key.as_str(), value)),
+                Err(error) => self.refuse(at.clone(), Refusal::StudioOnly(error)),
+            }
+        }
+        let mut changes = changed(node, values.iter().map(|(key, value)| (*key, value)));
+        // One with no known default counts once Studio has it and the files do not.
+        for (key, value) in &values {
+            let unknown = default(&node.class, key).is_none() && !node.props.contains_key(*key);
+            if unknown && written(&node.class, key, false) && !changes.iter().any(|(k, _)| k == key) {
+                changes.push((key.to_string(), Some(value.clone())));
+            }
+        }
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        self.write_properties(id, node, place, changes)
+    }
+
+    /// Write `changes` of the instance `id` (`node`, its content at `place`), leaving out what the
+    /// project's syncback rules leave to Studio and what its project file sets itself.
+    fn write_properties(
+        &mut self,
+        id: &str,
+        node: &Node,
+        place: Where,
+        mut changes: Vec<(String, Option<Variant>)>,
+    ) -> Result<(), Refusal> {
         // Properties the project leaves to Studio are refused, the copy's others still written.
         let rules = &self.tree.syncback;
         let left: Vec<&str> =
@@ -1001,7 +1064,8 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         match place {
-            Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
+            // After any earlier change of the batch to it: a service's properties and its stand-in.
+            Where::Model { file, root } => self.model(&file, &root).props.entry(id.into()).or_default().extend(changes),
             Where::Project => self.project_node(id, node, changes)?,
             Where::File(path) if file_name(&path).ends_with(".txt") && changes.iter().all(|(k, _)| k == "Value") => {
                 let text = match changes.into_iter().next() {

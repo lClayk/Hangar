@@ -415,8 +415,9 @@ pub enum Edited {
     /// two-way sync did not write it.
     Unwritten(String, NotWritten),
     /// A service property or attribute that Studio changed, as "<service> (<property>)" or
-    /// "<service> (attribute <name>)": Studio cannot copy a service and two-way sync never writes
-    /// its properties, so only Hangar's write from the files covers it.
+    /// "<service> (attribute <name>)", that the files do not hold: closing compares a service's
+    /// state instead of tracking its edits (Studio cannot copy a service), so it counts as written
+    /// only once the files hold it, through two-way sync (bridge 25) or Hangar's write from them.
     Service(String),
 }
 
@@ -4011,7 +4012,8 @@ fn relative_to(folder: &Path, path: &Path) -> String {
 }
 
 /// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
-/// "children": "<base64 rbxm>"}]}`. Untrusted: it came over the bridge port.
+/// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
+/// Untrusted: it came over the bridge port.
 fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
     use base64::Engine as _;
     let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;
@@ -4034,7 +4036,9 @@ fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
                     .map_err(|e| format!("{}: the model is not base64: {e}", path.join("/")))?,
                 _ => Vec::new(),
             };
-            Ok(ImportRoot { path, class, children })
+            // Read against the service's class as a project file's, which refuses what does not fit.
+            let properties = root.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+            Ok(ImportRoot { path, class, children, properties })
         })
         .collect()
 }
