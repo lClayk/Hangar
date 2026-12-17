@@ -408,10 +408,10 @@ fn renames_and_moves_move_files_and_remap_ids() {
 fn declared_and_generated_instances_are_not_written() {
     let (dir, mut tree) = open_fixture("place");
     let project = text(dir.path(), "default.project.json");
-    let part = InstanceBuilder::new("Part").with_name("Baseplate").with_property("Anchored", false);
     let done = write_back(dir.path(), &mut tree, |t| {
         vec![
-            Change::Properties { id: id(t, "Workspace/Baseplate"), model: Some(model(part)) },
+            // Its name is the project file's key.
+            Change::Name { id: id(t, "Workspace/Baseplate"), name: "Floor".into() },
             // Workspace is the project's and Studio owns what is added there.
             added(id(t, "Workspace"), model(InstanceBuilder::new("Part").with_name("Wall"))),
             // Data.json makes a ModuleScript; its source is not a script file's.
@@ -432,6 +432,93 @@ fn declared_and_generated_instances_are_not_written() {
     let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
     assert_eq!(declared.instance, "Workspace/Baseplate");
     assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
+}
+
+#[test]
+fn a_project_node_without_path_takes_property_edits_in_place() {
+    let (dir, mut tree) = open_fixture("place");
+    let before = text(dir.path(), "default.project.json");
+    // Size changes, Material goes back to its default, Transparency is new.
+    let part = InstanceBuilder::new("Part")
+        .with_name("Baseplate")
+        .with_property("Size", Vector3::new(64.0, 2.0, 64.0))
+        .with_property("Anchored", true)
+        .with_property("Color", Color3::new(0.2, 0.4, 0.6))
+        .with_property("Material", Enum::from_u32(256))
+        .with_property("CFrame", CFrame::new(Vector3::new(0.0, -0.5, 0.0), Matrix3::identity()))
+        .with_property("Transparency", 0.5f32);
+    // Speed changes, Label goes, Mode is new; Enabled and Offset stay.
+    let config = InstanceBuilder::new("Configuration").with_name("Config").with_property(
+        "Attributes",
+        attributes(&[
+            ("Speed", Variant::Float64(20.0)),
+            ("Enabled", Variant::Bool(true)),
+            ("Offset", Variant::Vector3(Vector3::new(1.0, 2.0, 3.0))),
+            ("Mode", "hard".into()),
+        ]),
+    );
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Properties { id: id(t, "Workspace/Baseplate"), model: Some(model(part)) },
+            Change::Properties { id: id(t, "ReplicatedStorage/Config"), model: Some(model(config)) },
+        ]
+    });
+    assert!(done.skipped.is_empty() && done.declared.is_empty(), "{:?} {:?}", done.skipped, done.declared);
+    assert!(done.unwritten.is_empty() && done.patch.is_some());
+    // Only the changed values differ: the comment, the key order and the trailing commas stay.
+    let after = text(dir.path(), "default.project.json");
+    let expected = before
+        .replace(
+            r#"{ "Speed": 16, "Label": "fast", "Enabled": true, "Offset": { "Vector3": [1, 2, 3] } }"#,
+            "{\n          \"Speed\": 20,\n          \"Enabled\": true,\n          \"Offset\": { \"Vector3\": [1, 2, 3] },\n          \"Mode\": \"hard\"\n        }",
+        )
+        .replace("\"Size\": [64, 1, 64],", "\"Size\": [64, 2, 64],")
+        .replace("          \"Material\": \"Grass\",\n", "")
+        .replace(
+            "\"CFrame\": [0, -0.5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],\n",
+            "\"CFrame\": [0, -0.5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],\n          \"Transparency\": 0.5,\n",
+        );
+    assert_eq!(after, expected);
+    // The old file is in the journal.
+    let [entry] = &journal_entries(dir.path())[..] else { panic!("one journal entry") };
+    assert_eq!(std::fs::read_to_string(entry.join("default.project.json")).unwrap(), before);
+    // The files read back as Studio has them.
+    let dom = read(&open(dir.path()).build(Format::Rbxl).unwrap());
+    let baseplate = dom.descendants().find(|i| i.name == "Baseplate").unwrap();
+    assert_eq!(baseplate.properties.get(&"Size".into()), Some(&Variant::Vector3(Vector3::new(64.0, 2.0, 64.0))));
+    assert_eq!(baseplate.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.5)));
+    // Its name is still the project file's.
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Name { id: id(t, "Workspace/Baseplate"), name: "F".into() }]
+    });
+    assert_eq!(done.declared.len(), 1, "{:?}", done.declared);
+    assert_eq!(text(dir.path(), "default.project.json"), after);
+}
+
+#[test]
+fn a_nested_projects_node_is_edited_in_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"Pack": {"$path": "pack"}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), outer).unwrap();
+    std::fs::create_dir(dir.path().join("pack")).unwrap();
+    let inner = r#"{"name": "Pack", "tree": {"$className": "Folder",
+        "Settings": {"$className": "Configuration", "$attributes": {"Level": 1}}}}"#;
+    std::fs::write(dir.path().join("pack/default.project.json"), inner).unwrap();
+    let mut tree = open(dir.path());
+    let level = |level: f64| attributes(&[("Level", Variant::Float64(level))]);
+    let settings = InstanceBuilder::new("Configuration").with_name("Settings").with_property("Attributes", level(2.0));
+    let pack = InstanceBuilder::new("Folder").with_name("Pack").with_property("Attributes", level(3.0));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Properties { id: id(t, "ReplicatedStorage/Pack/Settings"), model: Some(model(settings)) },
+            // The mounted project's root is the outer node's, which has a `$path`.
+            Change::Properties { id: id(t, "ReplicatedStorage/Pack"), model: Some(model(pack)) },
+        ]
+    });
+    assert_eq!(done.unwritten, [1], "{:?}", done.declared);
+    assert_eq!(text(dir.path(), "default.project.json"), outer);
+    assert_eq!(json(dir.path(), "pack/default.project.json")["tree"]["Settings"]["$attributes"], json!({ "Level": 2 }));
 }
 
 #[test]

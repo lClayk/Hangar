@@ -17,7 +17,7 @@ rbx_reflection = "7"
 rbx_reflection_database = "3.0.2"
 base64 = "0.22"
 globset = "0.4"
-jsonc-parser = { version = "0.34", features = ["serde"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 markdown = "1"
 toml = "0.9"
 yaml-rust2 = "0.13"

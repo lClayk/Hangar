@@ -3,8 +3,9 @@
 //! data file or directory go to its `.meta.json` (`init.meta.json` for a directory); anything inside
 //! a `.model.json`, `.rbxm` or `.rbxmx` rewrites that file; a new instance under a directory becomes
 //! new files; removals delete or rewrite what owned the instance; renames and moves move files.
-//! References go as Rojo keeps them (see `Plan::refs`). Instances a project file declares, and
-//! roblox-ts output, are left alone and reported as not written.
+//! References go as Rojo keeps them (see `Plan::refs`). The properties of a project node without
+//! `$path` are edited in its project file in place (see `Plan::project_node`); what else a project
+//! file declares, and roblox-ts output, are left alone and reported as not written.
 //!
 //! Changes are planned against the tree as it is, then done in an order that keeps every planned
 //! path valid: file contents, additions, moves (before removals, so what moves out of a removed
@@ -19,6 +20,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::{Attributes, Color3, Ref, UniqueId, Variant, VariantType};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
@@ -481,7 +484,7 @@ enum Where {
     Dir(PathBuf),
     /// Inside a model file (or its root), which is rewritten whole.
     Model { file: PathBuf, root: Id },
-    /// Declared by a project file with no `$path`.
+    /// Declared by a project file with no `$path`: its properties live there.
     Project,
 }
 
@@ -967,10 +970,12 @@ impl<'a> Plan<'a> {
             self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
         }
         // A project override must not prevent the same copy's other properties reaching its $path.
-        if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
+        // A node without one keeps them all in the project file, which is edited (`project_node`).
+        let in_project = matches!(place, Where::Project);
+        if let Some((key, _)) = changes.iter().find(|(key, _)| !in_project && node.project_props.contains(key)) {
             let refusal = self.set_there(key);
             changes.retain(|(key, _)| !node.project_props.contains(key));
-            if changes.is_empty() || matches!(place, Where::Project) {
+            if changes.is_empty() {
                 return Err(refusal);
             }
             self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
@@ -980,7 +985,7 @@ impl<'a> Plan<'a> {
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
-            Where::Project => return Err(self.declared()),
+            Where::Project => self.project_node(id, node, changes)?,
             Where::File(path) if file_name(&path).ends_with(".txt") && changes.iter().all(|(k, _)| k == "Value") => {
                 let text = match changes.into_iter().next() {
                     Some((_, Some(Variant::String(text)))) => text,
@@ -1049,15 +1054,121 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// A meta file's JSON as this batch leaves it so far: what an earlier change planned for it,
-    /// else the file's (empty when there is none).
-    fn read_meta(&self, path: &Path) -> Result<Map<String, Value>, String> {
+    /// Apply property changes to the project node that declares the instance `id` without `$path`:
+    /// its `$properties`, its `$attributes` (where Rojo's reference attributes stay as the file
+    /// has them) and Argon's `$tags` where it has them. The project file is edited in place, so
+    /// its other keys, their order, its comments and its layout stay; each value written goes on
+    /// one line. The root of a project another one mounts with `$path` is refused, as its node
+    /// there sets it.
+    fn project_node(&mut self, id: &str, node: &Node, changes: Vec<(String, Option<Variant>)>) -> Result<(), Refusal> {
+        let file = node.owner.clone().expect("located");
+        let keys = self.project_keys(id, &file).ok_or_else(|| self.declared())?;
+        let shown = self.shown(&file);
+        let bytes = self.planned_bytes(&file).ok_or_else(|| format!("{shown} no longer exists"))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8"))?;
+        let root = CstRootNode::parse(&text, &ParseOptions::default()).map_err(|e| format!("{shown}: {e}"))?;
+        let mut found = root.object_value().and_then(|project| project.object_value("tree"));
+        for key in &keys {
+            found = found.and_then(|object| object.object_value(key));
+        }
+        let object = found.ok_or_else(|| format!("{shown} no longer declares it"))?;
+        let at = self.tree.instance_path(id).unwrap_or_default();
+        for (key, value) in changes {
+            if key == "Attributes" {
+                let mut attributes = match &value {
+                    Some(Variant::Attributes(a)) => self.attributes_json(&at, a),
+                    _ => Map::new(),
+                };
+                // Argon keeps them as a property too; folded in and gone, as in a meta file.
+                let nested = object.object_value("$properties").and_then(|p| p.get("Attributes"));
+                let mut old = match cst_json(nested.clone()) {
+                    Some(Value::Object(old)) => old,
+                    _ => Map::new(),
+                };
+                if let Some(Value::Object(top)) = cst_json(object.get("$attributes")) {
+                    old.extend(top);
+                }
+                nested.into_iter().for_each(CstObjectProp::remove);
+                keep_references(Some(&Value::Object(old)), &mut attributes);
+                cst_entries(&object, "$attributes", &attributes);
+                continue;
+            }
+            if key == "Tags" && object.get("$tags").is_some() {
+                match value.as_ref().and_then(|v| json_value(&node.class, &key, v)) {
+                    Some(tags) => cst_set(&object, "$tags", &tags),
+                    None => object.get("$tags").into_iter().for_each(CstObjectProp::remove),
+                }
+                continue;
+            }
+            let json = match &value {
+                Some(v) => match json_value(&node.class, &key, v) {
+                    Some(json) => Some(json),
+                    None => {
+                        let why = format!("{key} cannot be written to {shown}");
+                        self.refuse(at.clone(), Refusal::Declared(why));
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let properties = match &json {
+                Some(_) => Some(cst_object(&object, "$properties")),
+                None => object.object_value("$properties"),
+            };
+            let Some(properties) = properties else { continue };
+            for other in properties.properties() {
+                let name = other.decoded_name().unwrap_or_default();
+                if (name == key && json.is_none()) || holds_as(&node.class, &name, &key) {
+                    other.remove();
+                }
+            }
+            if let Some(json) = &json {
+                cst_set(&properties, &key, json);
+            }
+        }
+        if let Some(properties) = object.get("$properties")
+            && properties.object_value().is_some_and(|p| p.properties().is_empty())
+        {
+            properties.remove();
+        }
+        self.replan(file.clone(), Op::Write { path: file, bytes: root.to_string().into_bytes() });
+        Ok(())
+    }
+
+    /// The keys from the `tree` of the project file `file` down to the node declaring the instance
+    /// `id`. None when that node is the root of a project another one mounts with `$path`.
+    fn project_keys(&self, id: &str, file: &Path) -> Option<Vec<String>> {
+        let tree = self.tree;
+        let mut keys = Vec::new();
+        let mut at = id;
+        loop {
+            let node = tree.node(at)?;
+            let parent = tree.parent_id(at);
+            // A project's root lists its project file among the files that describe it.
+            if node.paths.iter().any(|path| path == file) {
+                keys.reverse();
+                return (!keys.is_empty() || parent.is_none()).then_some(keys);
+            }
+            keys.push(node.name.clone());
+            at = parent?;
+        }
+    }
+
+    /// A text file's bytes as this batch leaves it so far: what an earlier change planned for it,
+    /// else the file's; None when there is none.
+    fn planned_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         let planned = self.phases[CONTENT].iter().rev().find_map(|op| match op {
             Op::Write { path: at, bytes } if at == path => Some(Some(bytes.clone())),
             Op::Delete { path: at } if at == path => Some(None),
             _ => None,
         });
-        let Some(bytes) = planned.unwrap_or_else(|| std::fs::read(path).ok()) else { return Ok(Map::new()) };
+        planned.unwrap_or_else(|| std::fs::read(path).ok())
+    }
+
+    /// A meta file's JSON as this batch leaves it so far (see `planned_bytes`), empty when there
+    /// is none.
+    fn read_meta(&self, path: &Path) -> Result<Map<String, Value>, String> {
+        let Some(bytes) = self.planned_bytes(path) else { return Ok(Map::new()) };
         let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", self.shown(path)))?;
         match parse_json(&text).map_err(|e| format!("{}: {e}", self.shown(path)))? {
             Value::Object(map) => Ok(map),
@@ -1072,6 +1183,11 @@ impl<'a> Plan<'a> {
             true => Op::Delete { path: path.clone() },
             false => Op::Write { path: path.clone(), bytes: pretty(&Value::Object(map)) },
         };
+        self.replan(path, op);
+    }
+
+    /// Plan `op` for `path` in place of what an earlier change of this batch planned for it.
+    fn replan(&mut self, path: PathBuf, op: Op) {
         let planned = self.phases[CONTENT].iter().position(|op| match op {
             Op::Write { path: at, .. } | Op::Delete { path: at } => *at == path,
             _ => false,
@@ -2575,6 +2691,76 @@ fn dom_json(dom: &WeakDom, r: Ref, root: bool, inside: &HashSet<Ref>) -> Option<
 }
 
 // ------------------------------------------------------------- files
+
+// A project file is edited in place (see `Plan::project_node`) through jsonc-parser's CST, which
+// keeps what Hangar does not change byte for byte. Values go in as Hangar writes them inline.
+
+/// A property's value in a project file as JSON; None when it is missing or does not parse.
+fn cst_json(prop: Option<CstObjectProp>) -> Option<Value> {
+    parse_json(&prop?.value()?.to_string()).ok()
+}
+
+/// Whether two JSON values are the same, numbers by value (`1` and `1.0` alike).
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Set `key` of `object` to `value`, written on one line, appended when the object lacks it. A
+/// value already the same stays as it is written.
+fn cst_set(object: &CstObject, key: &str, value: &Value) {
+    let prop = match object.get(key) {
+        Some(prop) if cst_json(Some(prop.clone())).is_some_and(|old| same_json(&old, value)) => return,
+        Some(prop) => {
+            prop.set_value(CstInputValue::String(String::new()));
+            prop
+        }
+        None => object.append(key, CstInputValue::String(String::new())),
+    };
+    // The placeholder string's raw text is the value, as `inline` writes it.
+    if let Some(text) = prop.value().and_then(|value| value.as_string_lit()) {
+        text.set_raw_value(inline(value));
+    }
+}
+
+/// The object `key` of a project node `object` holds, made after the node's `$` keys, before its
+/// children, when it has none (or holds something else).
+fn cst_object(object: &CstObject, key: &str) -> CstObject {
+    if let Some(found) = object.object_value(key) {
+        return found;
+    }
+    if let Some(prop) = object.get(key) {
+        prop.remove();
+    }
+    let props = object.properties();
+    let index = props.iter().take_while(|p| p.decoded_name().is_some_and(|n| n.starts_with('$'))).count();
+    object.insert(index, key, CstInputValue::Object(Vec::new()));
+    object.object_value(key).expect("just inserted")
+}
+
+/// Make the object `key` of a project node hold `entries`: keys it lacks go, the rest are set
+/// (see `cst_set`). Without entries the key goes.
+fn cst_entries(object: &CstObject, key: &str, entries: &Map<String, Value>) {
+    if entries.is_empty() {
+        object.get(key).into_iter().for_each(CstObjectProp::remove);
+        return;
+    }
+    let target = cst_object(object, key);
+    for prop in target.properties() {
+        if !prop.decoded_name().is_some_and(|name| entries.contains_key(&name)) {
+            prop.remove();
+        }
+    }
+    for (name, value) in entries {
+        cst_set(&target, name, value);
+    }
+}
 
 /// Columns a nested value may fill on one line before it is broken up.
 const WIDTH: usize = 100;

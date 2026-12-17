@@ -307,6 +307,13 @@ Who owns what, and so where an edit goes:
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
+- Project file: the properties, attributes and tags of a node without `$path`, in that node's
+  `$properties`, `$attributes` (Rojo's reference attributes kept as the file has them; Argon's
+  `Attributes` property folded in) and Argon's `$tags` where it has them, in the project file that
+  declares it (a nested project's own file). The file is edited in place, through jsonc-parser's
+  CST: its other keys, their order, its comments and its layout stay. Each value written goes on
+  one line, a property back at its default loses its key, and an emptied `$properties` or
+  `$attributes` goes. Under Rojo's rules and Argon's alike.
 - `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
   keeping keys Hangar does not read; a binary model is rewritten as it was, with only Studio's
   edit changed (refs between its instances kept, no pivots added). A model file is rewritten only
@@ -337,8 +344,9 @@ Who owns what, and so where an edit goes:
   `id` or a `Rojo_Id` attribute). A target without one gets a new `Rojo_Id` in its files, made as
   Rojo's syncback makes one; a reference set to nil loses its attribute. Studio's copies never hold
   these attributes, so writeback keeps them as the files have them and a hydrate leaves them out.
-- Not written, and listed with why: anything declared in the project file (names, and properties of
-  nodes without `$path`), roblox-ts output (the `outDir` of the tsconfig.json beside the project
+- Not written, and listed with why: what else the project file declares (names, removals, moves,
+  additions under a node without `$path`, the keys a node with `$path` sets itself, and the root of
+  a project another node mounts with `$path`, which that node names), roblox-ts output (the `outDir` of the tsconfig.json beside the project
   file, when its package.json names roblox-ts or `@rbxts/` packages: rbxtsc overwrites it, so the
   reason points at the .ts sources, and Studio tools give its instances no `file`), anything under
   `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
