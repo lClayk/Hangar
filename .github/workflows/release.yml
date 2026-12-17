@@ -1,8 +1,12 @@
 name: Release ZIP
 
-# Builds and tests the downloads, Windows and macOS. It publishes nothing: run it on main, then
-# attach its files to the release by hand, with one SHA256SUMS.txt holding both zips' lines. Pull
-# requests run it only when they change how the downloads are made.
+# Builds and tests the downloads: the app for Windows and macOS, and hangar-sync alone for Windows,
+# macOS and Linux. It publishes nothing: run it on main, then attach its files to the release by
+# hand, with one SHA256SUMS.txt holding every zip's line. Pull requests run it only when they change
+# how the downloads are made.
+#
+# hangar-sync's zips are named as Rojo names its own (tool, version, OS, arch) and hold only the
+# executable, at their root, so Rokit and CI scripts can pick the one for their system.
 #
 # This is also macOS's only check. check.yml runs on every pull request, but macOS runners bill ten
 # times Windows' rate on a private repository, so macOS is checked here: when packaging changes, or
@@ -50,6 +54,13 @@ jobs:
         run: ./package.ps1
       - name: Test the packaged executables
         run: python tests/check_bundle.py dist
+      - name: Zip hangar-sync alone
+        run: |
+          $version = (target/release/hangar-sync.exe --version) -replace '^hangar-sync ', ''
+          $zip = "dist/hangar-sync-$version-windows-x86_64.zip"
+          Compress-Archive -Path target/release/hangar-sync.exe -DestinationPath $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          Add-Content -Encoding ascii dist/SHA256SUMS.txt "$hash  $(Split-Path -Leaf $zip)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-x64
@@ -83,9 +94,45 @@ jobs:
         run: ./package-macos.sh
       - name: Test the packaged app
         run: python3 tests/check_bundle_macos.py dist
+      - name: Zip hangar-sync alone
+        run: |
+          version=$(target/aarch64-apple-darwin/release/hangar-sync --version)
+          version=${version#hangar-sync }
+          for arch in aarch64 x86_64; do
+            zip="hangar-sync-$version-macos-$arch.zip"
+            zip -j "dist/$zip" "target/$arch-apple-darwin/release/hangar-sync"
+            (cd dist && shasum -a 256 "$zip" >> SHA256SUMS.txt)
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  linux:
+    if: ${{ !inputs.macos_only }}
+    # Only hangar-sync runs on Linux. Built on the oldest Ubuntu runner, as Rojo builds, so it runs
+    # on any glibc since 2.35.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build hangar-sync
+        run: cargo build --release --locked -p hangar-sync-cli
+      - name: Zip hangar-sync
+        run: |
+          version=$(target/release/hangar-sync --version)
+          version=${version#hangar-sync }
+          zip="hangar-sync-$version-linux-x86_64.zip"
+          mkdir dist
+          zip -j "dist/$zip" target/release/hangar-sync
+          (cd dist && sha256sum "$zip" > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-x64
           path: |
             dist/*.zip
             dist/SHA256SUMS.txt

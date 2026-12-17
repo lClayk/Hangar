@@ -27,7 +27,8 @@ cargo test --workspace
 ## Releases
 
 - A release is tagged `vX.Y.Z` with `Hangar-X.Y.Z-windows-x64.zip`, `Hangar-X.Y.Z-macos.zip` (universal `Hangar.app`, signed ad hoc) and `SHA256SUMS.txt`.
-- `gh workflow run release.yml` on `main` builds, packages and checks both zips as artifacts. It publishes nothing. Join the two `SHA256SUMS.txt` files into one.
+- It also carries `hangar-sync` alone, for CI and Rojo users without the app: `hangar-sync-X.Y.Z-<os>-<arch>.zip` for `windows-x86_64`, `macos-aarch64`, `macos-x86_64` and `linux-x86_64`, each with the executable at its root, named as Rojo names its downloads. Rokit takes them on Linux and macOS (`rokit add lClayk/Hangar hangar-sync`). On Windows it picks the app's zip instead, since it prefers the asset whose name is closest to the repository's, so download the zip there.
+- `gh workflow run release.yml` on `main` builds, packages and checks every zip as artifacts. It publishes nothing. Join the three `SHA256SUMS.txt` files into one.
 - macOS is only built there, and only built and checked (macOS runners cost 10x; lint and tests run on Windows). `-f macos_only=true --ref <branch>` checks a branch on macOS alone.
 - Hangar checks for releases at start and every 6 hours unless Automatic update checks is off (Settings > About), and Beta updates also offers pre-releases. Updating swaps the exes in place on Windows (running ones are renamed aside) or replaces `Hangar.app`, then restarts the host.
 
