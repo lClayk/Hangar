@@ -3195,13 +3195,14 @@ fn kept_open(id: &TargetId, error: &str) -> String {
 
 /// Force-end a Studio Hangar opened, with the playtest Studios it started (a multiplayer playtest's
 /// server and clients), which would otherwise run on unseen. Answers when it had started, where that
-/// is known.
+/// is known. Every Studio shares one sign-in credential that Roblox replaces as Studio signs in and
+/// refreshes it, so this waits out a sign-in under way and ends them holding Studio's own locks on
+/// refreshing (see `procs::end_studios`): one ended mid change would sign every Studio out.
 fn kill_studio(pid: u32) -> std::io::Result<Option<SystemTime>> {
     let started = studio_process::started(pid);
-    for child in procs::children(pid).into_iter().filter(|child| procs::is_studio(*child)) {
-        let _ = procs::kill_process(child);
-    }
-    procs::kill_process(pid).map(|()| started)
+    studio_process::settle_sign_in(pid);
+    let children: Vec<u32> = procs::children(pid).into_iter().filter(|child| procs::is_studio(*child)).collect();
+    procs::end_studios(pid, &children).map(|()| started)
 }
 
 /// Note a crash at `now`; whether the server should start again, or has crashed too often lately.

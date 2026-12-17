@@ -80,6 +80,13 @@ impl Error {
     pub fn moderated(&self) -> bool {
         matches!(self, Error::Unauthorized(message) | Error::Forbidden(message) if message.contains("User is moderated"))
     }
+
+    /// Whether Roblox may have done what was asked although the call failed: the request may have
+    /// reached it before the connection dropped, it failed on Roblox's side, or the wait for it ran
+    /// out. A POST that failed so is never retried, since it may have run.
+    pub fn maybe_done(&self) -> bool {
+        matches!(self, Error::Network(_) | Error::TimedOut | Error::Http { status: 500.., .. })
+    }
 }
 
 impl std::error::Error for Error {}
