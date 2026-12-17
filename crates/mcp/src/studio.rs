@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_control::{
-    FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, ReadOutput, Render, Rendered, RunLuau,
-    StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video, VideoSound,
+    FilesSynced, HostKind, Level, LuauContext, LuauResult, OutputLine, Playtest, RECORD_SECS, ReadOutput, Record,
+    Render, Rendered, RunLuau, StudioCall, StudioReply, StudioTool, StudioWrite, SyncCall, SyncReply, Video,
+    VideoSound,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -261,33 +262,37 @@ fn frame(text: &str) -> String {
 }
 
 /// Studio's Output since the session last read it (or all Hangar keeps, with `all`), at most
-/// `limit` lines, the newest, only those at least as severe as `level` when given, and those
-/// other plugins printed only with `plugins`.
+/// `limit` lines, the newest, only those at least as severe as `level` and holding `contains` when
+/// given, and those other plugins printed only with `plugins`. A read with `contains` is a search:
+/// the session's next read still starts where it would have.
 pub fn read_output(
     session: &Session,
     all: bool,
     limit: Option<u32>,
     level: Option<Level>,
+    contains: Option<String>,
     plugins: bool,
 ) -> Result<String, String> {
     let after = if all { None } else { Some(session.output_seen()) };
-    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES), level)?;
-    if let Some(last) = lines.last() {
+    let search = contains.is_some();
+    let (lines, cut) = newest(session, after, limit.unwrap_or(OUTPUT_LINES), level, contains)?;
+    if let Some(last) = lines.last().filter(|_| !search) {
         session.saw_output(last.seq);
     }
     Ok(output(&lines, cut, plugins))
 }
 
-/// The newest `limit` Output lines after `after` (at least as severe as `level`), and whether older
-/// ones were left out: one more is asked for, to tell.
+/// The newest `limit` Output lines after `after` (at least as severe as `level`, holding
+/// `contains`), and whether older ones were left out: one more is asked for, to tell.
 fn newest(
     session: &Session,
     after: Option<u64>,
     limit: u32,
     level: Option<Level>,
+    contains: Option<String>,
 ) -> Result<(Vec<OutputLine>, bool), String> {
-    let mut lines =
-        session.call(&ReadOutput { after, limit: Some(limit.saturating_add(1)), level, oldest: false })?.lines;
+    let read = ReadOutput { after, limit: Some(limit.saturating_add(1)), level, contains, ..ReadOutput::default() };
+    let mut lines = session.call(&read)?.lines;
     let cut = lines.len() > limit as usize;
     if cut {
         lines = lines.split_off(lines.len() - limit as usize);
@@ -587,7 +592,7 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     if let Some(test_args) = &args.args {
         call(session, StudioTool::Test, json!({ "args": test_args }), LuauContext::Edit)?;
     }
-    let before = session.call(&ReadOutput { after: None, limit: Some(1), level: None, oldest: false })?.lines;
+    let before = session.call(&ReadOutput { limit: Some(1), ..ReadOutput::default() })?.lines;
     let mark = before.last().map_or(0, |line| line.seq).max(session.output_seen());
     let (names, loaded) = start(session, players).inspect_err(|_| {
         // One that got going after all ends too.
@@ -649,7 +654,7 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     if !matches!(end, Ended::Failed(_)) {
         returned(session, &mut out);
     }
-    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES, None)?;
+    let (lines, cut) = newest(session, Some(mark), OUTPUT_LINES, None, None)?;
     if let Some(last) = lines.last() {
         session.saw_output(last.seq);
     }
@@ -657,8 +662,13 @@ fn playtest_run(session: &Session, args: &PlaytestArgs) -> Result<String, String
     // out of the newest lines, so those come first.
     if cut {
         let shown = lines.first().map_or(u64::MAX, |line| line.seq);
-        let read =
-            ReadOutput { after: Some(mark), limit: Some(FIRST_PROBLEMS), level: Some(Level::Warning), oldest: true };
+        let read = ReadOutput {
+            after: Some(mark),
+            limit: Some(FIRST_PROBLEMS),
+            level: Some(Level::Warning),
+            oldest: true,
+            ..ReadOutput::default()
+        };
         let first = session.call(&read)?.lines.into_iter().filter(|line| line.seq < shown && !line.plugin);
         let first: Vec<OutputLine> = first.collect();
         if !first.is_empty() {
@@ -1692,10 +1702,25 @@ pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
     // The width as the bridge reads it. With devices each image takes its device's shape instead,
     // and a storyboard's frames (a video's too) share it.
     let asked = call.width.unwrap_or(RENDER_WIDTH).clamp(16, MAX_RENDER_WIDTH);
-    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.video;
+    let still = call.devices.as_ref().is_none_or(Vec::is_empty) && call.seconds.is_none() && !call.records();
     let asked = still.then_some(asked);
     let rendered = session.call(&call).map_err(|error| hint(session, error))?;
-    let text = rendered_text(&rendered, asked);
+    let mut text = rendered_text(&rendered, asked);
+    let full = rendered
+        .video
+        .as_ref()
+        .is_some_and(|video| video.millis + 1000 / video.fps.max(1) >= RECORD_SECS as u32 * 1000);
+    let said = match call.record {
+        Some(Record::Start) => Some(format!(
+            "Recording Studio's viewport. Do what it should show, then render with record stop for the MP4; it \
+             stops by itself after {RECORD_SECS} s."
+        )),
+        Some(Record::Stop) if full => Some(format!("It reached {RECORD_SECS} s and stopped by itself.")),
+        _ => None,
+    };
+    if let Some(said) = said {
+        text = [text, said].join("\n").trim().to_string();
+    }
     Ok(Reply { text, images: rendered.images.into_iter().map(|image| image.path).collect() })
 }
 

@@ -1,13 +1,15 @@
 //! Video of a Studio window, for `render` with video (Windows only). Windows Graphics Capture takes
 //! the window's frames and video_sound what that Studio plays, and Media Foundation's H.264 and AAC
-//! encoders write them to an MP4; all come with Windows 10, so Hangar ships no encoder. Nothing runs
-//! between calls: a recording starts and ends within the call that asks for it, on a thread of its own.
+//! encoders write them to an MP4; all come with Windows 10, so Hangar ships no encoder. A recording
+//! runs on a thread of its own, within the call that asks for it, or from a call that starts it to
+//! one that stops it, at most RECORD_SECS (see `Render::record`).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use hangar_control::{Render, Rendered, Video, VideoSound};
+use hangar_control::{RECORD_SECS, Record, Render, Rendered, Video, VideoSound};
 use hangar_server::render::{Frame, columns, tile};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -107,40 +109,93 @@ struct Recording {
     sound: VideoSound,
 }
 
-/// How long a `render` with video records, in seconds.
+/// A recording's controls, shared with the calls that start and stop it: `stop` ends it, and
+/// `wait_begun` waits until it has its first frame, or has failed first.
+#[derive(Default)]
+pub struct Control {
+    stop: AtomicBool,
+    /// Some(true) once it has its first frame, Some(false) when it ended before.
+    begun: (Mutex<Option<bool>>, Condvar),
+}
+
+impl Control {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn begin(&self, recording: bool) {
+        let mut begun = self.begun.0.lock().unwrap_or_else(|p| p.into_inner());
+        if begun.is_none() {
+            *begun = Some(recording);
+        }
+        self.begun.1.notify_all();
+    }
+
+    /// Wait at most `longest` for the recording to have its first frame (true) or to fail first.
+    pub fn wait_begun(&self, longest: Duration) -> bool {
+        let begun = self.begun.0.lock().unwrap_or_else(|p| p.into_inner());
+        let waited = self.begun.1.wait_timeout_while(begun, longest, |begun| begun.is_none());
+        let (begun, _) = waited.unwrap_or_else(|p| p.into_inner());
+        *begun == Some(true)
+    }
+}
+
+/// How long a `render` with video records, in seconds: one started to run until stopped, at most.
 fn seconds(call: &Render) -> f64 {
-    call.seconds.unwrap_or(SECONDS).clamp(0.5, MAX_SECONDS)
+    match call.record {
+        Some(_) => RECORD_SECS as f64,
+        None => call.seconds.unwrap_or(SECONDS).clamp(0.5, MAX_SECONDS),
+    }
 }
 
 /// The longest `render` may take to record what `call` asks: its length, and starting it.
 pub fn longest(call: &Render) -> Duration {
-    Duration::from_secs_f64(seconds(call)) + 2 * FIRST_FRAME
+    Duration::from_secs_f64(seconds(call)) + starting()
+}
+
+/// The longest a recording takes to start: making its encoder, then Studio's first frame.
+pub fn starting() -> Duration {
+    2 * FIRST_FRAME
 }
 
 /// `render` with video (see `Render::video`): a Studio recorded to an MP4 in the data folder's
 /// videos, cropped to a viewport `view` in size where that finds it, with a storyboard of its frames
-/// in renders.
-pub fn render(studio: Source, view: Option<(u32, u32)>, call: &Render, data_dir: &Path) -> Result<Rendered, String> {
+/// in renders. It records as long as the call asks, or with `Record::Start` until `control` stops it.
+pub fn render(
+    studio: Source,
+    view: Option<(u32, u32)>,
+    call: &Render,
+    data_dir: &Path,
+    control: Arc<Control>,
+) -> Result<Rendered, String> {
+    debug_assert!(call.record != Some(Record::Stop), "a stop ends a recording; it records nothing");
     let frames = call.frames.unwrap_or(FRAMES).clamp(2, MAX_FRAMES);
     let width = call.width.unwrap_or(STORYBOARD_WIDTH).clamp(64, MAX_STORYBOARD_WIDTH);
     let each = width / columns(frames as usize) as u32;
     let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis();
     let name = format!("video-{at}");
-    let video = record(studio, view, seconds(call), frames, each, &data_dir.join("videos"), &name)?;
+    let video = record(studio, view, seconds(call), control, frames, each, &data_dir.join("videos"), &name)?;
     let (image, board) = tile(&data_dir.join("renders"), &name, &video.stills, call.format, call.quality)?;
     let Recording { path, width, height, millis, drawn, bytes, viewport, sound, .. } = video;
     let video = Video { path, width, height, millis, fps: FPS, drawn, bytes, viewport, sound: Some(sound) };
     Ok(Rendered { images: vec![image], files: None, storyboard: Some(board), video: Some(video) })
 }
 
-/// Record a Studio for `seconds` into `<folder>/<name>.mp4`, cropped to the viewport when Studio's
-/// `view` size finds it there (see `viewport_area`), keeping `stills` frames spread evenly over it,
-/// `still_width` wide, for a storyboard. Blocks while it records; nothing of it runs after. A failed
-/// recording leaves no file, and only a good one makes room for itself among the kept videos.
+/// Record a Studio for `seconds`, or until `control` stops it, into `<folder>/<name>.mp4`, cropped to the
+/// viewport when Studio's `view` size finds it there (see `viewport_area`), keeping `stills` frames
+/// spread over it, `still_width` wide, for a storyboard. Blocks while it records; nothing of it runs
+/// after. A failed recording leaves no file, and only a good one makes room for itself among the
+/// kept videos.
+#[allow(clippy::too_many_arguments)]
 fn record(
     studio: Source,
     view: Option<(u32, u32)>,
     seconds: f64,
+    control: Arc<Control>,
     stills: u32,
     still_width: u32,
     folder: &Path,
@@ -149,8 +204,11 @@ fn record(
     std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
     let path = folder.join(format!("{name}.mp4"));
     let file = path.clone();
-    let work = move || with_media(|| take(studio, view, seconds, stills, still_width, file));
+    let ended = control.clone();
+    let work = move || with_media(|| take(studio, view, seconds, &control, stills, still_width, file));
     let recorded = std::thread::spawn(work).join();
+    // Failed before it began, if it had not begun.
+    ended.begin(false);
     let recorded = recorded.unwrap_or_else(|_| Err("Recording Studio's window failed unexpectedly".to_string()));
     match &recorded {
         Ok(_) => prune(folder),
@@ -203,6 +261,7 @@ fn take(
     studio: Source,
     view: Option<(u32, u32)>,
     seconds: f64,
+    control: &Control,
     stills: u32,
     still_width: u32,
     path: PathBuf,
@@ -240,8 +299,7 @@ fn take(
     session.StartCapture().map_err(&start)?;
 
     let slots = ((seconds * f64::from(FPS)).ceil() as u32).max(1);
-    let wanted = still_slots(slots, stills);
-    let mut kept = Vec::new();
+    let mut kept = Stills::new(stills, still_width, slots);
     let (mut pixels, mut first, mut written, mut drawn) = (None::<Vec<u8>>, None::<Instant>, None::<u32>, 0);
     let mut track = Track::new(video_sound::now());
     let begun = Instant::now();
@@ -271,16 +329,17 @@ fn take(
         });
         hear(&mut listener, &mut track);
         let slot = (first.elapsed().as_secs_f64() * f64::from(FPS)) as u32;
-        if slot >= slots {
+        if slot >= slots || (written.is_some() && control.stopped()) {
             break;
         }
         if written != Some(slot) {
             encoder.write(bgra, i64::from(slot) * TICK)?;
             encoder.write_sound(&mut track, i64::from(slot) * TICK - SOUND_LAG)?;
-            written = Some(slot);
-            if wanted.get(kept.len()).is_some_and(|due| slot >= *due) {
-                kept.push(still(bgra, (width, height), still_width, slot));
+            if written.is_none() {
+                control.begin(true);
             }
+            written = Some(slot);
+            kept.offer(bgra, (width, height), slot);
         }
         let next = first + Duration::from_secs_f64(f64::from(slot + 1) / f64::from(FPS));
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -298,15 +357,13 @@ fn take(
         Ok(_) if track.silent() => VideoSound::Silent,
         Ok(_) => VideoSound::Recorded,
     };
-    // A storyboard's last stills, when the last slots went by while a frame was encoded.
-    if let Some(bgra) = &pixels {
-        while kept.len() < wanted.len() {
-            kept.push(still(bgra, (width, height), still_width, last));
-        }
-    }
+    let stills = match &pixels {
+        Some(bgra) => kept.spread(bgra, (width, height), last),
+        None => Vec::new(),
+    };
     let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let millis = (last + 1) * 1000 / FPS;
-    Ok(Recording { path, width, height, millis, drawn, bytes, stills: kept, viewport: found.is_some(), sound })
+    Ok(Recording { path, width, height, millis, drawn, bytes, stills, viewport: found.is_some(), sound })
 }
 
 /// Lay what Studio played since the last call on `track`; a listener that fails stops listening,
@@ -566,6 +623,48 @@ fn span(at: usize, from: usize, to: usize) -> (usize, usize) {
     (start, ((at + 1) * from / to).clamp(start + 1, from))
 }
 
+/// A storyboard's stills, kept as a video records, `width` wide, without knowing where it ends: one
+/// every `step` slots from the first, and once there are twice `count`, every other one is dropped
+/// and `step` doubled, so however long it runs they stay spread over it and few.
+struct Stills {
+    count: u32,
+    width: u32,
+    step: u32,
+    kept: Vec<(u32, Frame)>,
+}
+
+impl Stills {
+    /// For a video at most `slots` long: a still every tenth of a second, or more often when that
+    /// would give fewer than twice `count` (a short video).
+    fn new(count: u32, width: u32, slots: u32) -> Self {
+        let step = (FPS / 10).min(slots / (2 * count.max(1))).max(1);
+        Stills { count, width, step, kept: Vec::new() }
+    }
+
+    /// Keep frame `slot` (BGRA, `size`) when a still is due.
+    fn offer(&mut self, bgra: &[u8], size: (u32, u32), slot: u32) {
+        if self.kept.last().is_some_and(|(last, _)| slot < last + self.step) {
+            return;
+        }
+        self.kept.push((slot, still(bgra, size, self.width, slot)));
+        if self.kept.len() >= 2 * self.count as usize {
+            self.kept = std::mem::take(&mut self.kept).into_iter().step_by(2).collect();
+            self.step *= 2;
+        }
+    }
+
+    /// `count` stills spread from the first to the video's `last` slot (its frame `bgra`), fewer
+    /// when it was too short for that many.
+    fn spread(mut self, bgra: &[u8], size: (u32, u32), last: u32) -> Vec<Frame> {
+        if self.kept.last().is_none_or(|(slot, _)| *slot < last) {
+            self.kept.push((last, still(bgra, size, self.width, last)));
+        }
+        let picked = still_slots(self.kept.len() as u32, self.count);
+        let kept = self.kept.into_iter().enumerate();
+        kept.filter(|(index, _)| picked.contains(&(*index as u32))).map(|(_, (_, frame))| frame).collect()
+    }
+}
+
 /// The slots, of a video `slots` frames long, a storyboard of `count` stills takes: spread evenly
 /// from the first to the last.
 fn still_slots(slots: u32, count: u32) -> Vec<u32> {
@@ -788,13 +887,31 @@ mod tests {
     }
 
     #[test]
+    fn a_storyboard_spreads_over_however_long_a_video_ran() {
+        let pixels = [0u8; 16];
+        // Half a second asked for, and a recording that could run 2 minutes stopped early or not.
+        for (slots, ran) in [(30, 30), (7200, 100), (7200, 7200)] {
+            let mut stills = Stills::new(9, 2, slots);
+            (0..ran).for_each(|slot| stills.offer(&pixels, (2, 2), slot));
+            let at: Vec<u32> = stills.spread(&pixels, (2, 2), ran - 1).iter().map(|still| still.at).collect();
+            assert_eq!((at.len(), at[0], at[8]), (9, 0, (ran - 1) * 1000 / FPS));
+            let even = at[8] / 8;
+            let spread = at.windows(2).all(|pair| pair[1] > pair[0] && pair[1] - pair[0] <= 2 * even + 1000 / FPS);
+            assert!(spread, "{at:?}");
+        }
+    }
+
+    #[test]
     fn a_failed_recording_leaves_no_file_and_deletes_no_video() {
         let dir = tempfile::tempdir().unwrap();
         for index in 0..=KEPT {
             std::fs::write(dir.path().join(format!("video-{index}.mp4")), b"kept").unwrap();
         }
         // No window to record, so it fails.
-        assert!(record(Source { window: 0, pid: 0, gain: 1.0 }, None, 0.5, 2, 64, dir.path(), "video-new").is_err());
+        let control = Arc::new(Control::default());
+        let failed =
+            record(Source { window: 0, pid: 0, gain: 1.0 }, None, 0.5, control, 2, 64, dir.path(), "video-new");
+        assert!(failed.is_err());
         assert!(!dir.path().join("video-new.mp4").exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT + 1);
     }

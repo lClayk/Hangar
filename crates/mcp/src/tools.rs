@@ -64,9 +64,41 @@ enum Offered {
     App,
 }
 
+/// What a tool can do to the world, told to clients as MCP's annotations: some allow tools that
+/// only read without asking, or warn before ones that change things.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effect {
+    /// Only looks.
+    Reads,
+    /// Changes things without replacing or removing any: opens, starts, selects, adds.
+    Adds,
+    /// May change or remove what is there.
+    Changes,
+}
+
+/// The tools that reach past this computer and its Studios: Roblox's servers or the web.
+const ONLINE: [&str; 7] = ["places", "lane", "run_luau", "playtest", "asset", "docs", "cloud"];
+
 impl Offered {
-    fn tool(self, name: &str, description: &str, required: &[&str], properties: Value) -> (Self, Value) {
-        let mut spec = json!({"name": name, "description": description, "inputSchema": {"type": "object"}});
+    fn tool(
+        self,
+        name: &str,
+        effect: Effect,
+        description: &str,
+        required: &[&str],
+        properties: Value,
+    ) -> (Self, Value) {
+        let annotations = json!({
+            "readOnlyHint": effect == Effect::Reads,
+            "destructiveHint": effect == Effect::Changes,
+            "openWorldHint": ONLINE.contains(&name),
+        });
+        let mut spec = json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object"},
+            "annotations": annotations,
+        });
         let schema = &mut spec["inputSchema"];
         if !required.is_empty() {
             schema["required"] = json!(required);
@@ -99,6 +131,7 @@ fn all() -> Vec<(Offered, Value)> {
     vec![
         Offered::App.tool(
             "task",
+            Effect::Adds,
             "Your current task, which the user sees in Hangar. title starts or renames it, with \
                 goal saying what done looks like; outcome finishes it, with a summary. With neither: the tasks \
                 running in the game.",
@@ -112,6 +145,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "places",
+            Effect::Adds,
             "list: the game's places with their IDs, folders, sync state and lanes; outside a game, the games \
                 and connected Studios. open: Studio on a place (place or place_id, with an optional version), a \
                 local file, or baseplate true. Use it instead of launching Studio yourself. A file or baseplate \
@@ -139,6 +173,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "lane",
+            Effect::Changes,
             "Get a Studio to work in. open: your lane for place, a Studio synced from your \
                 folder (in the game folder itself, the place's own Studio); edit files in the folder the reply \
                 names. studio picks another open Studio by its number instead. Call open again to change \
@@ -171,6 +206,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "run_luau",
+            Effect::Changes,
             "Run Luau in Studio with plugin permissions. Returns what the code returns \
                 (instances as paths) and prints. Code that never yields freezes Studio while it runs: start \
                 long work with task.spawn and check on it in later calls. With two-way sync, edits to synced \
@@ -188,6 +224,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "tree",
+            Effect::Reads,
             "Instances as a tree, with the file each synced one comes from. Repeated siblings \
                 show once with a count. Without path: the main services.",
             &[],
@@ -201,6 +238,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "search",
+            Effect::Reads,
             "Find instances by name (part of it, any case), class (IsA), tag, attribute name, or \
                 script source (shows the matching lines), anywhere or under a path.",
             &[],
@@ -220,6 +258,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "inspect",
+            Effect::Reads,
             "One instance: its properties that differ from a new one's (or the ones named), \
                 attributes, tags, children and file. Values come in the form instance set takes. path game: \
                 the place's IDs, version and main settings.",
@@ -233,6 +272,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "instance",
+            Effect::Changes,
             "Change instances in Studio; each call is one undo step. set: properties, \
                 attributes (null removes one) and tags (the whole list) on path or paths. create: class under \
                 parent, with name, properties, attributes, tags, source and children (each the same shape). \
@@ -267,6 +307,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "script",
+            Effect::Changes,
             "Read or edit a script. One synced from a file is edited in that file. read: \
                 numbered lines (from, to) and the script's version. write: the whole source. replace: old with \
                 new (old must match once, or pass all). lines: lines start to end become text. insert: text \
@@ -301,6 +342,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "selection",
+            Effect::Adds,
             "What is selected in Studio, with each synced instance's file. set: select paths, or \
                 the instances a file makes (file, in your folder).",
             &[],
@@ -312,12 +354,15 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "render",
+            Effect::Reads,
             "A picture of Studio's viewport, also saved as a file. In Edit mode it frames \
                 instance, or shows what the camera sees, with StarterGui on top. context client: what a \
                 playtest's player sees; input takes positions in this picture. BillboardGuis and SurfaceGuis \
                 are left out. devices: one picture per simulated device. seconds: motion (an animation, a \
                 cutscene) as one storyboard picture. video (Windows): an MP4 of the viewport for seconds \
-                (default 5) with the sound Studio plays, a solo playtest's too; a hidden Studio cannot be recorded.",
+                (default 5) with the sound Studio plays, a solo playtest's too; a hidden Studio cannot be recorded. \
+                record start: record until record stop (at most 120 s) while you click, play or run code, then \
+                stop returns the MP4.",
             &[],
             json!({
                 "instance": {"type": "string"},
@@ -334,11 +379,14 @@ fn all() -> Vec<(Offered, Value)> {
                     video's length"},
                 "frames": {"type": "integer", "minimum": 2, "maximum": 16, "description": "For seconds and \
                     video; default 9"},
-                "video": {"type": "boolean", "description": "Record an MP4 (Windows)"}
+                "video": {"type": "boolean", "description": "Record an MP4 (Windows)"},
+                "record": {"type": "string", "enum": ["start", "stop"], "description": "A video across calls \
+                    (Windows)"}
             }),
         ),
         Offered::All.tool(
             "playtest",
+            Effect::Changes,
             "Play the game in Studio. run: start a playtest, wait for its players to spawn, run \
                 code in the server and client_code in each client, stop, and return their results with the \
                 Output. start: start one and leave it running until stop; meanwhile the Studio tools take \
@@ -374,6 +422,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "input",
+            Effect::Adds,
             "Keyboard and mouse in a playtest's client; the user's cursor never moves. key: tap \
                 key (hold: how long). key_down, key_up. text: type into the focused TextBox. click, mouse_down, \
                 mouse_up, move and scroll: at x, y, pixels in this client's last render. walk: the character \
@@ -398,6 +447,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "profile",
+            Effect::Reads,
             "Measure performance. script: sample Luau for seconds and list the functions taking \
                 the most time. memory: MB by memory tag. scene: what the scene costs (a Studio beta). \
                 microprofiler: record the engine's CPU timings for seconds (at most 10) and list frame times \
@@ -426,6 +476,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "breakpoint",
+            Effect::Adds,
             "Breakpoints and logpoints in Studio's debugger (a Studio beta). set: at path's \
                 line, with an optional condition; log makes it a logpoint that prints its expressions. pause \
                 true holds the playtest until someone resumes it in Studio, so never pause in a hidden Studio. \
@@ -445,6 +496,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "asset",
+            Effect::Adds,
             "The Creator Store. search: by query, type and sort (roblox: only Roblox's own). \
                 details and thumbnail: one asset. preview: its tree and scripts, without inserting it. insert: \
                 under parent (default Workspace) at position; its scripts are removed unless keep. generate: a \
@@ -480,6 +532,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "studio_output",
+            Effect::Reads,
             "Studio's Output since your last read, oldest first, from Edit mode and any \
                 playtest. Warnings and errors are kept longest, so level error still finds the first ones after \
                 a game printed a lot. Lines from other plugins are left out unless plugins is true.",
@@ -489,11 +542,14 @@ fn all() -> Vec<(Offered, Value)> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 200, the newest"},
                 "level": {"type": "string", "enum": ["output", "info", "warning", "error"], "description": "Only \
                     lines at least this severe; default every line"},
+                "contains": {"type": "string", "description": "Only lines with this text, any case. A search: \
+                    the next read still starts where it would have"},
                 "plugins": {"type": "boolean"}
             }),
         ),
         Offered::All.tool(
             "sync",
+            Effect::Changes,
             "Sync between your files and Studio. status: each place's sync (revisions, files \
                 that failed to load, divergences) and the Studios import can read. resolve: settle divergences \
                 by key (no keys: all), keeping files or studio. build: a .rbxl of the project at path. import: \
@@ -523,6 +579,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "check",
+            Effect::Reads,
             "Type check the project with luau-lsp, its sourcemap and Roblox's API types. Returns \
                 file:line:column kind: message. Listed only while luau-lsp runs in the project folder.",
             &[],
@@ -533,6 +590,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "docs",
+            Effect::Reads,
             "Roblox's engine reference: a class, datatype, enum, library or global (Part, \
                 Vector3, Enum.Material, math), one member (Part.Anchored, Vector3.Lerp, print), or one section \
                 of a page. Any case; inherited members are found. Long pages are cut and list their sections. \
@@ -546,6 +604,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "setup",
+            Effect::Adds,
             "What Hangar needs on this computer: its Studio plugin and version, its Rojo plugin, \
                 and Roblox Studio. install installs or updates the Studio plugin. Use it when Studio cannot \
                 reach Hangar.",
@@ -556,6 +615,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "cloud",
+            Effect::Changes,
             "Open Cloud on the game's experiences: datastores, memory stores, publishing, \
                 servers, assets, products and passes, badges, settings, secrets, bans and messaging. Read docs \
                 cloud for what each action does and takes. The game's rules allow each action, deny it, or ask \
@@ -571,6 +631,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::App.tool(
             "wait",
+            Effect::Reads,
             "Keep waiting for a cloud action or place change that replied waiting or running. \
                 Without approval: wait for Hangar itself to come back, such as after the user quit it.",
             &[],
@@ -582,6 +643,7 @@ fn all() -> Vec<(Offered, Value)> {
         ),
         Offered::All.tool(
             "skill",
+            Effect::Reads,
             "Read a skill by name. Without name: the game's skills, then those of Roblox's \
                 Studio Assistant (rbx-...).",
             &[],
@@ -827,6 +889,7 @@ struct OutputArgs {
     all: bool,
     limit: Option<u32>,
     level: Option<Level>,
+    contains: Option<String>,
     #[serde(default)]
     plugins: bool,
 }
@@ -1018,8 +1081,8 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
         "profile" => studio::profile(session, parse(args)?, value),
         "breakpoint" => studio::breakpoint(session, value),
         "studio_output" => {
-            let OutputArgs { all, limit, level, plugins } = parse(args)?;
-            studio::read_output(session, all, limit, level, plugins)
+            let OutputArgs { all, limit, level, contains, plugins } = parse(args)?;
+            studio::read_output(session, all, limit, level, contains, plugins)
         }
         "sync" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or_default();

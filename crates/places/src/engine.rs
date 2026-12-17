@@ -65,6 +65,56 @@ const FALL_SILENT: Duration = Duration::from_millis(300);
 /// starts as another of the same Studio ends keeps its sound, and the last to end always ends it.
 #[cfg(windows)]
 static HEARING: Mutex<()> = Mutex::new(());
+/// The videos recording across calls (see `Render::record`), by their Studio's process. One that
+/// stopped by itself waits here for its stop, or the next start in that Studio, which drops it.
+#[cfg(windows)]
+static RECORDINGS: Mutex<BTreeMap<u32, Recording>> = Mutex::new(BTreeMap::new());
+
+/// A video recording across calls: how to stop it, the thread that records it and answers with it,
+/// and whether Studio had the latest files when it began.
+#[cfg(windows)]
+struct Recording {
+    control: Arc<crate::video::Control>,
+    thread: std::thread::JoinHandle<Result<Rendered, String>>,
+    files: Option<FilesSynced>,
+}
+
+/// After a video of Studio `pid` (the target's) ended: when it was the last to hear a hushed Studio
+/// behind other windows, Studio falls silent again and its volume comes back; a hushed one that could
+/// not be made to play is why the video is silent.
+#[cfg(windows)]
+fn heard(
+    server: &Server,
+    id: &TargetId,
+    pid: u32,
+    hush: Option<crate::studio_sound::Hush>,
+    played: bool,
+    mut rendered: Result<Rendered, String>,
+) -> Result<Rendered, String> {
+    let hushed = hush.is_some();
+    let turn = HEARING.lock().unwrap_or_else(|p| p.into_inner());
+    if played && hush.as_ref().is_some_and(crate::studio_sound::Hush::last) {
+        server.hear(id, None);
+        studio_process::refocus(pid);
+        // It plays on for a moment, which the hush covers.
+        std::thread::sleep(FALL_SILENT);
+    }
+    drop(hush);
+    drop(turn);
+    if let Ok(Rendered { video: Some(video), .. }) = &mut rendered
+        && hushed
+        && !played
+        && video.sound == Some(hangar_control::VideoSound::Silent)
+    {
+        video.sound = Some(hangar_control::VideoSound::Missing(
+            "Studio plays nothing behind other windows, and its Hangar plugin could not change that (an older \
+             one cannot: reopen that Studio once the plugin is updated)"
+                .into(),
+        ));
+    }
+    rendered
+}
+
 /// How long the app keeps what it found of a bridge (its process) after it last reported.
 const BRIDGE_KEPT: Duration = Duration::from_secs(120);
 
@@ -2798,7 +2848,7 @@ impl Engine {
     /// renders (see `Server::render`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
-        if call.video {
+        if call.records() {
             return self.explain(id, self.record(id, call));
         }
         let mut rendered = self.explain(id, self.server.render(id, call))?;
@@ -2814,9 +2864,30 @@ impl Engine {
     /// Record the window of the target's Studio (the one a call uses) for `render` with video (see
     /// `Render::video`), once file changes have synced as far as they can, as for an Edit-mode
     /// still, with `files` saying how far. A hidden Studio is refused, never shown. One behind other
-    /// windows is heard in the video and by nobody else.
+    /// windows is heard in the video and by nobody else. With `Render::record` it records across
+    /// calls, one video a Studio at a time (see `RECORDINGS`).
     #[cfg(windows)]
     fn record(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
+        use hangar_control::Record;
+        let bridge = self.server.edit_bridge(id)?;
+        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
+        let pid = pid.ok_or("Hangar can't tell which process that Studio is, so it can't find its window")?;
+        let recordings = || RECORDINGS.lock().unwrap_or_else(|p| p.into_inner());
+        match call.record {
+            Some(Record::Stop) => {
+                let Recording { control, thread, files } = recordings().remove(&pid).ok_or(
+                    "No video records in that Studio; start one with render and record start, or record seconds \
+                     with video.",
+                )?;
+                control.stop();
+                let rendered = thread.join().unwrap_or_else(|_| Err("Recording Studio's window failed".into()));
+                return Ok(Rendered { files, ..rendered? });
+            }
+            Some(Record::Start) if recordings().get(&pid).is_some_and(|running| !running.thread.is_finished()) => {
+                return Err("A video already records in that Studio; stop it (render with record stop) first".into());
+            }
+            Some(Record::Start) | None => {}
+        }
         if call.instance.is_some() || call.devices.as_ref().is_some_and(|devices| !devices.is_empty()) {
             return Err("A video records the viewport as it is; instance and devices are for still renders".into());
         }
@@ -2842,9 +2913,6 @@ impl Engine {
                 return Err("A playtest's server has no viewport; record its client (context client)".into());
             }
         }
-        let bridge = self.server.edit_bridge(id)?;
-        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
-        let pid = pid.ok_or("Hangar can't tell which process that Studio is, so it can't find its window")?;
         if studio_process::hidden(pid) == Some(true) {
             return Err("That Studio is hidden, and Windows records nothing of a hidden window. Show it (lane open \
                         with hidden false), or render with seconds for a storyboard."
@@ -2862,36 +2930,34 @@ impl Engine {
         // same, hushed so that only the video hears it.
         let turn = HEARING.lock().unwrap_or_else(|p| p.into_inner());
         let hush = (!studio_process::foreground(pid)).then(|| crate::studio_sound::hush(pid));
-        let hushed = hush.is_some();
-        let played = hushed && self.server.hear(id, Some(crate::video::longest(call)));
+        let played = hush.is_some() && self.server.hear(id, Some(crate::video::longest(call)));
         if played {
             studio_process::refocus(pid);
         }
         drop(turn);
-        let gain = if hushed { crate::studio_sound::Hush::GAIN } else { 1.0 };
+        let gain = if hush.is_some() { crate::studio_sound::Hush::GAIN } else { 1.0 };
         let studio = crate::video::Source { window, pid, gain };
-        let mut rendered = crate::video::render(studio, view, call, &self.data_dir);
-        let turn = HEARING.lock().unwrap_or_else(|p| p.into_inner());
-        if played && hush.as_ref().is_some_and(crate::studio_sound::Hush::last) {
-            self.server.hear(id, None);
-            studio_process::refocus(pid);
-            // It plays on for a moment, which the hush covers.
-            std::thread::sleep(FALL_SILENT);
+        let control = Arc::new(crate::video::Control::default());
+        let (server, target, asked, data_dir) = (self.server.clone(), id.clone(), call.clone(), self.data_dir.clone());
+        let recording = {
+            let control = control.clone();
+            move || {
+                let rendered = crate::video::render(studio, view, &asked, &data_dir, control);
+                heard(&server, &target, pid, hush, played, rendered)
+            }
+        };
+        if call.record.is_none() {
+            return Ok(Rendered { files, ..recording()? });
         }
-        drop(hush);
-        drop(turn);
-        if let Ok(Rendered { video: Some(video), .. }) = &mut rendered
-            && hushed
-            && !played
-            && video.sound == Some(hangar_control::VideoSound::Silent)
-        {
-            video.sound = Some(hangar_control::VideoSound::Missing(
-                "Studio plays nothing behind other windows, and its Hangar plugin could not change that (an older \
-                 one cannot: reopen that Studio once the plugin is updated)"
-                    .into(),
-            ));
+        let thread = std::thread::spawn(recording);
+        if !control.wait_begun(crate::video::starting()) {
+            control.stop();
+            let rendered = thread.join().unwrap_or_else(|_| Err("Recording Studio's window failed".into()));
+            return rendered.and(Err("The video stopped as it began; Studio's window gave no frame in time".into()));
         }
-        Ok(Rendered { files, ..rendered? })
+        let begun = Rendered { images: Vec::new(), files: files.clone(), storyboard: None, video: None };
+        recordings().insert(pid, Recording { control, thread, files });
+        Ok(begun)
     }
 
     /// Video needs Windows (see the Windows `record`).

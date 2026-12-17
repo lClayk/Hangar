@@ -188,7 +188,7 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     };
     server.report_output(batch(&[("hello", Level::Output), ("oops", Level::Error)]), None);
     let read = |after: u64, level: Level, oldest: bool| {
-        let read = ReadOutput { after: Some(after), limit: Some(10), level: Some(level), oldest };
+        let read = ReadOutput { after: Some(after), limit: Some(10), level: Some(level), oldest, contains: None };
         let page = server.output(&lane, &read).unwrap();
         (page.lines.into_iter().map(|l| l.text).collect::<Vec<_>>(), page.next)
     };
@@ -196,6 +196,8 @@ fn output_and_playtests_reach_the_target_of_their_studio() {
     assert_eq!(lines, ["hello", "oops"]);
     assert_eq!(read(0, Level::Warning, false).0, ["oops"]);
     assert!(read(next, Level::Output, false).0.is_empty());
+    let search = ReadOutput { contains: Some("OOP".into()), ..ReadOutput::default() };
+    assert_eq!(server.output(&lane, &search).unwrap().lines[0].text, "oops", "any case");
     // A game printing every frame pushes the first error out of the newest lines, never out of reach.
     let spam: Vec<(&str, Level)> = vec![("tick", Level::Output); OUTPUT_CAP];
     server.report_output(batch(&spam), None);
@@ -268,7 +270,7 @@ fn a_picked_studio_reaches_its_own_playtest_and_output() {
         *host.output_studio.lock().unwrap() = Some(studio);
         server.report_output(batch(text), None);
     }
-    let read = ReadOutput { after: None, limit: None, level: None, oldest: false };
+    let read = ReadOutput::default();
     let texts = |page: Result<OutputPage, String>| page.unwrap().lines.into_iter().map(|l| l.text).collect::<Vec<_>>();
     assert_eq!(texts(server.output(&lane, &read)), ["first"]);
     assert_eq!(texts(aimed(Some(2), || server.output(&lane, &read))), ["second"]);
