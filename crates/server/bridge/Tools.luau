@@ -88,7 +88,10 @@ local CHANGES = {
 	revert = true,
 }
 -- The changes a batch can hold.
-local BATCHED = { set = true, create = true, delete = true, clone = true, move = true, insert = true, load = true }
+-- What a batch's ops may be. `write` (bridge 23) lets a replace across Studio's scripts change all
+-- of them or none.
+local BATCHED =
+	{ set = true, create = true, delete = true, clone = true, move = true, insert = true, load = true, write = true }
 
 -- ------------------------------------------------------------- paths
 
@@ -772,6 +775,7 @@ function handlers.search(args)
 		error("search needs name, class, tag, attribute or source", 0)
 	end
 	local limit = bounded(args.limit, 50, MAX_RESULTS)
+	local around = if type(args.around) == "number" then math.clamp(math.floor(args.around), 0, 10) else 0
 	local found, total = {}, 0
 	local function visit(instance: Instance)
 		if name and not string.find(string.lower(instance.Name), name, 1, true) then
@@ -793,19 +797,29 @@ function handlers.search(args)
 			if not ok or type(text) ~= "string" or (args.match ~= "pattern" and not string.find(text, source)) then
 				return
 			end
-			lines = {}
-			local number, hits = 0, 0
+			local all, matched, hits = {}, {}, 0
 			for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
-				number += 1
+				table.insert(all, line)
 				if string.find(line, source) then
 					hits += 1
-					if #lines < MAX_LINES then
-						table.insert(lines, { line = number, text = string.sub(line, 1, 200) })
+					if #matched < MAX_LINES then
+						table.insert(matched, #all)
 					end
 				end
 			end
 			if hits == 0 then
 				return
+			end
+			-- Each matching line with `around` lines either side (bridge 23), each line once; one
+			-- shown only for being near a match is marked context.
+			lines = {}
+			local shownTo = 0
+			for _, number in matched do
+				for each = math.max(number - around, shownTo + 1), math.min(number + around, #all) do
+					local near = each ~= number and not string.find(all[each], source)
+					table.insert(lines, { line = each, text = string.sub(all[each], 1, 200), context = near or nil })
+					shownTo = each
+				end
 			end
 			lines = { shown = lines, hits = hits }
 		end
@@ -996,14 +1010,21 @@ function handlers.source(args)
 	return result
 end
 
--- What is selected in Studio; with `paths`, select those first.
+-- What is selected in Studio; with `paths`, select those first, or with `mode` (bridge 23) "add"
+-- or "remove", add them to or take them from what is selected.
 function handlers.selection(args)
 	if type(args.paths) == "table" then
 		local picked = {}
 		for _, path in args.paths do
 			table.insert(picked, resolve(path))
 		end
-		Selection:Set(picked)
+		if args.mode == "add" then
+			Selection:Add(picked)
+		elseif args.mode == "remove" then
+			Selection:Remove(picked)
+		else
+			Selection:Set(picked)
+		end
 	end
 	local selected = {}
 	for index, instance in Selection:Get() do
@@ -1566,11 +1587,20 @@ function handlers.batch(args)
 	for index, op: any in args.ops do
 		local action = if type(op) == "table" then op.action else nil
 		if type(action) ~= "string" or not BATCHED[action] then
-			error(`Op {index}: action must be set, create, delete, clone, move or insert`, 0)
+			error(`Op {index}: action must be set, create, delete, clone, move, insert, load or write`, 0)
 		end
 		local ok, finish = pcall(handlers[action], op)
 		if not ok then
-			-- Undone with the undo step in Edit mode; a playtest keeps none.
+			-- Undone with the undo step in Edit mode; a playtest keeps none. Studio keeps script
+			-- sources out of undo, so the ones written before it are put back here, newest first.
+			if openStep and recording then
+				for at = #recording, 1, -1 do
+					local done = recording[at]
+					if done.kind == "source" then
+						pcall(writeSource, done.instance, done.before)
+					end
+				end
+			end
 			local outcome = if openStep then "so nothing changed" else "and the ops before it stay applied"
 			error(`Op {index} ({action}) failed, {outcome}: {finish}`, 0)
 		end
@@ -2520,8 +2550,9 @@ end
 -- ------------------------------------------------------------- generating
 
 -- A model from `prompt` (or the image asset `image`) through GenerationService, put under
--- `parent` (Workspace by default) as `name`. `schema` Body1 (one mesh, default) or Car5, `size`
--- [x, y, z] studs, `triangles` the most it may have, `textures` false for none.
+-- `parent` (Workspace by default) as `name`. `schema` Body1 (one mesh, default) or Car5, or `groups`
+-- (bridge 23) the names of the parts to make, `size` [x, y, z] studs, `triangles` the most it may
+-- have, `textures` false for none.
 function handlers.generate(args)
 	local parent = resolve(args.parent or "Workspace")
 	changeable(parent, true)
@@ -2544,7 +2575,15 @@ function handlers.generate(args)
 	if type(args.textures) == "boolean" then
 		inputs.GenerateTextures = args.textures
 	end
-	local schema = { PredefinedSchema = if args.schema == "Car5" then "Car5" else "Body1" }
+	local schema: { [string]: any } = { PredefinedSchema = if args.schema == "Car5" then "Car5" else "Body1" }
+	if type(args.groups) == "table" and #args.groups > 0 then
+		for _, group in args.groups do
+			if type(group) ~= "string" or group == "" then
+				error("groups takes the names of the parts to make", 0)
+			end
+		end
+		schema = { SchemaDefinition = { Groups = args.groups } }
+	end
 	local service = game:GetService("GenerationService" :: any) :: any
 	local ok, model = pcall(service.GenerateModelAsync, service, inputs, schema, {})
 	if not ok then

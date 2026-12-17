@@ -134,6 +134,9 @@ pub const CLIENT_BRIDGE: u32 = 18;
 pub const RENDER_BRIDGE: u32 = 19;
 /// The first bridge whose multiplayer playtest clients render their own view (StudioCaptureService).
 const CAPTURE_BRIDGE: u32 = 21;
+/// The first bridge that frames a render's instance from an `angle`, adds to or removes from the
+/// selection (`mode`) and generates custom parts (`groups`); an older one ignores each.
+const ANGLE_BRIDGE: u32 = 23;
 /// The first bridge with MicroProfiler captures (the `microprofiler` tool) and render storyboards
 /// (`seconds`); an older one would call the tool unknown and take one image.
 pub const PROFILER_BRIDGE: u32 = 21;
@@ -3080,6 +3083,13 @@ impl Server {
         // Bridge 20 resolves `instance` as the other tools do; older ones take names split on "/".
         let path: Option<Vec<&str>> = instance.map(|i| i.split('/').filter(|n| !n.is_empty()).collect());
         let mut args = json!({ "path": path, "instance": instance, "width": call.width });
+        if let Some(angle) = call.angle {
+            if instance.is_none() {
+                return Err("angle is where a render of instance looks from; give instance too".into());
+            }
+            self.require(edit, ANGLE_BRIDGE, "A render's angle")?;
+            args["angle"] = json!(angle);
+        }
         if let Some(devices) = &call.devices {
             args["devices"] = json!(devices);
         }
@@ -3766,6 +3776,9 @@ const CHANGE_TOOLS: [&str; 11] =
 fn tool_bridge(tool: &str, args: &Map<String, Value>) -> u32 {
     if tool == "microprofiler" {
         return PROFILER_BRIDGE;
+    } else if (tool == "selection" && args.contains_key("mode")) || (tool == "generate" && args.contains_key("groups"))
+    {
+        return ANGLE_BRIDGE;
     }
     let changes = CHANGE_TOOLS.contains(&tool) && tool != "revert";
     let strict = tool == "source" && args.get("strict").is_some_and(|strict| strict == true);
