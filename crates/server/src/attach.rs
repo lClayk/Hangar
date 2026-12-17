@@ -263,7 +263,7 @@ mod tests {
         let select = || SyncCall::Select { path: dir.path().join("b/x.luau") };
         let refused = new.sync(stale, select()).unwrap_err();
         assert_eq!(refused.status, ControlError::UNKNOWN_SESSION, "{}", refused.message);
-        let output = ReadOutput { after: None, limit: None, level: None, oldest: false };
+        let output = ReadOutput::default();
         assert_eq!(new.output(stale, output).unwrap_err().status, ControlError::UNKNOWN_SESSION);
         // Its own passes the check, and fails only because nothing syncs here.
         assert_ne!(new.sync(own, select()).unwrap_err().status, ControlError::UNKNOWN_SESSION);

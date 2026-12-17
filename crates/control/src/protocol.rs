@@ -993,9 +993,10 @@ pub struct PlaytestStatus {
 }
 
 /// Reads the session's Studio Output, oldest first: lines after `after`, at most `limit`, the
-/// newest unless `oldest`, and only those at least as severe as `level` when given. Warnings and
-/// errors stay longer than other lines, so a chatty game never pushes out its first errors.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// newest unless `oldest`, and only those at least as severe as `level` and holding `contains`
+/// (ignoring case) when given. Warnings and errors stay longer than other lines, so a chatty game
+/// never pushes out its first errors.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct ReadOutput {
     pub after: Option<u64>,
     pub limit: Option<u32>,
@@ -1003,6 +1004,8 @@ pub struct ReadOutput {
     pub level: Option<Level>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub oldest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contains: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1477,7 +1480,10 @@ pub struct SyncLog {
 /// per simulated device and puts the device back after. `seconds` (bridge 21) makes it a storyboard:
 /// `frames` captures (9 by default) spread evenly over that long, tiled into one image `width` wide.
 /// `video` records Studio's window instead (Windows only): an MP4 of its viewport, with the sound
-/// Studio plays, over `seconds` (5 by default), and a storyboard of `frames` of its frames.
+/// Studio plays, over `seconds` (5 by default), and a storyboard of `frames` of its frames. `record`
+/// records across calls instead (and needs no `video`): Start answers once the recording has its
+/// first frame, with no images, and Stop ends it and answers with the video, which stops by itself
+/// after RECORD_SECS.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Render {
     pub instance: Option<String>,
@@ -1499,7 +1505,27 @@ pub struct Render {
     pub frames: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<Record>,
 }
+
+impl Render {
+    /// Whether it records a video rather than rendering images.
+    pub fn records(&self) -> bool {
+        self.video || self.record.is_some()
+    }
+}
+
+/// A video recorded across calls (see `Render::record`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Record {
+    Start,
+    Stop,
+}
+
+/// The longest a video started with `Record::Start` records before it stops by itself.
+pub const RECORD_SECS: u64 = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

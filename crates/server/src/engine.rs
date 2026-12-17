@@ -2611,6 +2611,8 @@ impl Server {
         let target = state.targets.get(id).ok_or_else(|| missing(id))?;
         let studio = edit.and_then(|edit| state.bridges.get(&edit)?.pid);
         let theirs = |line: &OutputLine| studio.is_none() || line.studio.is_none() || line.studio == studio;
+        let needle = read.contains.as_deref().map(str::to_lowercase);
+        let holds = |line: &OutputLine| needle.as_ref().is_none_or(|needle| line.text.to_lowercase().contains(needle));
         let next = target.output.back().map_or(since, |line| line.seq.max(since));
         if next == since {
             return Ok(OutputPage { lines: Vec::new(), next });
@@ -2623,7 +2625,7 @@ impl Server {
             .problems
             .range(problems..)
             .chain(target.output.range(output..))
-            .filter(|line| line.level >= level && theirs(line));
+            .filter(|line| line.level >= level && theirs(line) && holds(line));
         let lines = if read.oldest {
             matching.take(count).cloned().collect()
         } else {
@@ -3042,7 +3044,7 @@ impl Server {
     /// `instance` (a path as the other tools take it, "Workspace/Map/Door") or what the camera sees,
     /// or what a playtest client's player sees. With `seconds`, a storyboard of that span.
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
-        if call.video {
+        if call.records() {
             return Err("Only Hangar's app records video, as it reads Studio's window".into());
         }
         let context = crate::context(call.context);

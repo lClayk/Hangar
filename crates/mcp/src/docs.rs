@@ -99,21 +99,57 @@ fn resolve(dir: &Path, index: Option<&[Page]>, name: &str, enums_only: bool) -> 
     Ok(None)
 }
 
-/// Why nothing matched, with the closest names the index has.
+/// Why nothing matched, with the closest names the index has: names holding the one asked for,
+/// then those a typo or two away, then names the one asked for holds.
 fn missing(name: &str, index: Option<&[Page]>) -> String {
     let last = name.rsplit(['.', ':']).next().unwrap_or(name).to_lowercase();
-    let mut near: Vec<String> = index
+    let typos = (last.chars().count() / 4).max(1);
+    let mut near: Vec<(usize, &Page)> = index
         .unwrap_or_default()
         .iter()
-        .filter(|p| last.len() > 2 && (p.name.to_lowercase().contains(&last) || last.contains(&p.name.to_lowercase())))
-        .map(|p| if p.kind == "enums" { format!("Enum.{}", p.name) } else { p.name.clone() })
+        .filter(|_| last.len() > 2)
+        .filter_map(|page| {
+            let name = page.name.to_lowercase();
+            let typo = || (name.len().abs_diff(last.len()) <= typos).then(|| edits(&last, &name));
+            let rank = if name.contains(&last) {
+                0
+            } else if let Some(off) = typo().filter(|off| *off <= typos) {
+                off
+            } else if last.contains(&name) {
+                typos + 1
+            } else {
+                return None;
+            };
+            Some((rank, page))
+        })
         .collect();
-    near.truncate(8);
+    near.sort_by_key(|(rank, _)| *rank);
+    let near: Vec<String> = near
+        .iter()
+        .take(8)
+        .map(|(_, p)| if p.kind == "enums" { format!("Enum.{}", p.name) } else { p.name.clone() })
+        .collect();
     let mut text = format!("No Roblox reference for {}.", crate::tools::brief(name));
     if !near.is_empty() {
         text.push_str(&format!(" Close: {}.", near.join(", ")));
     }
     text
+}
+
+/// How many characters to add, remove or change to make `a` into `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1).min(row[j] + 1).min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// The index of every page, from the reference's front page; None when it cannot be had.
@@ -262,7 +298,9 @@ mod tests {
         let found = resolve(dir, Some(&pages), "part", false).unwrap();
         assert_eq!(found, Some(Page { kind: "classes".into(), name: "Part".into() }), "any case");
         assert_eq!(resolve(dir, Some(&pages), "Part", true).unwrap(), None, "Enum. finds enums only");
-        assert!(missing("Matrial", Some(&pages)).ends_with("No Roblox reference for Matrial."));
+        assert_eq!(missing("Matrial", Some(&pages)), "No Roblox reference for Matrial. Close: Enum.Material.");
+        assert_eq!(missing("Qwerty", Some(&pages)), "No Roblox reference for Qwerty.");
+        assert_eq!(edits("tweenservce", "tweenservice"), 1);
         assert_eq!(missing("Enum.Mater", Some(&pages)), "No Roblox reference for Enum.Mater. Close: Enum.Material.");
     }
 }
