@@ -20,4 +20,5 @@ serde_json.workspace = true
 ctrlc = "3"
 
 [dev-dependencies]
+hangar-control = { workspace = true, features = ["fake"] }
 tempfile = "3"

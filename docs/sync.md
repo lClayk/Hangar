@@ -1144,6 +1144,14 @@ with no `windows` crate in its tree.
   happened, then print how it ended, its Output since the start (`[server]` and `[client]` lines,
   other plugins' left out) and the code's result. It fails when the playtest does not start or
   stop or the code fails; a game that ends the playtest itself (StudioTestService:EndTest) is fine.
+- `upload PLACE --replace [--env live|test] [--saved]`: builds a place of the game the current
+  folder is in from its files alone and publishes it (`--saved`: a new version, unpublished), as
+  `rojo upload` does, but through the Hangar app: a session of its own sends the same gated
+  `ActionRequest` (`CloudCall::Publish`) an agent's publish sends, so the Open Cloud key stays in
+  the app and the game's Publish rule decides; Ask waits for the user in the window, and Deny or
+  no key fails with why. `--replace` is the confirm an agent passes as `replace`: the place
+  becomes only what the files hold. Without the app running it fails; `hangar-sync serve` holds no
+  keys.
 - `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
   overrides it). Open Studios reload it.
 
