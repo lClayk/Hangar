@@ -25,8 +25,8 @@ pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings, Switcher,
-    SyncTool, Theme, Unanswered, custom_background, data_dir,
+    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings,
+    StudioTools, Switcher, SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{
     BridgeStatus, Events, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot,

@@ -108,6 +108,8 @@ mod output;
 mod procs;
 mod pull;
 mod studio_mcp;
+/// Roblox's Studio MCP program, for agents whose Studio tools it gives (Settings > Agents).
+pub use studio_mcp::exe as studio_mcp_exe;
 mod studio_process;
 #[cfg(windows)]
 mod studio_sound;

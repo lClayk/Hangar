@@ -9,16 +9,20 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use hangar_control::{Action, ClientInfo, Env, HostKind, PlaceInfo, Rule, Side, SyncMode};
 use hangar_core::guidance::Block;
 use serde_json::{Map, Value, json};
 
 use crate::session::Session;
-use crate::tools;
+use crate::{proxy, tools};
 
 /// Supported MCP versions, newest first; the newest is offered when a client asks for another.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+/// How long tools/list waits for another Studio MCP server to start (see `proxy`), within the
+/// client's startup limit; one that starts later reaches the client as a changed list.
+const LIST_WAIT: Duration = Duration::from_secs(5);
 
 thread_local! {
     /// Set once the client cancels the tool call this thread runs (see `cancelled`).
@@ -56,7 +60,7 @@ pub fn serve(input: impl BufRead, output: impl Write + Send, session: &Session, 
         if let Some(response) = response.filter(|_| !cancelled()) {
             write(&response);
         }
-        if session.take_changed() {
+        if session.take_changed() | proxy::take_ready() {
             write(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         }
     };
@@ -128,6 +132,7 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             let client = params.get("clientInfo");
             let text = |key: &str| client.and_then(|client| client.get(key)?.as_str()).unwrap_or_default().to_string();
             session.initialize(ClientInfo { name: text("name"), version: text("version") });
+            proxy::start(session);
             let requested = params.get("protocolVersion").and_then(Value::as_str);
             let version = PROTOCOL_VERSIONS.into_iter().find(|version| Some(*version) == requested);
             let instructions = instructions(session);
@@ -141,28 +146,39 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools::specs(session.list_tools(), tools::can_check(session)) }),
+        "tools/list" => {
+            let own = tools::specs(session.list_tools(), tools::can_check(session));
+            json!({ "tools": proxy::tools(session, own, LIST_WAIT) })
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let no_args = Map::new();
             let args = params.get("arguments").and_then(Value::as_object).unwrap_or(&no_args);
-            let reply = tools::run(session, name, args);
-            // A session that registered after initialize never had the game's guidance: the first
-            // reply after it registers brings it, ahead of the tool's own.
-            let briefing = session.take_briefing().then(|| json!({"type": "text", "text": instructions(session)}));
-            let mut out: Vec<Value> = briefing.into_iter().collect();
-            let failed = match reply {
-                Ok(reply) => {
-                    out.extend(content(reply));
-                    false
-                }
-                Err(message) => {
-                    out.push(json!({"type": "text", "text": message}));
-                    true
+            let mut result = match proxy::of(session, Duration::ZERO) {
+                Some(Ok(proxy)) if proxy.answers(name) => proxy.call(session, name, Value::Object(args.clone())),
+                _ => {
+                    let reply = tools::run(session, name, args);
+                    let mut result = json!({"isError": reply.is_err()});
+                    result["content"] = match reply {
+                        Ok(reply) => Value::Array(content(reply)),
+                        Err(message) => json!([{"type": "text", "text": message}]),
+                    };
+                    result
                 }
             };
-            let mut result = json!({"isError": failed});
-            result["content"] = Value::Array(out);
+            // A session that registered after initialize never had the game's guidance: the first
+            // reply after it registers brings it, ahead of the tool's own, as does the first after
+            // another Studio MCP server failed to start.
+            let briefing = session.take_briefing().then(|| instructions(session));
+            let notes: Vec<Value> = briefing
+                .into_iter()
+                .chain(proxy::take_failure())
+                .map(|text| json!({"type": "text", "text": text}))
+                .collect();
+            if !notes.is_empty() {
+                let own = result["content"].as_array_mut().map(std::mem::take).unwrap_or_default();
+                result["content"] = Value::Array(notes.into_iter().chain(own).collect());
+            }
             result
         }
         _ => return Some(error(id.clone(), -32601, &format!("Method not found: {method}"))),
@@ -181,6 +197,10 @@ fn instructions(session: &Session) -> String {
         return format!("Not connected to Hangar yet: {error} Tools connect once it is.");
     };
     let say = |block: Block| registered.guidance.get(&block).map_or(block.default_text(), String::as_str);
+    let studio = match &registered.studio_tools {
+        Some(server) => other_studio_tools(&server.name),
+        None => say(Block::Studio).to_string(),
+    };
     let mut text = match registered.host {
         HostKind::App if registered.no_game && !registered.workspace.is_empty() => format!(
             "{}\n\nYou work in a Studio of the game {}, so Hangar shows what you do there under {} and the user can \
@@ -188,11 +208,11 @@ fn instructions(session: &Session) -> String {
             say(Block::NoGame),
             registered.workspace,
             registered.workspace,
-            say(Block::Studio),
+            studio,
             synced(&registered.places, say)
         ),
-        HostKind::App if registered.no_game => format!("{}\n\n{}", say(Block::NoGame), say(Block::Studio)),
-        HostKind::App => format!("{}\n\n{}{}", say(Block::Hangar), say(Block::Studio), synced(&registered.places, say)),
+        HostKind::App if registered.no_game => format!("{}\n\n{studio}", say(Block::NoGame)),
+        HostKind::App => format!("{}\n\n{studio}{}", say(Block::Hangar), synced(&registered.places, say)),
         HostKind::Sync => format!(
             "hangar-sync serves {} to Studio. Studios connect from the Hangar button in Studio's Plugins tab, with port \
              {}.\n\n{}\n\n{}",
@@ -251,6 +271,16 @@ fn synced<'a>(places: &[PlaceInfo], say: impl Fn(Block) -> &'a str) -> String {
         let _ = write!(text, "\n\n{}", say(Block::Rojo));
     }
     text
+}
+
+/// What the instructions say of the Studio tools when they come from another server (`proxy`), in
+/// place of Hangar's Studio tools block.
+fn other_studio_tools(name: &str) -> String {
+    format!(
+        "Studio tools come from {name}, which the user picked in Hangar. It reaches Studio through its own plugin and \
+         picks the Studio itself: with several open, make sure it works in your lane's. Before each of its calls Hangar \
+         waits until Studio has your latest file edits; edit synced scripts in their files, never through it."
+    )
 }
 
 /// The game's experiences and their rules, as the instructions put them: which ones there are, a

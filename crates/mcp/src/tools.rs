@@ -124,6 +124,11 @@ fn cached() -> &'static [(Offered, Value)] {
     ALL.get_or_init(all)
 }
 
+/// Whether `name` is one of Hangar's own tools, on any host.
+pub fn hangars(name: &str) -> bool {
+    cached().iter().any(|(_, spec)| spec["name"] == name)
+}
+
 /// Every tool with who offers it, in the order agents see them.
 fn all() -> Vec<(Offered, Value)> {
     let context = json!({"type": "string", "enum": ["edit", "server", "client"], "description": CONTEXT});
