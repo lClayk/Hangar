@@ -341,7 +341,7 @@ mod platform {
         unsafe { IsWindowVisible(window) }.as_bool()
     }
 
-    fn title(window: HWND) -> String {
+    pub(super) fn title(window: HWND) -> String {
         let mut text = [0u16; 2048];
         // SAFETY: `text` is a writable buffer of its own length.
         let length = unsafe { GetWindowTextW(window, &mut text) };
@@ -838,6 +838,18 @@ pub use platform::started;
 #[cfg(windows)]
 pub(crate) fn main_window(pid: u32) -> Option<isize> {
     platform::main_window(pid).map(|window| window.0 as isize)
+}
+
+/// The place a Studio's main window names ("<place> - Roblox Studio"); None while it has none.
+#[cfg(windows)]
+pub(crate) fn window_place(pid: u32) -> Option<String> {
+    let title = platform::title(platform::main_window(pid)?);
+    title.strip_suffix(" - Roblox Studio").map(str::to_string)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn window_place(_pid: u32) -> Option<String> {
+    None
 }
 
 /// `hidden`: whether this Studio's main window is hidden, None when it has none yet. `watch`: keep

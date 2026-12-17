@@ -72,12 +72,14 @@ pub fn save(place: &Place, label: &str, notes: Option<&str>, studios: &Studios) 
         match pick(&listed, place) {
             Picked::One(id) => match vouch(&joined()?, studios) {
                 Joined::Ours => break id,
-                Joined::Strangers(count) => {
+                Joined::Strangers(pids) => {
+                    let named: Vec<String> = pids.iter().map(|pid| stranger(*pid)).collect();
                     return Err(format!(
-                        "Roblox's Studio MCP is joined by {count} Studio process(es) without Hangar's bridge, so \
+                        "Roblox's Studio MCP is joined by Studios without a connected Hangar bridge ({}), so \
                          Hangar can't tell whether the {label} it lists is this Studio or a copy in one of those. \
-                         Close the Studios Import place doesn't list, or restart them so Hangar's bridge loads, \
-                         or save in Studio."
+                         In each, click Hangar in Studio's Plugins tab and Connect, or close it, then save again; \
+                         or save in Studio.",
+                        named.join("; ")
                     ));
                 }
                 Joined::Missing if Instant::now() < waited => thread::sleep(RETRY),
@@ -132,8 +134,8 @@ enum Joined {
     Ours,
     /// `this` has not joined (yet).
     Missing,
-    /// This many joined Studio processes run no Hangar bridge Hangar knows the process of.
-    Strangers(usize),
+    /// These joined Studio processes run no Hangar bridge Hangar knows the process of.
+    Strangers(Vec<u32>),
 }
 
 /// Whether a single Edit-mode match in Roblox's list (see `pick`) can only be `studios.this`.
@@ -143,11 +145,20 @@ enum Joined {
 /// Play mode), so the one match is `this`. A Studio without Hangar's bridge could hold a copy of
 /// the place that both lists name alike, so any such Studio refuses the save.
 fn vouch(joined: &[u32], studios: &Studios) -> Joined {
-    let strangers = joined.iter().filter(|pid| !studios.bridged.contains(pid)).count();
-    match strangers {
-        0 if joined.contains(&studios.this) => Joined::Ours,
-        0 => Joined::Missing,
-        count => Joined::Strangers(count),
+    let strangers: Vec<u32> = joined.iter().copied().filter(|pid| !studios.bridged.contains(pid)).collect();
+    match strangers[..] {
+        [] if joined.contains(&studios.this) => Joined::Ours,
+        [] => Joined::Missing,
+        _ => Joined::Strangers(strangers),
+    }
+}
+
+/// A Studio process Hangar's bridge is not connected in, as a refused save names it: the place its
+/// window shows, and its process ID.
+fn stranger(pid: u32) -> String {
+    match crate::studio_process::window_place(pid) {
+        Some(place) => format!("{place}, process {pid}"),
+        None => format!("process {pid}"),
     }
 }
 
@@ -568,8 +579,8 @@ mod tests {
         assert_eq!(vouch(&[10], &studios), Joined::Ours);
         // Two copies of Lobby.rbxl: this one reports to Hangar but never joined Studio MCP, and 30,
         // without Hangar's bridge, is the one Roblox lists. Its match must not be saved.
-        assert_eq!(vouch(&[30], &studios), Joined::Strangers(1));
-        assert_eq!(vouch(&[10, 30, 31], &studios), Joined::Strangers(2));
+        assert_eq!(vouch(&[30], &studios), Joined::Strangers(vec![30]));
+        assert_eq!(vouch(&[10, 30, 31], &studios), Joined::Strangers(vec![30, 31]));
         // Only Studios Hangar sees joined, but not this one (yet): wait for it, then refuse.
         assert_eq!(vouch(&[20], &studios), Joined::Missing);
         assert_eq!(vouch(&[], &studios), Joined::Missing);
