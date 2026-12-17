@@ -560,6 +560,18 @@ const PROJECT_TEMPLATE: &str = r#"{
   "name": "NAME",
   "tree": {
     "$className": "DataModel",
+    "Workspace": {
+      "Baseplate": {
+        "$className": "Part",
+        "$properties": {
+          "Anchored": true,
+          "Locked": true,
+          "Size": [512, 16, 512],
+          "Position": [0, -8, 0],
+          "Color": [0.4, 0.4, 0.4]
+        }
+      }
+    },
     "ReplicatedStorage": {
       "Shared": { "$path": "src/shared" }
     },
@@ -575,8 +587,8 @@ const PROJECT_TEMPLATE: &str = r#"{
 }
 "#;
 
-/// Make a Rojo project in `folder`: a project file and a script each for the server, the client
-/// and shared code. Refuses a folder that already has a project.
+/// Make a Rojo project in `folder`: a project file with a baseplate to stand on, and a script each
+/// for the server, the client and shared code. Refuses a folder that already has a project.
 fn init(folder: PathBuf) -> Result<(), String> {
     if folder.is_file() {
         return Err(format!("{} is a file, not a folder", folder.display()));
@@ -591,7 +603,8 @@ fn init(folder: PathBuf) -> Result<(), String> {
         ("src/server/init.server.luau", "print(\"Hello from the server\")\n"),
         ("src/client/init.client.luau", "print(\"Hello from the client\")\n"),
         ("src/shared/Hello.luau", "return function()\n\tprint(\"Hello from shared code\")\nend\n"),
-        (".gitignore", "/sourcemap.json\n/*.rbxl\n/*.rbxlx\n/*.rbxm\n/*.rbxmx\n"),
+        // Studio's lock files beside an open place file too.
+        (".gitignore", "/sourcemap.json\n/*.rbxl\n/*.rbxlx\n/*.rbxm\n/*.rbxmx\n*.rbxl.lock\n*.rbxlx.lock\n"),
     ];
     for (path, contents) in files {
         let path = folder.join(path);
@@ -916,8 +929,9 @@ mod tests {
         let folder = dir.path().join("MyGame");
         init(folder.clone()).unwrap();
         let tree = Tree::open(&folder.join("default.project.json")).unwrap();
-        assert!(tree.errors().is_empty());
+        assert!(tree.errors().is_empty(), "{:?}", tree.errors());
         assert!(!tree.build(Format::Rbxl).unwrap().is_empty());
+        assert!(tree.sourcemap(true).to_string().contains("\"Baseplate\""), "something to stand on");
         assert_eq!(project_info(&folder.join("default.project.json")).unwrap().name, "MyGame");
         assert!(init(folder.clone()).is_err());
         let file = folder.join("default.project.json");

@@ -1090,8 +1090,8 @@ with no `windows` crate in its tree.
   rewrites it whenever it changes. File errors are listed on stderr
   but the map is still written, since luau-lsp is better served by most of one; without `--watch`
   they then fail the command.
-- `init [folder]`: a project file with server, client and shared folders, a script in each, and a
-  `.gitignore`.
+- `init [folder]`: a project file with a baseplate, server, client and shared folders, a script in
+  each, and a `.gitignore` that also leaves out Studio's place lock files.
 - `import [folder] [--port N] [--name NAME] [--studio PLACE]`: a project from the place open in
   Studio, through the port's owner when one runs (the app imports into any empty folder, in a game
   or not), else hosting the bridge until a Studio connects. With several Studios connected,
