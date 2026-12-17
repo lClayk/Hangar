@@ -206,10 +206,16 @@ pub(crate) enum ScriptKind {
     Client,
     Plugin,
     Module,
-    /// `.local.luau`, as Roblox's Script Sync names a LocalScript.
+    /// A LocalScript whatever `emitLegacyScripts` says: Rojo's `legacyClientScript`, and
+    /// `.local.luau`, as Roblox's Script Sync names one.
     Local,
-    /// `.legacy.luau`, Script Sync's legacy Script.
+    /// A Script with the Legacy RunContext whatever `emitLegacyScripts` says: Rojo's
+    /// `legacyServerScript`, and Script Sync's `.legacy.luau`.
     Legacy,
+    /// A Script with the Server or Client RunContext whatever `emitLegacyScripts` says: Rojo's
+    /// `runContextServerScript` and `runContextClientScript`.
+    ServerContext,
+    ClientContext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -242,8 +248,10 @@ impl Middleware {
             "clientScript" => Middleware::Script(Client),
             "pluginScript" => Middleware::Script(Plugin),
             "moduleScript" => Middleware::Script(Module),
-            "localScript" => Middleware::Script(Local),
-            "legacyScript" => Middleware::Script(Legacy),
+            "legacyClientScript" | "localScript" => Middleware::Script(Local),
+            "legacyServerScript" | "legacyScript" => Middleware::Script(Legacy),
+            "runContextServerScript" => Middleware::Script(ServerContext),
+            "runContextClientScript" => Middleware::Script(ClientContext),
             "project" => Middleware::Project,
             "jsonModel" => Middleware::JsonModel,
             "json" => Middleware::Json,
@@ -310,9 +318,47 @@ impl Rule {
         let subject = self.subject(path);
         self.exclude.iter().any(|e| e.is_match(subject))
     }
+
+    /// Whether the rule takes the file `path`: Rojo's built-ins by their literal suffix (a
+    /// project's rules still come first), any other by its glob, less its excludes.
+    fn takes(&self, path: &Path, dialect: Dialect) -> bool {
+        if dialect == Dialect::Rojo && self.base.is_none() {
+            let name = path.file_name().map_or(&[][..], |name| name.as_encoded_bytes());
+            return self.suffix.as_ref().is_some_and(|suffix| name.ends_with(suffix.as_bytes()));
+        }
+        self.glob.as_ref().is_some_and(|glob| glob.is_match(self.subject(path))) && !self.excluded(path)
+    }
 }
 
-pub(crate) const DEFAULT_RULES: &[(&str, Middleware)] = {
+/// The name of the instance the file `file_name` makes: without the rule's `suffix`, else without
+/// its last extension.
+fn stem<'f>(suffix: Option<&str>, file_name: &'f str) -> Option<&'f str> {
+    match suffix.and_then(|suffix| file_name.strip_suffix(suffix)) {
+        Some(stem) if !stem.is_empty() => Some(stem),
+        _ => Path::new(file_name).file_stem()?.to_str(),
+    }
+}
+
+/// What a file named `file_name` makes under `dialect`'s built-in rules, which writeback names new
+/// files by: its middleware and the instance's name. None for a file they do not read.
+pub(crate) fn built_in(dialect: Dialect, file_name: &str) -> Option<(Middleware, String)> {
+    let rules = built_ins(dialect);
+    let rule = rules.iter().find(|rule| rule.takes(Path::new(file_name), dialect))?;
+    Some((rule.middleware, stem(rule.suffix.as_deref(), file_name)?.to_string()))
+}
+
+/// Whether a file named `file_name` in a folder makes the folder an instance (or names its meta
+/// file) under `dialect`'s built-in rules: `init.luau`, and Argon's `.src.luau` and `.data.json`.
+pub(crate) fn built_in_init(dialect: Dialect, file_name: &str) -> bool {
+    match dialect {
+        Dialect::Rojo => INIT_FILES.contains(&file_name),
+        Dialect::Argon => {
+            built_ins(dialect).iter().any(|rule| rule.child.as_ref().is_some_and(|c| c.is_match(file_name)))
+        }
+    }
+}
+
+const DEFAULT_RULES: &[(&str, Middleware)] = {
     use Middleware::*;
     use ScriptKind::*;
     &[
@@ -570,14 +616,7 @@ impl Ctx {
     }
 
     fn rule(&self, path: &Path) -> Option<&Rule> {
-        let name = path.file_name()?.as_encoded_bytes();
-        self.rules.iter().find(|rule| {
-            // Rojo's built-ins are literal suffixes. Project rules still take precedence.
-            if self.dialect == Dialect::Rojo && rule.base.is_none() {
-                return rule.suffix.as_ref().is_some_and(|suffix| name.ends_with(suffix.as_bytes()));
-            }
-            rule.glob.as_ref().is_some_and(|glob| glob.is_match(rule.subject(path))) && !rule.excluded(path)
-        })
+        self.rules.iter().find(|rule| rule.takes(path, self.dialect))
     }
 
     /// The file in `dir` (one of `files`, by name) that a rule's `childPattern` makes the
@@ -902,11 +941,7 @@ impl<'a> Builder<'a> {
             None => rule?.middleware,
         };
         let file_name = path.file_name()?.to_str()?;
-        let suffix = rule.and_then(|r| r.suffix.as_deref());
-        let stem = match suffix.and_then(|s| file_name.strip_suffix(s)) {
-            Some(stem) if !stem.is_empty() => stem,
-            _ => Path::new(file_name).file_stem()?.to_str()?,
-        };
+        let stem = stem(rule.and_then(|r| r.suffix.as_deref()), file_name)?;
         let mut node = match middleware {
             Middleware::Ignore | Middleware::InstanceData => return None,
             Middleware::Project => return self.project(ctx, path),
@@ -937,7 +972,14 @@ impl<'a> Builder<'a> {
                 Ok(data_module(docs.first().map(lua::from_yaml).unwrap_or(lua::Data::Nil)))
             })?,
             Middleware::Csv => self.parsed(path, localization_table)?,
-            Middleware::JsonModel => self.parsed(path, |t| json_model(&JsonModel::parse(t)?, true))?,
+            Middleware::JsonModel => {
+                let lenient = ctx.dialect == Dialect::Argon;
+                self.parsed_leaving(path, |b| {
+                    let mut left = Vec::new();
+                    let node = json_model(&JsonModel::parse(text(b)?)?, true, lenient.then_some(&mut left))?;
+                    Ok((node, left))
+                })?
+            }
             Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
             Middleware::Rbxmx => self.parsed_bytes(path, |b| from_dom(&read_xml(b)?))?,
         };
@@ -982,14 +1024,24 @@ impl<'a> Builder<'a> {
 
     /// The node the file `path` parses to, every node of it owned by the file, as cached.
     fn parsed_bytes(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Node, String>) -> Option<Node> {
-        let owned = |mut node: Node| {
+        self.parsed_leaving(path, |b| Ok((parse(b)?, Vec::new())))
+    }
+
+    /// `parsed_bytes` for a file that can leave parts out and still load (see `Parsed::Node`): each
+    /// build that reads it lists them as its errors.
+    fn parsed_leaving(
+        &mut self,
+        path: &Path,
+        parse: impl FnOnce(&[u8]) -> Result<(Node, Vec<String>), String>,
+    ) -> Option<Node> {
+        let owned = |(mut node, left): (Node, Vec<String>)| {
             node.set_owner(path);
-            Parsed::Node(node)
+            Parsed::Node(node, left)
         };
-        match &*self.vfs.load(path, |b| Ok(owned(parse(b)?)))? {
-            Parsed::Node(n) => Some(n.clone()),
-            _ => None,
-        }
+        let parsed = self.vfs.load(path, |b| Ok(owned(parse(b)?)))?;
+        let Parsed::Node(node, left) = &*parsed else { return None };
+        left.iter().for_each(|e| self.error(path, e.clone()));
+        Some(node.clone())
     }
 
     /// Applies a meta file, Rojo's or Argon's. `hint` is the class a project node gives this directory:
@@ -1067,9 +1119,9 @@ fn script(kind: ScriptKind, legacy: bool, source: String) -> Node {
     use ScriptKind::*;
     let (class, run_context) = match (kind, legacy) {
         (Server, true) | (Legacy, _) => ("Script", None),
-        (Server, false) => ("Script", Some("Server")),
+        (Server, false) | (ServerContext, _) => ("Script", Some("Server")),
         (Client, true) | (Local, _) => ("LocalScript", None),
-        (Client, false) => ("Script", Some("Client")),
+        (Client, false) | (ClientContext, _) => ("Script", Some("Client")),
         (Plugin, _) => ("Script", Some("Plugin")),
         (Module, _) => ("ModuleScript", None),
     };
@@ -1203,9 +1255,11 @@ fn localization_table(text: &str) -> Result<Node, String> {
     Ok(node)
 }
 
-/// A `.model.json` instance. Property errors fail the whole file, so it keeps its last good content.
-/// A child without a name is named after its class, as in Rojo.
-fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
+/// A `.model.json` instance. Under Rojo's rules a property or attribute that does not read fails
+/// the whole file, so it keeps its last good content, as `rojo build` fails; under Argon's (`left`
+/// given) it is left out and listed there, and the rest loads, as Argon reads it. A child without
+/// a name is named after its class, as in Rojo.
+fn json_model(model: &JsonModel, root: bool, mut left: Option<&mut Vec<String>>) -> Result<Node, String> {
     let name = match (&model.name, root) {
         (_, true) => "",
         (Some(name), false) => name,
@@ -1214,20 +1268,27 @@ fn json_model(model: &JsonModel, root: bool) -> Result<Node, String> {
     let mut node = Node::new(name, &model.class_name);
     node.rojo_id = model.id.clone().filter(|_| root);
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
-    if let Some((_, e)) = errors.into_iter().next() {
-        return Err(e);
-    }
+    let mut errors: Vec<String> = errors.into_iter().map(|(_, e)| e).collect();
     if !model.attributes.is_empty() {
-        let mut errors = Vec::new();
         value::attributes(node.attributes_mut(), &model.attributes, &mut errors);
-        if let Some(e) = errors.into_iter().next() {
-            return Err(e);
+    }
+    match left.as_deref_mut() {
+        Some(left) => left.extend(errors.into_iter().map(|e| format!("{}: {e}", node_name(&node, root)))),
+        None => {
+            if let Some(e) = errors.into_iter().next() {
+                return Err(e);
+            }
         }
     }
     for child in &model.children {
-        node.children.push(Arc::new(json_model(child, false)?));
+        node.children.push(Arc::new(json_model(child, false, left.as_deref_mut())?));
     }
     Ok(node)
+}
+
+/// How a `.model.json` error names its instance: a child by its name, the file's root as the root.
+fn node_name(node: &Node, root: bool) -> &str {
+    if root { "the root" } else { &node.name }
 }
 
 /// Reads an XML model, keeping properties the reflection database does not know yet (a newer

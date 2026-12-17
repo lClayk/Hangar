@@ -1,11 +1,13 @@
 //! Turns property and attribute values written in project, meta and JSON model files into typed
 //! values, the way Rojo reads them: either fully qualified (`{"Vector3": [1, 2, 3]}`) or implicit
-//! (`[1, 2, 3]`), where the property's type comes from the reflection database.
+//! (`[1, 2, 3]`), where the property's type comes from the reflection database. Implicit forms
+//! Argon writes and Rojo lacks (keypoint lists, BrickColor names, Faces as names, ...) read too.
 
 use rbx_dom_weak::types::{
-    Attributes, BinaryString, CFrame, Color3, Color3uint8, Content, ContentId, Enum, Font, FontStyle, FontWeight,
-    MaterialColors, Matrix3, NumberRange, Rect, Tags, UDim, UDim2, Variant, VariantType, Vector2, Vector2int16,
-    Vector3, Vector3int16,
+    Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, Content, ContentId,
+    CustomPhysicalProperties, Enum, Faces, Font, FontStyle, FontWeight, MaterialColors, Matrix3, NumberRange,
+    NumberSequence, PhysicalProperties, Ray, Rect, Region3, Region3int16, SharedString, Tags, UDim, UDim2, Variant,
+    VariantType, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 use rbx_reflection::{DataType, PropertyDescriptor, PropertyKind, PropertySerialization, Scriptability};
 use serde_json::{Map, Value};
@@ -87,6 +89,16 @@ pub(crate) fn saved_unwritable(class: &str, property: &str) -> bool {
         let saved = matches!(serialization(prop), Some(Serializes | SerializesAs(_)));
         saved && matches!(prop.scriptability, Scriptability::None | Scriptability::Custom)
     })
+}
+
+/// Whether place files keep `class.property`, a Color3, as a byte color (a part's `Color`, saved
+/// as `Color3uint8`).
+fn saved_as_bytes(class: &str, property: &str) -> bool {
+    let saved_as = descriptor(class, property).and_then(|(_, prop)| match serialization(prop)? {
+        PropertySerialization::SerializesAs(name) => Some(name),
+        _ => None,
+    });
+    saved_as.is_some_and(|name| matches!(property_type(class, name), Some(DataType::Value(VariantType::Color3uint8))))
 }
 
 /// A property place files never save, which builds and patches would drop without a word, and
@@ -281,6 +293,15 @@ pub(crate) fn property(class: &str, property: &str, value: &Value) -> Result<Var
     }
     let ty = property_type(class, property)
         .ok_or_else(|| format!("unknown property {class}.{property}; write its value with an explicit type"))?;
+    // Argon writes a color place files keep as bytes (a part's Color) as 0 to 255, and reads one
+    // back so when any channel is above 1.
+    if matches!(ty, DataType::Value(VariantType::Color3))
+        && saved_as_bytes(class, property)
+        && let Some(channels) = numbers::<3>(value).filter(|channels| channels.iter().any(|c| *c > 1.0))
+    {
+        let [r, g, b] = channels.map(|c| (c / 255.0) as f32);
+        return Ok(Color3::new(r, g, b).into());
+    }
     implicit(&ty, value).ok_or_else(|| {
         let expected = match ty {
             DataType::Enum(name) => format!("an Enum.{name} name or number"),
@@ -374,6 +395,38 @@ fn udim(value: &Value) -> Option<UDim> {
     numbers::<2>(value).map(|[s, o]| UDim::new(s as f32, o as i32))
 }
 
+/// Two lists of `N` numbers, `[[1, 2, 3], [4, 5, 6]]`, as Argon writes a Ray or a Region3.
+fn pair<const N: usize>(value: &Value) -> Option<[[f64; N]; 2]> {
+    let [a, b] = value.as_array()?.as_slice() else { return None };
+    Some([numbers::<N>(a)?, numbers::<N>(b)?])
+}
+
+fn vector3([x, y, z]: [f64; 3]) -> Vector3 {
+    Vector3::new(x as f32, y as f32, z as f32)
+}
+
+fn vector3int16([x, y, z]: [f64; 3]) -> Vector3int16 {
+    Vector3int16::new(x as i16, y as i16, z as i16)
+}
+
+/// Custom physical properties as an object of their components, as Argon writes them; without
+/// `acousticAbsorption` it is 1, as in Roblox.
+fn physical(map: &Map<String, Value>) -> Option<CustomPhysicalProperties> {
+    let component = |key: &str| Some(map.get(key)?.as_f64()? as f32);
+    let acoustic = match map.get("acousticAbsorption") {
+        Some(value) => value.as_f64()? as f32,
+        None => 1.0,
+    };
+    Some(CustomPhysicalProperties::new(
+        component("density")?,
+        component("friction")?,
+        component("elasticity")?,
+        component("frictionWeight")?,
+        component("elasticityWeight")?,
+        acoustic,
+    ))
+}
+
 fn implicit(ty: &DataType, value: &Value) -> Option<Variant> {
     let ty = match ty {
         DataType::Enum(name) => {
@@ -422,7 +475,35 @@ fn implicit(ty: &DataType, value: &Value) -> Option<Variant> {
             .map(|[a, b, c, d]| Rect::new(Vector2::new(a as f32, b as f32), Vector2::new(c as f32, d as f32)))?
             .into(),
         VariantType::CFrame => cframe(value)?.into(),
+        // Argon writes an empty one as "null".
+        VariantType::OptionalCFrame if value.as_str() == Some("null") => Variant::OptionalCFrame(None),
         VariantType::OptionalCFrame => Variant::OptionalCFrame(Some(cframe(value)?)),
+        // Argon's forms, which Rojo has no implicit form for: lists of keypoints, names, nested
+        // lists and plain strings.
+        VariantType::ColorSequence => ColorSequence { keypoints: serde_json::from_value(value.clone()).ok()? }.into(),
+        VariantType::NumberSequence => NumberSequence { keypoints: serde_json::from_value(value.clone()).ok()? }.into(),
+        VariantType::PhysicalProperties => match value {
+            Value::String(text) if text == "Default" => PhysicalProperties::Default,
+            Value::Object(map) => PhysicalProperties::Custom(physical(map)?),
+            _ => return None,
+        }
+        .into(),
+        VariantType::BrickColor => match value {
+            Value::String(name) => BrickColor::from_name(name)?,
+            Value::Number(n) => BrickColor::from_number(u16::try_from(n.as_u64()?).ok()?)?,
+            _ => return None,
+        }
+        .into(),
+        VariantType::Faces => serde_json::from_value::<Faces>(value.clone()).ok()?.into(),
+        VariantType::Axes => serde_json::from_value::<Axes>(value.clone()).ok()?.into(),
+        VariantType::Ray => {
+            pair::<3>(value).map(|[origin, direction]| Ray::new(vector3(origin), vector3(direction)))?.into()
+        }
+        VariantType::Region3 => pair::<3>(value).map(|[min, max]| Region3::new(vector3(min), vector3(max)))?.into(),
+        VariantType::Region3int16 => {
+            pair::<3>(value).map(|[min, max]| Region3int16::new(vector3int16(min), vector3int16(max)))?.into()
+        }
+        VariantType::SharedString => SharedString::new(value.as_str()?.as_bytes().to_vec()).into(),
         VariantType::Font => {
             let map = value.as_object()?;
             let family = map.get("family")?.as_str()?;
@@ -485,6 +566,62 @@ mod tests {
         assert_eq!(font, Ok(Font::new("rbxasset://x.json", FontWeight::Bold, FontStyle::Normal).into()));
         assert!(property("Part", "Material", &json!("NotAMaterial")).is_err());
         assert!(property("Part", "NoSuchProperty", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn argons_implicit_forms_read_as_argon_writes_them() {
+        use rbx_dom_weak::types::{ColorSequenceKeypoint, NumberSequenceKeypoint};
+        let keypoints = json!([{ "time": 0, "color": [1, 0, 0] }, { "time": 1, "color": [0, 0, 1] }]);
+        let colors = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+            ],
+        };
+        assert_eq!(property("ParticleEmitter", "Color", &keypoints), Ok(colors.into()));
+        let sizes = json!([{ "time": 0, "value": 1, "envelope": 0 }, { "time": 1, "value": 2, "envelope": 0.5 }]);
+        let point = NumberSequenceKeypoint::new;
+        let sizes_read = NumberSequence { keypoints: vec![point(0.0, 1.0, 0.0), point(1.0, 2.0, 0.5)] };
+        assert_eq!(property("ParticleEmitter", "Size", &sizes), Ok(sizes_read.into()));
+
+        assert_eq!(
+            property("Part", "CustomPhysicalProperties", &json!("Default")),
+            Ok(PhysicalProperties::Default.into())
+        );
+        let custom =
+            json!({ "density": 0.5, "friction": 1, "elasticity": 0, "frictionWeight": 50, "elasticityWeight": 25 });
+        let custom_read = CustomPhysicalProperties::new(0.5, 1.0, 0.0, 50.0, 25.0, 1.0);
+        assert_eq!(
+            property("Part", "CustomPhysicalProperties", &custom),
+            Ok(PhysicalProperties::Custom(custom_read).into())
+        );
+
+        let blue = BrickColor::from_name("Electric blue").unwrap();
+        assert_eq!(property("SpawnLocation", "TeamColor", &json!("Electric blue")), Ok(blue.into()));
+        assert_eq!(
+            property("SpawnLocation", "TeamColor", &json!(1032)),
+            Ok(BrickColor::from_number(1032).unwrap().into())
+        );
+        assert!(property("SpawnLocation", "TeamColor", &json!("Not a color")).is_err());
+
+        let (top_front, x_z) = (Faces::from_bits(2 | 32).unwrap(), Axes::from_bits(1 | 4).unwrap());
+        assert_eq!(property("Handles", "Faces", &json!(["Top", "Front"])), Ok(top_front.into()));
+        assert_eq!(property("ArcHandles", "Axes", &json!(["X", "Z"])), Ok(x_z.into()));
+
+        let region = Region3int16::new(Vector3int16::new(0, 0, 0), Vector3int16::new(4, 8, 4));
+        assert_eq!(property("Terrain", "MaxExtents", &json!([[0, 0, 0], [4, 8, 4]])), Ok(region.into()));
+        assert_eq!(
+            property("Model", "WorldPivotData", &json!("null")),
+            Ok(Variant::OptionalCFrame(None)),
+            "an empty OptionalCFrame"
+        );
+
+        // A part's Color is saved as bytes: Argon writes it 0 to 255, and anything above 1 reads so.
+        let grey = property("Part", "Color", &json!([163, 162, 165])).unwrap();
+        assert_eq!(grey, Color3::new(163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0).into());
+        assert_eq!(property("Part", "Color", &json!([1, 0.5, 0])), Ok(Color3::new(1.0, 0.5, 0.0).into()));
+        // A float color kept as floats stays as written.
+        assert_eq!(property("Lighting", "Ambient", &json!([2, 0, 0])), Ok(Color3::new(2.0, 0.0, 0.0).into()));
     }
 
     #[test]

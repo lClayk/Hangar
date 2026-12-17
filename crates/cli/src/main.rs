@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
 use hangar_core::discover::{project_file, project_files};
-use hangar_server::{Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, plugin};
+use hangar_server::{
+    Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect, plugin,
+};
 use hangar_sync::{Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -273,7 +275,7 @@ fn build(args: Args) -> Result<(), String> {
     let out = args.values.get("--output").ok_or("build needs -o FILE (.rbxl, .rbxlx, .rbxm or .rbxmx)")?;
     let format =
         Format::of(Path::new(out)).ok_or_else(|| format!("{out}: build writes .rbxl, .rbxlx, .rbxm or .rbxmx"))?;
-    let bytes = Tree::open(&folder.join(&file))?.build(format)?;
+    let bytes = Tree::open_as(&folder.join(&file), hangar_dialect(&folder))?.build(format)?;
     std::fs::write(out, &bytes).map_err(|e| format!("Could not write {out}: {e}"))?;
     println!("Built {out} ({} KB)", bytes.len().div_ceil(1024));
     Ok(())
@@ -284,7 +286,7 @@ fn sourcemap(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let all = args.switches.contains("--include-non-scripts");
     let out = args.values.get("--output").map(PathBuf::from);
-    let tree = Tree::open(&folder.join(&file))?;
+    let tree = Tree::open_as(&folder.join(&file), hangar_dialect(&folder))?;
     let write = move |map: &serde_json::Value| match &out {
         Some(out) => {
             std::fs::write(out, map.to_string()).map_err(|e| format!("Could not write {}: {e}", out.display()))

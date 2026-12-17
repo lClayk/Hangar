@@ -279,7 +279,7 @@ pub struct Tree {
     legacy: bool,
     /// Each project node's `$path` and the `emitLegacyScripts` it is read with (see `legacy_in`).
     legacies: HashMap<PathBuf, bool>,
-    /// The root project's `servePlaceIds` and `blockedPlaceIds`.
+    /// The root project's place rules (`servePlaceIds`, `blockedPlaceIds`, `placeId`, `gameId`).
     places: PlaceRules,
     /// The folder roblox-ts compiles the project into, when it is a roblox-ts project: writeback
     /// leaves it alone (see `project::roblox_ts_out`).

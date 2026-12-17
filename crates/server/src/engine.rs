@@ -1171,14 +1171,30 @@ pub fn file_stem(name: &str) -> String {
 /// The place file (rbxl) the project in `folder` builds when synced in `mode`, in process and with
 /// no token or `HangarId`s, for publishing or for an agent.
 pub fn place_file(folder: &Path, mode: &SyncMode) -> Result<Vec<u8>, String> {
-    Tree::open_as(&folder.join(project_file(folder)?), dialect(mode))?.build(Format::Rbxl)
+    let rules = match mode {
+        SyncMode::Hangar => hangar_dialect(folder),
+        mode => dialect(mode),
+    };
+    Tree::open_as(&folder.join(project_file(folder)?), rules)?.build(Format::Rbxl)
 }
 
-/// Whose rules read a project synced in `mode`: Argon's when Argon syncs it, else Rojo's, as
-/// Hangar's own sync reads one. Every tree Hangar builds or maps for a place uses its place's.
+/// Whose rules read a project synced in `mode`: Argon's when Argon syncs it, else Rojo's. Every
+/// tree Hangar builds or maps for a place uses its place's; Hangar sync's own are the toolchain's
+/// (see `hangar_dialect`).
 pub fn dialect(mode: &SyncMode) -> Dialect {
     match mode {
         SyncMode::Argon => Dialect::Argon,
+        _ => Dialect::Rojo,
+    }
+}
+
+/// Whose rules Hangar sync (the app's and `hangar-sync`'s) reads the project in `folder` with:
+/// Argon's when a toolchain file in it or above it lists Argon, as the app picks Argon mode for
+/// such a place (`discover::project`), else Rojo's. So an Argon project reads the same whichever
+/// syncs it, and writeback names new files as Argon reads them.
+pub fn hangar_dialect(folder: &Path) -> Dialect {
+    match hangar_core::discover::project(folder, None).mode {
+        Some((SyncMode::Argon, _)) => Dialect::Argon,
         _ => Dialect::Rojo,
     }
 }
@@ -1464,7 +1480,7 @@ impl Server {
             (target.folder.clone(), target.generation.clone())
         };
         let project = self.find_project(id)?;
-        let tree = Tree::open(&folder.join(&project))
+        let tree = Tree::open_as(&folder.join(&project), hangar_dialect(&folder))
             .map_err(|error| format!("Sync could not start: {error}"))
             .inspect_err(|error| self.log(id, error))?;
         let (roots, errors) = (tree.watched_roots(), tree.errors());

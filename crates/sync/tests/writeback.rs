@@ -4,8 +4,8 @@ mod common;
 
 use std::path::Path;
 
-use common::{UTIL, id, open, open_fixture};
-use hangar_sync::{Change, FileAction, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
+use common::{UTIL, id, open, open_fixture, read};
+use hangar_sync::{Change, Dialect, FileAction, Format, ID_ATTRIBUTE, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
 use rbx_dom_weak::types::{Attributes, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
@@ -1026,6 +1026,38 @@ fn a_property_the_files_set_by_another_name_is_written_back_as_it_reads() {
     assert_eq!(property(&reread, &panel, "BackgroundTransparency"), Some(Variant::Float32(1.0)));
 }
 
+#[test]
+fn an_attribute_removed_in_studio_stays_removed_where_the_files_keep_attributes_as_a_property() {
+    // Argon writes attributes inside "properties", in meta and model files alike.
+    let kept = r#"{ "Attributes": { "Open": true, "Speed": 5 } }"#;
+    let dir = project(&[
+        ("Door.server.luau", "print('door')"),
+        ("Door.meta.json", &format!(r#"{{ "properties": {kept}, "attributes": {{ "Rojo_Id": "door" }} }}"#)),
+        ("Gate.model.json", &format!(r#"{{ "className": "Part", "properties": {kept} }}"#)),
+    ]);
+    let mut tree = open(dir.path());
+    let (door, gate) = (id(&tree, "ServerScriptService/Door"), id(&tree, "ServerScriptService/Gate"));
+    let open_only = || attributes(&[("Open", Variant::Bool(true))]);
+    let door_copy = model(InstanceBuilder::new("Script").with_name("Door").with_property("Attributes", open_only()));
+    let gate_copy = model(InstanceBuilder::new("Part").with_name("Gate").with_property("Attributes", open_only()));
+    let done = write_back(dir.path(), &mut tree, |_| {
+        vec![
+            Change::Properties { id: door.clone(), model: Some(door_copy) },
+            Change::Properties { id: gate.clone(), model: Some(gate_copy) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let reread = open(dir.path());
+    let names = |id: &str| -> Vec<String> {
+        match property(&reread, id, "Attributes") {
+            Some(Variant::Attributes(a)) => a.iter().map(|(k, _)| k.clone()).filter(|k| k != ID_ATTRIBUTE).collect(),
+            other => panic!("attributes: {other:?}"),
+        }
+    };
+    assert_eq!(names(&door), ["Open", "Rojo_Id"], "a reference attribute stays");
+    assert_eq!(names(&gate), ["Open"]);
+}
+
 /// A property of the instance `id` as the files give it to Studio.
 fn property(tree: &Tree, id: &str, key: &str) -> Option<Variant> {
     let [added] = &tree.subtree(id)[..] else { panic!("one subtree") };
@@ -1269,4 +1301,78 @@ fn a_script_added_in_a_nested_project_is_named_by_that_projects_emit_legacy_scri
         }
         assert_eq!(node["className"], "Script", "{path}");
     }
+}
+
+/// The class and RunContext (0 for Legacy or none) of the instance named `name` in a built tree.
+fn script_class(dom: &WeakDom, name: &str) -> (String, u32) {
+    let instance = dom.descendants().find(|i| i.name == name).unwrap();
+    let context = match instance.properties.get(&"RunContext".into()) {
+        Some(Variant::Enum(context)) => context.to_u32(),
+        _ => 0,
+    };
+    (instance.class.to_string(), context)
+}
+
+#[test]
+fn new_files_are_named_by_the_rules_the_place_reads_them_with() {
+    let module =
+        || model(InstanceBuilder::new("ModuleScript").with_name("Lamp.local").with_property("Source", "return 1"));
+    let plugin = || {
+        model(
+            InstanceBuilder::new("Script")
+                .with_name("Tool")
+                .with_property("Source", "print(1)")
+                .with_property("RunContext", Enum::from_u32(3)),
+        )
+    };
+    let add = |tree: &Tree| {
+        let at = id(tree, "ServerScriptService");
+        vec![added(at.clone(), module()), added(at, plugin())]
+    };
+    // Rojo reads Lamp.local.luau as a LocalScript named Lamp, and has a plugin script file.
+    let dir = project(&[]);
+    let done = write_back(dir.path(), &mut open(dir.path()), add);
+    assert!(done.skipped.len() == 1 && done.skipped[0].reason.contains("would not read back"), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Tool.plugin.luau"), "print(1)");
+    // Argon reads it as this ModuleScript, and has no plugin file, so the meta file holds the RunContext.
+    let dir = project(&[]);
+    let file = dir.path().join("default.project.json");
+    let done = write_back(dir.path(), &mut Tree::open_as(&file, Dialect::Argon).unwrap(), add);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Lamp.local.luau"), "return 1");
+    assert_eq!(text(dir.path(), "src/Tool.server.luau"), "print(1)");
+    assert_eq!(json(dir.path(), "src/Tool.meta.json"), json!({ "properties": { "RunContext": "Plugin" } }));
+    let dom = read(&Tree::open_as(&file, Dialect::Argon).unwrap().build(Format::Rbxl).unwrap());
+    assert_eq!(script_class(&dom, "Lamp.local"), ("ModuleScript".into(), 0));
+    assert_eq!(script_class(&dom, "Tool"), ("Script".into(), 3));
+}
+
+#[test]
+fn where_legacy_scripts_are_off_new_scripts_are_written_as_rojo_reads_them_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = r#"{"name": "MyGame", "emitLegacyScripts": false,
+        "tree": {"$className": "DataModel", "ServerScriptService": {"$path": "src"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), game).unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let hud = InstanceBuilder::new("LocalScript").with_name("Hud").with_property("Source", "print('hud')");
+    let old = InstanceBuilder::new("Script")
+        .with_name("Old")
+        .with_property("Source", "print('old')")
+        .with_property("RunContext", Enum::from_u32(0));
+    let done = write_back(dir.path(), &mut open(dir.path()), |tree| {
+        let at = id(tree, "ServerScriptService");
+        vec![added(at.clone(), model(hud)), added(at, model(old))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    // Rojo reads a .client.luau there as a Client Script and has no LocalScript file, so a model holds it.
+    assert_eq!(
+        json(dir.path(), "src/Hud.model.json"),
+        json!({ "className": "LocalScript", "properties": { "Source": "print('hud')" } })
+    );
+    // A .server.luau is a Server Script there, so the meta file keeps the Legacy RunContext.
+    assert_eq!(text(dir.path(), "src/Old.server.luau"), "print('old')");
+    assert_eq!(json(dir.path(), "src/Old.meta.json"), json!({ "properties": { "RunContext": "Legacy" } }));
+    let dom = read(&open(dir.path()).build(Format::Rbxl).unwrap());
+    assert_eq!(script_class(&dom, "Hud"), ("LocalScript".into(), 0));
+    assert_eq!(script_class(&dom, "Old"), ("Script".into(), 0));
 }

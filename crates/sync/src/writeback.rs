@@ -29,7 +29,7 @@ use crate::dom::is_reference_attribute;
 use crate::journal::Journal;
 use crate::project::parse_json;
 use crate::props::Props;
-use crate::snapshot::{DEFAULT_RULES, Node, from_dom};
+use crate::snapshot::{Dialect, Node, built_in, built_in_init, enum_item, from_dom};
 use crate::watch::fingerprint;
 use crate::{ID_ATTRIBUTE, Id, Patch, Tree, dom, value};
 
@@ -899,7 +899,9 @@ impl<'a> Plan<'a> {
                 };
                 self.push(CONTENT, Op::Write { path, bytes: text.into_bytes() });
             }
-            Where::File(path) => self.meta(id, meta_for(node, &path), &node.class, false, changes)?,
+            Where::File(path) => {
+                self.meta(id, meta_for(self.tree.dialect, node, &path), &node.class, false, changes)?
+            }
             Where::Dir(dir) => {
                 // A directory without an init script reads its init.meta.json as a Folder's unless
                 // it names its class, as in Rojo, so a service's `$path` folder gets "className".
@@ -924,15 +926,11 @@ impl<'a> Plan<'a> {
         let at = self.tree.instance_path(id).unwrap_or_default();
         for (key, value) in changes {
             if key == "Attributes" {
-                let mut attributes = match &value {
+                let attributes = match &value {
                     Some(Variant::Attributes(a)) => self.attributes_json(&at, a),
                     _ => Map::new(),
                 };
-                keep_references(map.get("attributes"), &mut attributes);
-                match attributes.is_empty() {
-                    true => drop(map.remove("attributes")),
-                    false => drop(map.insert("attributes".into(), Value::Object(attributes))),
-                }
+                put_attributes(&mut map, "properties", attributes);
                 continue;
             }
             if key == "Tags" {
@@ -1033,10 +1031,10 @@ impl<'a> Plan<'a> {
                 // The new name must read back as this instance: a ModuleScript named "Main.server"
                 // would come back as a Script named "Main". (Files a custom sync rule names are
                 // left to that rule.)
-                if file_for(&node.name, suffix).is_ok() {
-                    file_for(new, suffix)?;
+                if file_for(self.tree.dialect, &node.name, suffix).is_ok() {
+                    file_for(self.tree.dialect, new, suffix)?;
                 }
-                let meta = meta_for(node, &file);
+                let meta = meta_for(self.tree.dialect, node, &file);
                 let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
                 let meta_name = format!("{new}{}", ending.unwrap_or(".meta.json"));
                 if meta.is_file() {
@@ -1106,7 +1104,7 @@ impl<'a> Plan<'a> {
         match place {
             Where::Model { file, root } if root != id => drop(self.model(&file, &root).removed.insert(id.into())),
             Where::Model { file, .. } | Where::File(file) => {
-                let meta = meta_for(node, &file);
+                let meta = meta_for(self.tree.dialect, node, &file);
                 self.forgotten.extend(former_of(node, &file, false));
                 self.push(REMOVE, Op::Delete { path: file });
                 if meta.is_file() {
@@ -1295,7 +1293,7 @@ impl<'a> Plan<'a> {
                 return Ok(());
             }
             Where::Project => return Err(self.declared()),
-            Where::File(path) => meta_for(node, &path),
+            Where::File(path) => meta_for(self.tree.dialect, node, &path),
             Where::Dir(dir) => dir_meta(node, &dir),
         };
         let mut map = self.read_meta(&meta)?;
@@ -1319,7 +1317,7 @@ impl<'a> Plan<'a> {
         let to = Some(dir.clone());
         self.push(ADD, Op::Move { from: file.to_path_buf(), dir: to.clone(), name: format!("init{suffix}") });
         // A change after this one may write it first (see `metas`).
-        let meta = meta_for(node, file);
+        let meta = meta_for(self.tree.dialect, node, file);
         self.metas.insert(meta.clone());
         self.push(ADD, Op::Move { from: meta, dir: to, name: "init.meta.json".into() });
         self.converted.insert(id.into(), dir.clone());
@@ -1337,11 +1335,12 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// Plan the files for a new instance in `dir`: a script file (a directory with an init file
-    /// when it has children), a directory for a Folder, a directory with `className` in its
-    /// `init.meta.json` for anything else that holds scripts or `holds` synced instances moving
-    /// in, else a `.model.json`, or an `.rbxm` when JSON cannot hold it. Children whose names
-    /// would share a file keep their parent in one model file, as Rojo's syncback does.
+    /// Plan the files for a new instance in `dir`, named by the tree's dialect: a script file (a
+    /// directory with an init file when it has children), a directory for a Folder, a directory
+    /// with `className` in its `init.meta.json` for anything else that holds scripts or `holds`
+    /// synced instances moving in, else a `.model.json`, or an `.rbxm` when JSON cannot hold it.
+    /// Children whose names would share a file keep their parent in one model file, as Rojo's
+    /// syncback does, and so does a script no script file reads back as (see `script_suffix`).
     fn create(&mut self, dir: &Path, dom: &WeakDom, r: Ref, holds: bool) -> Result<(), String> {
         let instance = dom.get_by_ref(r).expect("children exist");
         let name = instance.name.as_str();
@@ -1351,23 +1350,29 @@ impl<'a> Plan<'a> {
         let children = instance.children().to_vec();
         let apart = !shared_names(dom, &children);
         let former = self.former(dir, name, class);
-        if is_script(class) && (children.is_empty() || apart) {
+        let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
+        let dialect = self.tree.dialect;
+        let script = is_script(class).then(|| script_suffix(class, context, self.tree.legacy_in(dir), dialect));
+        // A script no script file reads back as goes into a model file.
+        if let Some((suffix, implied)) = script.flatten().filter(|_| children.is_empty() || apart) {
             let source = match props.remove("Source") {
                 Some(Variant::String(source)) => source,
                 Some(Variant::BinaryString(bytes)) => String::from_utf8_lossy(bytes.as_ref()).into_owned(),
                 _ => String::new(),
             };
-            let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
-            let (suffix, implied) = script_suffix(class, context, self.tree.legacy_in(dir));
-            if implied.is_some() && implied == context {
+            // A RunContext the suffix does not give stays in the meta file, Legacy (the default,
+            // which `kept` leaves out) included.
+            if implied == context {
                 props.remove("RunContext");
+            } else if context.is_none() {
+                props.insert("RunContext".into(), enum_item("RunContext", "Legacy"));
             }
             let suffix = match former {
                 Some(Form::Lua) => suffix.strip_suffix('u').unwrap_or(suffix),
                 _ => suffix,
             };
             let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
-                true => (None, dir.join(file_for(name, suffix)?), dir.join(format!("{name}.meta.json"))),
+                true => (None, dir.join(file_for(dialect, name, suffix)?), dir.join(format!("{name}.meta.json"))),
                 false => {
                     let folder = dir.join(name);
                     (Some(folder.clone()), folder.join(format!("init{suffix}")), folder.join("init.meta.json"))
@@ -1380,6 +1385,7 @@ impl<'a> Plan<'a> {
                 self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
         } else if apart
+            && !is_script(class)
             && (class == "Folder"
                 || ((holds || former == Some(Form::Dir) || holds_script(dom, r)) && fits_json(class, &props)))
         {
@@ -1396,18 +1402,18 @@ impl<'a> Plan<'a> {
             collect_refs(dom, r, &mut inside);
             match dom_json(dom, r, true, &inside).filter(|_| former != Some(Form::Xml)) {
                 None if former == Some(Form::Xml) => {
-                    let path = dir.join(file_for(name, ".rbxmx")?);
+                    let path = dir.join(file_for(dialect, name, ".rbxmx")?);
                     self.claim(&path)?;
                     let bytes = dom::write_xml(dom, &[r]).map_err(|e| format!("could not write: {e}"))?;
                     self.push(ADD, Op::Write { path, bytes });
                 }
                 Some(json) => {
-                    let path = dir.join(file_for(name, ".model.json")?);
+                    let path = dir.join(file_for(dialect, name, ".model.json")?);
                     self.claim(&path)?;
                     self.push(ADD, Op::Write { path, bytes: pretty(&json) });
                 }
                 None => {
-                    let path = dir.join(file_for(name, ".rbxm")?);
+                    let path = dir.join(file_for(dialect, name, ".rbxm")?);
                     self.claim(&path)?;
                     self.push(ADD, Op::Write { path, bytes: dom::write(dom, &[r])? });
                 }
@@ -1495,7 +1501,7 @@ impl<'a> Plan<'a> {
             && !crosses
         {
             let name = file_name(&path);
-            let meta = meta_for(node, &path);
+            let meta = meta_for(self.tree.dialect, node, &path);
             let file = matches!(from, Where::File(_));
             // Claimed, so another move or a new instance of this batch cannot land on it: a move
             // replaces what is there.
@@ -1727,11 +1733,8 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
                     }
                 }
             }
-            keep_references(map.get("attributes"), &mut attributes);
-            match attributes.is_empty() {
-                true => drop(map.remove("attributes")),
-                false => drop(map.insert("attributes".into(), Value::Object(attributes))),
-            }
+            let properties_key = key(map, "properties", "Properties");
+            put_attributes(map, properties_key, attributes);
             continue;
         }
         let properties_key = key(map, "properties", "Properties");
@@ -2075,6 +2078,29 @@ fn keep_references(old: Option<&Value>, new: &mut Map<String, Value>) {
     if let Some(Value::Object(old)) = old {
         let kept = old.iter().filter(|(key, _)| is_reference_attribute(key));
         new.extend(kept.map(|(key, value)| (key.clone(), value.clone())));
+    }
+}
+
+/// Put Studio's `attributes` in a meta or model JSON object `map`, under "attributes", with Rojo's
+/// reference attributes as the file held them. Argon keeps attributes as a property ("Attributes"
+/// in `properties_key`), which is folded in and goes: left there, one Studio removed would read
+/// back.
+fn put_attributes(map: &mut Map<String, Value>, properties_key: &str, mut attributes: Map<String, Value>) {
+    let properties = map.get_mut(properties_key).and_then(Value::as_object_mut);
+    let mut old = match properties.and_then(|properties| properties.remove("Attributes")) {
+        Some(Value::Object(nested)) => nested,
+        _ => Map::new(),
+    };
+    if let Some(Value::Object(top)) = map.get("attributes") {
+        old.extend(top.clone());
+    }
+    keep_references(Some(&Value::Object(old)), &mut attributes);
+    match attributes.is_empty() {
+        true => drop(map.remove("attributes")),
+        false => drop(map.insert("attributes".into(), Value::Object(attributes))),
+    }
+    if map.get(properties_key).and_then(Value::as_object).is_some_and(Map::is_empty) {
+        map.remove(properties_key);
     }
 }
 
@@ -2526,9 +2552,9 @@ fn is_model_file(name: &str) -> bool {
 /// The meta file beside `file` for its instance: the one the loader read, else a new one named as
 /// the loader looks for it, after the instance (`Main.meta.json` for `Main.server.luau`, whatever
 /// sync rule named it).
-fn meta_for(node: &Node, file: &Path) -> PathBuf {
+fn meta_for(dialect: Dialect, node: &Node, file: &Path) -> PathBuf {
     // A project node's name is its key in the project file, not the file's.
-    let name = if node.declared { instance_name(file) } else { node.name.clone() };
+    let name = if node.declared { instance_name(dialect, file) } else { node.name.clone() };
     node.meta.clone().unwrap_or_else(|| file.with_file_name(format!("{name}.meta.json")))
 }
 
@@ -2588,38 +2614,44 @@ fn check_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// The name Rojo's built-in rules give the instance a file makes: `Main` for `Main.server.luau`.
-fn instance_name(file: &Path) -> String {
-    let name = file_name(file);
-    DEFAULT_RULES
-        .iter()
-        .find_map(|(suffix, _)| name.strip_suffix(*suffix))
-        .filter(|stem| !stem.is_empty())
-        .map_or_else(|| file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), str::to_string)
+/// The name `dialect`'s built-in rules give the instance a file makes: `Main` for
+/// `Main.server.luau`.
+fn instance_name(dialect: Dialect, file: &Path) -> String {
+    let stem = || file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    built_in(dialect, &file_name(file)).map_or_else(stem, |(_, name)| name)
 }
 
-/// `name` + `suffix` as a file name, if Rojo's rules read it back as `name` with that suffix
-/// (a ModuleScript named "Door.server" would come back as a Script named "Door").
-fn file_for(name: &str, suffix: &str) -> Result<String, String> {
+/// `name` + `suffix` as a file name, if `dialect`'s built-in rules read it back as an instance
+/// named `name` made as any file with that suffix is (under Rojo's, a ModuleScript named
+/// "Door.server" would come back as a Script named "Door"), and not as its folder's init.
+fn file_for(dialect: Dialect, name: &str, suffix: &str) -> Result<String, String> {
     let file = format!("{name}{suffix}");
-    let rule = DEFAULT_RULES.iter().find(|(extension, _)| file.ends_with(*extension));
-    match rule {
-        Some((rule_suffix, _)) if *rule_suffix == suffix => Ok(file),
+    let made = built_in(dialect, &format!("_{suffix}")).map(|(middleware, _)| middleware);
+    match built_in(dialect, &file) {
+        Some((middleware, read)) if Some(middleware) == made && read == name && !built_in_init(dialect, &file) => {
+            Ok(file)
+        }
         _ => Err(format!("a file named {file} would not read back as {name}")),
     }
 }
 
-/// The file suffix for a new script, and the RunContext that suffix already gives it.
-fn script_suffix(class: &str, context: Option<&str>, legacy: bool) -> (&'static str, Option<&'static str>) {
-    match (class, context, legacy) {
+/// The file suffix for a new script, and the RunContext that suffix already gives it (None for
+/// Legacy); None when no script file reads back as one, as a LocalScript where `emitLegacyScripts`
+/// is off (Rojo's built-ins have no `.local` form). Only Rojo reads `.plugin`; elsewhere a Script
+/// keeps a RunContext its suffix does not give in its meta file.
+fn script_suffix(
+    class: &str,
+    context: Option<&str>,
+    legacy: bool,
+    dialect: Dialect,
+) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match (class, context, legacy) {
         ("ModuleScript", ..) => (".luau", None),
         ("LocalScript", _, true) => (".client.luau", None),
-        ("LocalScript", _, false) => (".local.luau", None),
-        (_, Some("Plugin"), _) => (".plugin.luau", Some("Plugin")),
-        (_, Some("Server"), false) => (".server.luau", Some("Server")),
+        ("LocalScript", _, false) => return None,
+        (_, Some("Plugin"), _) if dialect == Dialect::Rojo => (".plugin.luau", Some("Plugin")),
         (_, Some("Client"), false) => (".client.luau", Some("Client")),
-        (_, _, false) => (".legacy.luau", None),
-        // A Script with a RunContext keeps it in its meta file.
+        (_, _, false) => (".server.luau", Some("Server")),
         (_, _, true) => (".server.luau", None),
-    }
+    })
 }

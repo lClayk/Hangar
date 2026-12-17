@@ -369,6 +369,44 @@ fn custom_script_suffixes_and_exclusions_survive_a_refresh() {
 }
 
 #[test]
+fn rojos_script_uses_make_their_class_and_run_context_whatever_emit_legacy_scripts_says() {
+    let uses = [
+        ("Door", "legacyServerScript", ("Script", 0)),
+        ("Hud", "legacyClientScript", ("LocalScript", 0)),
+        ("Gate", "runContextServerScript", ("Script", 1)),
+        ("Lamp", "runContextClientScript", ("Script", 2)),
+    ];
+    let rules: Vec<String> = uses
+        .iter()
+        .map(|(name, used, _)| format!(r#"{{"pattern": "*.{name}.luau", "use": "{used}", "suffix": ".{name}.luau"}}"#))
+        .collect();
+    for legacy in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let project = format!(
+            r#"{{"name": "MyGame", "emitLegacyScripts": {legacy}, "syncRules": [{}],
+                "tree": {{"$className": "DataModel", "ServerScriptService": {{"$path": "src"}}}}}}"#,
+            rules.join(",")
+        );
+        write(&dir.path().join("default.project.json"), &project);
+        for (name, ..) in uses {
+            write(&dir.path().join(format!("src/{name}.{name}.luau")), "print(1)");
+        }
+        let tree = open(dir.path());
+        assert!(tree.errors().is_empty(), "{:?}", tree.errors());
+        let dom = common::read(&tree.build(Format::Rbxl).unwrap());
+        for (name, used, (class, context)) in uses {
+            let instance = dom.descendants().find(|i| i.name == name).unwrap();
+            let read = match instance.properties.get(&"RunContext".into()) {
+                Some(Variant::Enum(context)) => context.to_u32(),
+                _ => 0,
+            };
+            assert_eq!((instance.class.as_str(), read), (class, context), "{used}, emitLegacyScripts {legacy}");
+        }
+    }
+}
+
+#[test]
 fn a_nested_project_does_not_take_its_parents_sync_rules() {
     // As in Rojo: a project's syncRules apply to its own files, not to a nested project's.
     let dir = tempfile::tempdir().unwrap();
@@ -1183,9 +1221,33 @@ fn argon_sync_rules_map_to_middleware_and_skip_what_has_none() {
     assert_eq!((find("Pack?").class.as_str(), find("Lamp.local").class.as_str()), ("ModuleScript", "ModuleScript"));
     let tags = find("Src").properties.get(&"Tags".into()).cloned();
     assert_eq!(tags, Some(Variant::Tags(vec!["Synced".to_string()].into())));
-    // Hangar and Rojo places keep Rojo's rules.
+    // Rojo's rules read it everywhere else: Rojo places, and Hangar ones whose toolchain lists no
+    // Argon (`hangar_server::hangar_dialect`).
     let rojo = Tree::open(&project).unwrap();
     assert!(!has(&rojo, "Src/Guide") && has(&rojo, "Src/Lamp") && !has(&rojo, "Src/Pack?"), "{}", rojo.hydrate());
+}
+
+#[test]
+fn a_bad_model_json_value_fails_the_file_under_rojo_and_only_itself_under_argon() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    let project = dir.path().join("default.project.json");
+    write(&project, r#"{ "name": "MyGame", "tree": { "$path": "src" } }"#);
+    let lamp = r#"{ "className": "Part", "properties": { "Anchored": true, "Size": "big" },
+        "children": [{ "name": "Bulb", "className": "PointLight", "properties": { "Brightness": "x", "Range": 12 } }] }"#;
+    write(&dir.path().join("src/Lamp.model.json"), lamp);
+    let rojo = Tree::open(&project).unwrap();
+    assert!(!has(&rojo, "Lamp"), "{}", rojo.hydrate());
+    assert_eq!(rojo.errors().len(), 1, "{:?}", rojo.errors());
+    let argon = Tree::open_as(&project, Dialect::Argon).unwrap();
+    let errors: Vec<String> = argon.errors().into_iter().map(|e| e.message).collect();
+    let listed = |what: &str| errors.iter().any(|e| e.contains(what));
+    assert!(errors.len() == 2 && listed("Part.Size") && listed("Bulb: PointLight.Brightness"), "{errors:?}");
+    let dom = common::read(&argon.build(Format::Rbxm).unwrap());
+    let prop = |name: &str, key: &str| {
+        dom.descendants().find(|i| i.name == name).unwrap().properties.get(&key.into()).cloned()
+    };
+    assert_eq!((prop("Lamp", "Anchored"), prop("Bulb", "Range")), (Some(true.into()), Some(12.0f32.into())));
 }
 
 #[test]

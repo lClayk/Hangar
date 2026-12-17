@@ -32,13 +32,19 @@ pub struct ProjectInfo {
     pub places: PlaceRules,
 }
 
-/// Which places a project syncs with, as Rojo restricts serving it.
+/// Which places a project syncs with, as Rojo restricts serving it, and the place it names as its
+/// own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlaceRules {
-    /// `servePlaceIds`: when set, only Studios open on these places sync.
+    /// `servePlaceIds` (Argon's `placeIds`): when set, only Studios open on these places sync.
     pub serve: Option<Vec<u64>>,
     /// `blockedPlaceIds`: Studios open on these places never sync.
     pub blocked: Vec<u64>,
+    /// `placeId`: the published place the project is (Rojo gives it to the Studio it serves).
+    pub place: Option<u64>,
+    /// `gameId`: its experience (Rojo gives it to the Studio it serves; Argon syncs only Studios of
+    /// that experience).
+    pub game: Option<u64>,
 }
 
 impl PlaceRules {
@@ -181,9 +187,25 @@ impl Project {
             Some(Value::Null) | None => Ok(None),
             Some(_) => Err(format!("{key} must be an array")),
         };
+        // An ID as a number, or as text (Argon's documentation writes `gameId` that way).
+        let id = |key: &str| match map.get(key) {
+            Some(Value::Null) | None => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .map(Some)
+                .ok_or_else(|| format!("{key} must be an ID")),
+        };
+        // Argon's `placeIds` is `servePlaceIds`, but an empty list there limits nothing.
+        let serve = match place_ids("servePlaceIds")? {
+            Some(ids) => Some(ids),
+            None => place_ids("placeIds")?.filter(|ids| !ids.is_empty()),
+        };
         let places = PlaceRules {
-            serve: place_ids("servePlaceIds")?,
+            serve,
             blocked: place_ids("blockedPlaceIds")?.unwrap_or_default(),
+            place: id("placeId")?,
+            game: id("gameId")?,
         };
         let tree = ProjectNode::parse(map.get("tree").ok_or("the project has no \"tree\"")?, "tree")?;
         // Argon calls globIgnorePaths ignoreGlobs, and emitLegacyScripts legacyScripts. Rojo refuses a
@@ -332,5 +354,26 @@ impl JsonModel {
                 None => Vec::new(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places(keys: &str) -> PlaceRules {
+        let text = format!(r#"{{ "name": "MyGame", {keys} "tree": {{ "$className": "DataModel" }} }}"#);
+        Project::parse(&text, Path::new("default.project.json")).unwrap().places
+    }
+
+    #[test]
+    fn argons_place_ids_limit_like_serve_place_ids_and_the_projects_own_ids_are_kept() {
+        assert_eq!(places(r#""placeIds": [123456],"#).serve, Some(vec![123456]));
+        // An empty list limits nothing in Argon; Rojo's servePlaceIds wins over it.
+        assert_eq!(places(r#""placeIds": [],"#).serve, None);
+        assert_eq!(places(r#""servePlaceIds": [1], "placeIds": [2],"#).serve, Some(vec![1]));
+        let own = places(r#""placeId": 123456, "gameId": "654321","#);
+        assert_eq!((own.place, own.game), (Some(123456), Some(654321)));
+        assert_eq!(own.refusal(1), None, "neither limits which Studios sync yet");
     }
 }
