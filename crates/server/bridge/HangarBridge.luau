@@ -2454,6 +2454,26 @@ local function sendable(answer: any): any
 	}
 end
 
+-- Whether taking the project's IDs failed, so it warns once.
+local placeIdsRefused = false
+
+-- Take the project's placeId and gameId as this place's own (hangar-sync serve, as rojo serve
+-- gives them), so DataStores and other services answer as in that experience.
+local function takePlaceIds(ids: any)
+	local ok, problem = pcall(function()
+		if type(ids.game) == "number" and ids.game ~= game.GameId then
+			game:SetUniverseId(ids.game)
+		end
+		if type(ids.place) == "number" and ids.place ~= game.PlaceId then
+			game:SetPlaceId(ids.place)
+		end
+	end)
+	if not ok and not placeIdsRefused then
+		placeIdsRefused = true
+		warn(`Hangar could not give this place the project's placeId and gameId: {problem}`)
+	end
+end
+
 local function poll(context: string, mine: number)
 	polling = true
 	local edit = context == "edit"
@@ -2599,6 +2619,9 @@ local function poll(context: string, mine: number)
 		end
 		if edit and body then
 			offerRojo(body.rojo)
+		end
+		if edit and body and type(body.placeIds) == "table" then
+			takePlaceIds(body.placeIds)
 		end
 		local keepChanged = false
 		if edit then

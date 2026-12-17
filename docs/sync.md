@@ -537,8 +537,12 @@ reach it, but it gets no hydrate, no patches and no writeback, and is not one of
 Studios (`SyncStatus::studios`); a barrier for a call there fails with the refusal. The target's
 log says why once. An unpublished place
 (PlaceId 0, such as a place file Hangar built) always syncs. An edit to the rules takes effect on
-each Studio's next poll. `placeId` and `gameId` are read and kept (`PlaceRules::place`, `game`),
-but limit nothing yet.
+each Studio's next poll. Under `hangar-sync serve`, a Studio that syncs the project, matched the
+files and picked its side takes the project's `placeId` and `gameId` as its own (`placeIds` in the
+poll answer; the bridge calls `game:SetUniverseId` and `SetPlaceId`), as `rojo serve` gives them, so
+DataStores and other services answer there as in that experience. List the `placeId` in
+`servePlaceIds` when you set both. The app never does (`Host::sets_place_ids`): a lane's Studio
+would then reach a live game's data.
 
 ### Import place
 

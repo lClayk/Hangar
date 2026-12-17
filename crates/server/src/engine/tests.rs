@@ -19,6 +19,8 @@ struct TestHost {
     output_studio: Mutex<Option<u32>>,
     /// How often bridges came or went (see `Host::bridges_changed`).
     bridges_changed: std::sync::atomic::AtomicUsize,
+    /// See `Host::sets_place_ids`.
+    sets_place_ids: std::sync::atomic::AtomicBool,
 }
 
 impl TestHost {
@@ -57,6 +59,9 @@ impl Host for Arc<TestHost> {
     }
     fn bridges_changed(&self) {
         self.bridges_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn sets_place_ids(&self) -> bool {
+        self.sets_place_ids.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1444,6 +1449,36 @@ fn a_studio_on_a_place_the_project_refuses_takes_tools_but_does_not_sync() {
     assert!(synced.contains("does not sync: the project's blockedPlaceIds lists place 123456"), "{synced}");
     let refused = "Not syncing this Studio: the project's blockedPlaceIds lists place 123456";
     assert_eq!(server.logs(&place).iter().filter(|l| l.text == refused).count(), 1, "said once");
+}
+
+#[test]
+fn a_synced_studio_takes_the_projects_place_ids_only_where_the_host_gives_them() {
+    let (dir, server, host, lane) = hangar_lane();
+    let folder = dir.path().join("game");
+    let project = r#"{"name": "Game", "placeId": 123456, "gameId": "654321",
+        "tree": {"$className": "DataModel", "ServerScriptService": {"$className": "ServerScriptService",
+        "Main": {"$path": "src/main.server.luau"}}}}"#;
+    std::fs::write(folder.join("default.project.json"), project).unwrap();
+    let sync = server.lock().targets[&lane].hangar.clone().unwrap();
+    server.on_files(&lane, &sync, vec![std::path::absolute(folder.join("default.project.json")).unwrap()]);
+    // As `hangar-sync serve` routes it, the Studio stays on its target whatever place it reports.
+    host.places.lock().unwrap().push((123456, None, lane.clone()));
+    let matched = |place_id, game_id| Poll {
+        hydrated: Some(Hydrated { matched: 2, missing: 0, extra: 0 }),
+        place_id,
+        game_id,
+        ..writer(None, HYDRATED_BRIDGE)
+    };
+    server.report_bridge(1, matched(0, None), None);
+    // The app never gives them: a lane would reach the live game's DataStores.
+    assert_eq!(server.place_ids_for(1), None);
+    host.sets_place_ids.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ids = Some(json!({"place": 123456, "game": 654321}));
+    assert_eq!(server.place_ids_for(1), ids);
+    server.report_bridge(1, matched(123456, None), None);
+    assert_eq!(server.place_ids_for(1), ids, "until it reports both");
+    server.report_bridge(1, matched(123456, Some(654321)), None);
+    assert_eq!(server.place_ids_for(1), None);
 }
 
 #[test]

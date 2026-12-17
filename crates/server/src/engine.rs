@@ -517,6 +517,13 @@ pub trait Host: Send + Sync + 'static {
     fn bridge_keeps_cursor(&self, _bridge: u64) -> bool {
         false
     }
+    /// Whether an Edit Studio that syncs a project setting `placeId` or `gameId` takes them as its own
+    /// (game:SetPlaceId, SetUniverseId), as `rojo serve` gives them, so DataStores and other services
+    /// answer there as in that experience. `hangar-sync serve`, whose user wrote them; never the app,
+    /// whose lanes would then reach a live game's data.
+    fn sets_place_ids(&self) -> bool {
+        false
+    }
     /// Open `file`, the Luau file of a synced script the user opened in Studio, in their editor, as
     /// their setting allows. True when it does, so the bridge closes Studio's own editor for it.
     fn open_script(&self, _file: &Path) -> bool {
@@ -1790,6 +1797,23 @@ impl Server {
             answer.insert("owned".into(), tree);
         }
         answer
+    }
+
+    /// The project's `placeId` and `gameId` for an Edit Studio that syncs it, matched the files and
+    /// picked its side, while it reports others (see `Host::sets_place_ids`).
+    fn place_ids_for(&self, bridge: u64) -> Option<Value> {
+        if !self.host.sets_place_ids() {
+            return None;
+        }
+        let state = self.lock();
+        let b = state.bridges.get(&bridge)?;
+        let target = b.target.as_ref().and_then(|t| state.targets.get(t)).filter(|t| t.hangar.is_some())?;
+        if !b.syncs() || b.sync.at.is_none() || b.sync.hydrating || b.sync.choosing {
+            return None;
+        }
+        let (place, game) = (target.places.place, target.places.game);
+        let differs = place.is_some_and(|place| place != b.place.0) || game.is_some_and(|game| game != b.place.1);
+        differs.then(|| json!({ "place": place, "game": game }))
     }
 
     /// Whether a bridge that sends its Studio's edits back should: its target syncs with two-way
@@ -3419,6 +3443,9 @@ impl Server {
                 }
                 if let Some(on) = self.writeback_for(id) {
                     answer.insert("writeback".into(), json!(on));
+                }
+                if let Some(ids) = self.place_ids_for(id) {
+                    answer.insert("placeIds".into(), ids);
                 }
                 answer.extend(self.connection_answer(id));
                 // It polls again at once; its silence counts from here (see `live`).
