@@ -26,7 +26,9 @@ pub(crate) enum Parsed {
         hash: u64,
         text: Arc<str>,
     },
-    Node(Node),
+    /// A file's instance, and what it left out (a `.model.json` property Argon skips), which each
+    /// build that reads it lists.
+    Node(Node, Vec<String>),
     Meta(Meta),
     Project(Project),
 }

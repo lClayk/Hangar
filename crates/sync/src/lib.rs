@@ -279,8 +279,10 @@ pub struct Tree {
     legacy: bool,
     /// Each project node's `$path` and the `emitLegacyScripts` it is read with (see `legacy_in`).
     legacies: HashMap<PathBuf, bool>,
-    /// The root project's `servePlaceIds` and `blockedPlaceIds`.
+    /// The root project's place rules (`servePlaceIds`, `blockedPlaceIds`, `placeId`, `gameId`).
     places: PlaceRules,
+    /// What the root project leaves to Studio, which writeback does not write.
+    syncback: Arc<project::Syncback>,
     /// The folder roblox-ts compiles the project into, when it is a roblox-ts project: writeback
     /// leaves it alone (see `project::roblox_ts_out`).
     compiled: Option<PathBuf>,
@@ -322,6 +324,7 @@ impl Tree {
             legacy: true,
             legacies: HashMap::new(),
             places: PlaceRules::default(),
+            syncback: Arc::default(),
             compiled: None,
             index: OnceLock::new(),
             by_file: OnceLock::new(),
@@ -356,11 +359,12 @@ impl Tree {
         let mut builder = Builder::new(&mut self.vfs, self.dialect);
         let root = builder.build(&self.project_file);
         let (errors, roots) = (std::mem::take(&mut builder.errors), std::mem::take(&mut builder.roots));
-        let (legacy, places) = (builder.legacy, std::mem::take(&mut builder.places));
+        let (legacy, places, syncback) =
+            (builder.legacy, std::mem::take(&mut builder.places), std::mem::take(&mut builder.syncback));
         let legacies = std::mem::take(&mut builder.legacies);
         // A failed root project loads nothing, so pruning would drop its own error too.
         if let Some(new) = &root {
-            (self.legacy, self.places, self.legacies) = (legacy, places, legacies);
+            (self.legacy, self.places, self.syncback, self.legacies) = (legacy, places, syncback, legacies);
             self.compiled = self.project_file.parent().and_then(project::roblox_ts_out);
             self.vfs.prune(reach);
             self.build_errors = errors.into_iter().map(|(path, message)| FileError { path, message }).collect();

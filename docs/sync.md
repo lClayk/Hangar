@@ -13,7 +13,9 @@ connects.
   turns it into a `Patch`, builds place and model files, writes the sourcemap. It follows Rojo 7's
   rules, including `emitLegacyScripts` defaulting to true (`.client.luau` is a LocalScript unless a
   project sets it to false), a nested project starting from its own `syncRules` and
-  `emitLegacyScripts` rather than its parent's, Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
+  `emitLegacyScripts` rather than its parent's, the script `use` values of `syncRules`
+  (`legacyServerScript`, `legacyClientScript`, `runContextServerScript`, `runContextClientScript`,
+  whatever `emitLegacyScripts` says), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
   project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
   properties newer than its reflection database. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
@@ -298,7 +300,9 @@ Who owns what, and so where an edit goes:
 
 - Script file: its Source and name. `.meta.json` (or a folder's `init.meta.json`): properties,
   attributes and tags of the instance beside it. An edit goes to the meta file the instance was
-  read from, a `.meta.jsonc` or an Argon InstanceData file included. A project node with a `$path` keeps its properties
+  read from, a `.meta.jsonc` or an Argon InstanceData file included. Attributes go under its
+  `attributes` key, and ones it kept as a `properties.Attributes` value move there, so one Studio
+  deleted stays deleted. A project node with a `$path` keeps its properties
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
@@ -307,10 +311,15 @@ Who owns what, and so where an edit goes:
   edit changed (refs between its instances kept, no pivots added). A model file is rewritten only
   when Studio sends an edit inside it, so one whose instances Studio never changed keeps its bytes,
   even where Studio would save it differently.
-- A new instance under a folder the files own: a new file. Scripts get `.luau` with the suffix their
-  class, `RunContext` and the `emitLegacyScripts` of the project that reads the folder call for (a
+- A new instance under a folder the files own: a new file, named by the rules the tree is read
+  with (Rojo's or Argon's) so it reads back as what it is. Scripts get `.luau` with the suffix
+  their class, `RunContext` and the `emitLegacyScripts` of the project that reads the folder call for (a
   `.server` or `.client` script moved into a project with another setting is written new there, and
-  a folder holding one is not moved); a Folder, or a container (such as a Ctrl+G
+  a folder holding one is not moved); a `RunContext` no suffix gives goes in the meta file: Legacy
+  beside `.server.luau` where `emitLegacyScripts` is off, Plugin under Argon's rules, which have no
+  `.plugin` file. Where it is off a LocalScript has no script file, so it goes to a `.model.json`.
+  A name that would read back as another instance (a ModuleScript named `Door.server`, or
+  `Door.local` under Rojo's rules) is refused. A Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
   value, the subtree has refs inside it, or two children share a name. A script file that gains a
@@ -341,6 +350,17 @@ Who owns what, and so where an edit goes:
   written there). So is a reference to an instance outside sync, or to one that cannot take a
   `Rojo_Id` (declared in the project file without `$id`, or sharing its id with another). Terrain voxels and a
   LocalizationTable's entries are not written either; save them into a model file by hand.
+- Left to Studio, and heard like what the project declares: what the root project's syncback
+  settings leave there, as Rojo's and Argon's syncback do (`Syncback` in `project.rs`). Rojo's
+  `syncbackRules` take `ignoreTrees` (instance paths from below the root, with what is in them),
+  `ignorePaths` (globs on file paths from the project's folder; `!` re-includes, the last match
+  wins) and `ignoreProperties` (by class, subclasses included); Argon's `syncback` takes
+  `ignoreGlobs` (or `excludeGlobs`), `ignoreNames` (or `skipInstanceNames`), `ignoreClasses` and
+  `ignoreProperties` (of every class). A glob `X/**` matches `X` too. An edit, rename, move or
+  removal of such an instance is refused, and a new one is not written; one inside a new subtree is
+  left out, and Studio learns it is not synced. Properties they name are left out of what is
+  written, the rest of the same copy still is. Use files still sets them from the files, as in
+  both tools, and a hydrate and closing a lane count them like any unwritten edit.
 
 Values go in the implicit form where Rojo 7 reads one (`[1, 2, 3]` for a Vector3, none for a UDim,
 UDim2 or NumberRange), else fully qualified; each is read back with the same rules the loader uses,
@@ -480,13 +500,15 @@ syncs. The lock goes when its Studio closes.
 
 ### Place rules
 
-A project's `servePlaceIds` and `blockedPlaceIds` hold as in Rojo: a Studio on a published place
+A project's `servePlaceIds` (or Argon's `placeIds`, where an empty list limits nothing) and
+`blockedPlaceIds` hold as in Rojo: a Studio on a published place
 the first leaves out or the second lists stays connected, so Studio tools, run_luau and playtests
 reach it, but it gets no hydrate, no patches and no writeback, and is not one of the target's
 Studios (`SyncStatus::studios`); a barrier for a call there fails with the refusal. The target's
 log says why once. An unpublished place
 (PlaceId 0, such as a place file Hangar built) always syncs. An edit to the rules takes effect on
-each Studio's next poll.
+each Studio's next poll. `placeId` and `gameId` are read and kept (`PlaceRules::place`, `game`),
+but limit nothing yet.
 
 ### Import place
 
@@ -726,9 +748,13 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   file in a folder whose name it matches that folder's init, as `init.server.luau` is; under Rojo's
   rules a model type has no init file, so a rule with both is skipped the same way. Project nodes
   take Argon's `$tags` and `$keepUnknowns` (`$ignoreUnknownInstances`) in every mode.
-- An Argon place's tree is read with Argon's rules (`Tree::open_as` with `Dialect::Argon`); Hangar
-  and Rojo places keep Rojo's (`hangar_server::dialect`). That goes for every tree Hangar reads for a
-  place: the map above, a local build Studio opens, `sync build`, a publish and `check`'s sourcemap.
+- An Argon place's tree is read with Argon's rules (`Tree::open_as` with `Dialect::Argon`), and so is
+  a Hangar place's whose toolchain (rokit, aftman or foreman) lists Argon, as the app would pick
+  Argon mode for it (`hangar_server::hangar_dialect`): Hangar sync, its writeback and a publish
+  read it as Argon does, and so do `hangar-sync build` and `sourcemap`. Rojo places, and Hangar
+  ones without Argon, keep Rojo's (`hangar_server::dialect`). That goes for every tree Hangar reads
+  for a place: the map above, a local build Studio opens, `sync build`, a publish and `check`'s
+  sourcemap (which reads a Hangar place by Rojo's rules still).
   Pull builds with Rojo's, as `rojo syncback` reads the project that way. A project without `syncRules` gets Argon's built-ins, in Argon's
   order (`ARGON_RULES` in `snapshot.rs`, from `default_sync_rules` in Argon's `constants.rs`):
   `*.data.json` and `*.meta.json` meta files (`.data.json` and `init.meta.json` in a folder), Luau
@@ -736,7 +762,12 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   `.json`, `.toml`, `.yaml`/`.yml`, `.msgpack`, `.model.json`, `.rbxm` and `.rbxmx`, each with an
   `init.<ext>` that makes its folder that instance (a model's holding the folder's other files).
   Argon has no `.jsonc`, `.plugin`, `.local` or `.legacy` forms, so `Door.local.luau` is a
-  ModuleScript named `Door.local`. A project with `syncRules` uses those alone, and a nested project
+  ModuleScript named `Door.local`. A `.model.json` value that does not read is left out and listed
+  while the rest of the file loads, as Argon reads it; under Rojo's rules it fails the file, as
+  `rojo build` does. Every project also reads the implicit values Argon writes: keypoint lists for
+  sequences, `"Default"` or an object for PhysicalProperties, a BrickColor's name or number, Faces
+  and Axes as lists of names, a part's `Color` as 0-255 bytes (when a channel is over 1), Ray and
+  Region3 as nested lists, `"null"` for an empty OptionalCFrame, and a SharedString as text. A project with `syncRules` uses those alone, and a nested project
   starts afresh from its own rules (or the built-ins), `ignoreGlobs` and `legacyScripts`.
   A Rojo or Argon server that had come up and stops by itself starts again, at most 3
   times a minute.
