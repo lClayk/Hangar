@@ -1,20 +1,27 @@
 //! hangar-sync: Hangar Sync without the Hangar app. Serves a Rojo project to Studio through the
-//! Hangar bridge plugin, both ways, and builds place files and sourcemaps. The same server, plugin
-//! and protocol as the app (`hangar_server`); see docs/sync.md.
+//! Hangar bridge plugin, both ways, builds place files and sourcemaps, and runs Luau and playtests
+//! in the Studio it serves. The same server, plugin and protocol as the app (`hangar_server`); see
+//! docs/sync.md.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use hangar_control::{Client, ClientError, ClientInfo, ControlServer, ImportFolder, Register, SyncCall, SyncReply};
+use hangar_control::{
+    Call, Client, ClientError, ClientInfo, ControlServer, ImportFolder, LuauContext, LuauResult, OutputLine, Playtest,
+    ReadOutput, Register, RunLuau, SessionId, StudioCall, StudioTool, SyncCall, SyncReply,
+};
+use hangar_core::Level;
 use hangar_core::discover::{project_file, project_files};
 use hangar_server::{
     Attach, BRIDGE_PORT, Connection, Event, Host, OutputBatch, Poll, Route, Server, TargetId, hangar_dialect, plugin,
 };
-use hangar_sync::{Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
+use hangar_sync::{FileError, Format, PlaceRules, ProjectInfo, Tree, Watcher, is_project_file, project_info};
+use serde_json::{Value, json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,18 +31,34 @@ hangar-sync: Hangar Sync without the Hangar app
 Usage: hangar-sync <command> [options]
 
 Commands:
-  serve [project] [--port N]       Sync a Rojo project with Studio, both ways, and keep
-                                   sourcemap.json current (port 34881 by default)
-  build [project] -o FILE          Build a .rbxl, .rbxlx, .rbxm or .rbxmx
+  serve [project] [--port N] [--one-way]
+                                   Sync a Rojo project with Studio, both ways (files to Studio
+                                   only with --one-way), and keep sourcemap.json current (port
+                                   34881 by default)
+  build [project] -o FILE [--watch]
+                                   Build a .rbxl, .rbxlx, .rbxm or .rbxmx, again on every change
+                                   with --watch
+  build [project] --plugin NAME [--watch]
+                                   Build an .rbxm or .rbxmx into Studio's Plugins folder
   sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]
                                    Write Rojo's sourcemap.json shape (stdout without -o)
   init [folder]                    Make a new Rojo project
   import [folder] [--port N] [--name NAME] [--studio PLACE]
                                    Make a project from the place open in Studio
+  run CODE|FILE [--port N] [--context edit|server|client] [--timeout S]
+                                   Run Luau in the connected Studio; print what it printed and
+                                   returned
+  playtest start|stop [--players N] [--port N]
+                                   Start or stop a playtest (0 players: the server only; 1 by
+                                   default)
+  playtest run [CODE|FILE] [--players N] [--port N] [--timeout S]
+                                   Start a playtest, run the code in its server, stop it, and
+                                   print its Output
   plugin install                   Install the Hangar bridge plugin into Studio
 
   [project] is a folder with a *.project.json, or the file itself; the current folder by default.
-  In Studio, click Hangar in the toolbar, then Connect, with the same port.
+  In Studio, click Hangar in the toolbar, then Connect, with the same port. run and playtest go
+  through what serves the port: hangar-sync serve, or the Hangar app.
 
 Options:
   -h, --help       Show this
@@ -59,11 +82,13 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     match command.as_str() {
-        "serve" => serve(Args::parse(rest, &["--port"], &[])?),
-        "build" => build(Args::parse(rest, &["--output"], &[])?),
+        "serve" => serve(Args::parse(rest, &["--port"], &["--one-way"])?),
+        "build" => build(Args::parse(rest, &["--output", "--plugin"], &["--watch"])?),
         "sourcemap" => sourcemap(Args::parse(rest, &["--output"], &["--watch", "--include-non-scripts"])?),
         "init" => init(Args::parse(rest, &[], &[])?.folder()?),
         "import" => import(Args::parse(rest, &["--port", "--name", "--studio"], &[])?),
+        "run" => run_luau(Args::parse(rest, &["--port", "--context", "--timeout"], &[])?),
+        "playtest" => playtest(rest),
         "plugin" if rest.first().is_some_and(|sub| sub == "install") => install_plugin(),
         "plugin" => Err("Usage: hangar-sync plugin install".into()),
         "-h" | "--help" | "help" => {
@@ -146,6 +171,12 @@ impl Args {
             None => Ok(BRIDGE_PORT),
             Some(port) => port.parse().ok().filter(|port| *port > 0).ok_or_else(|| format!("{port} is not a port")),
         }
+    }
+
+    /// The option `name` as a number, when given.
+    fn number<T: FromStr>(&self, name: &str) -> Result<Option<T>, String> {
+        let parse = |value: &String| value.parse().map_err(|_| format!("{name} takes a number, not {value}"));
+        self.values.get(name).map(parse).transpose()
     }
 }
 
@@ -235,17 +266,22 @@ fn listen(server: &Arc<Server>, port: u16) -> Result<(), String> {
     server.listen(port).map_err(|e| in_use(port, e))
 }
 
-/// Serve the project until Ctrl+C: two-way sync, a live sourcemap.json, and the control API for
-/// agents (see docs/sync.md, Attach).
+/// Serve the project until Ctrl+C: two-way sync (files to Studio only with --one-way), a live
+/// sourcemap.json, and the control API for agents (see docs/sync.md, Attach).
 fn serve(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let port = args.port()?;
+    let two_way = !args.switches.contains("--one-way");
     let ProjectInfo { name, places } = project_info(&folder.join(&file))?;
     let id = TargetId::place(&name);
     let cli = Cli { target: Some(id.clone()), name: name.clone(), places, refused: Mutex::default() };
     let server = Server::new(server_dir()?, cli);
     listen(&server, port)?;
     server.add_target(&id, &folder, Some(file.clone()));
+    if !two_way {
+        // Before the sync starts, so no Studio ever watches for edits to send.
+        server.set_writeback(&id, false)?;
+    }
     server.start(&id)?;
     let control = ControlServer::start_for_bridge(Arc::new(Attach::new(Arc::clone(&server), id.clone())), port)
         .map_err(|e| format!("Could not start the control API: {e}"))?;
@@ -262,7 +298,9 @@ fn serve(args: Args) -> Result<(), String> {
 
     println!("Serving {name} ({file}) on port {port}");
     println!("In Studio: click Hangar in the toolbar, then Connect on port {port}.");
-    if let Some(journal) = server.status(&id).and_then(|s| s.sync.journal) {
+    if !two_way {
+        println!("One-way: Studio edits stay in Studio.");
+    } else if let Some(journal) = server.status(&id).and_then(|s| s.sync.journal) {
         println!("Studio edits are written to the files; earlier versions go to {}", journal.display());
     }
     // Sleeps until a Studio is due to time out or something changes.
@@ -270,18 +308,126 @@ fn serve(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Build the project into a file, refusing while any file has an error; with --watch again on
+/// every change, until Ctrl+C.
 fn build(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
-    let out = args.values.get("--output").ok_or("build needs -o FILE (.rbxl, .rbxlx, .rbxm or .rbxmx)")?;
-    let format =
-        Format::of(Path::new(out)).ok_or_else(|| format!("{out}: build writes .rbxl, .rbxlx, .rbxm or .rbxmx"))?;
-    let bytes = Tree::open_as(&folder.join(&file), hangar_dialect(&folder))?.build(format)?;
-    std::fs::write(out, &bytes).map_err(|e| format!("Could not write {out}: {e}"))?;
-    println!("Built {out} ({} KB)", bytes.len().div_ceil(1024));
+    let (out, format) = build_output(&args)?;
+    let tree = Tree::open_as(&folder.join(&file), hangar_dialect(&folder))?;
+    let built = write_build(&tree, &folder, &out, format);
+    if !args.switches.contains("--watch") {
+        return built;
+    }
+    if let Err(error) = built {
+        eprintln!("hangar-sync: {error}");
+    }
+    // A broken file keeps its last good content, so its errors change without the tree.
+    let mut last = (tree.revision(), tree.errors());
+    watch(tree, move |tree| {
+        let now = (tree.revision(), tree.errors());
+        if now != last {
+            last = now;
+            if let Err(error) = write_build(tree, &folder, &out, format) {
+                eprintln!("hangar-sync: {error}");
+            }
+        }
+    })
+}
+
+/// Where a build goes and in what format: `-o FILE`, or `--plugin NAME`, a model file in Studio's
+/// Plugins folder (`HANGAR_PLUGINS_DIR` overrides it), as `rojo build --plugin` writes one.
+fn build_output(args: &Args) -> Result<(PathBuf, Format), String> {
+    match (args.values.get("--output"), args.values.get("--plugin")) {
+        (Some(out), None) => {
+            let format = Format::of(Path::new(out))
+                .ok_or_else(|| format!("{out}: build writes .rbxl, .rbxlx, .rbxm or .rbxmx"))?;
+            Ok((PathBuf::from(out), format))
+        }
+        (None, Some(name)) => {
+            let path = Path::new(name);
+            // One file name, so a build never lands outside the Plugins folder.
+            if path.file_name() != Some(path.as_os_str()) {
+                return Err(format!("{name}: --plugin takes a file name, such as MyPlugin.rbxm"));
+            }
+            let format = Format::of(path).filter(|format| matches!(format, Format::Rbxm | Format::Rbxmx));
+            let format = format.ok_or_else(|| format!("{name}: a plugin is an .rbxm or .rbxmx"))?;
+            let plugins = plugin::plugins_dir().ok_or("Studio has no Plugins folder on this system")?;
+            Ok((plugins.join(path), format))
+        }
+        (Some(_), Some(_)) => Err("build takes -o or --plugin, not both".into()),
+        (None, None) => Err("build needs -o FILE (.rbxl, .rbxlx, .rbxm or .rbxmx) or --plugin NAME".into()),
+    }
+}
+
+/// Build `tree` into `out`. Any file error fails it with nothing written, as `rojo build` fails:
+/// otherwise the build would silently lack what that file holds.
+fn write_build(tree: &Tree, folder: &Path, out: &Path, format: Format) -> Result<(), String> {
+    if let Some(errors) = file_errors(&tree.errors(), folder, &format!("{} not built", out.display())) {
+        return Err(errors);
+    }
+    let bytes = tree.build(format)?;
+    write_whole(out, &bytes)?;
+    println!("Built {} ({} KB)", out.display(), bytes.len().div_ceil(1024));
     Ok(())
 }
 
-/// Write the sourcemap, and with --watch again whenever the files change, until Ctrl+C.
+/// `errors` as one message: `what`, how many, then each as `path: message`, relative to the
+/// project's `folder`. None without any.
+fn file_errors(errors: &[FileError], folder: &Path, what: &str) -> Option<String> {
+    let count = match errors.len() {
+        0 => return None,
+        1 => "1 file error".to_string(),
+        count => format!("{count} file errors"),
+    };
+    let mut message = format!("{what}: {count}");
+    for error in errors {
+        let path = error.path.strip_prefix(folder).unwrap_or(&error.path).to_string_lossy().replace('\\', "/");
+        message.push_str(&format!("\n  {path}: {}", error.message));
+    }
+    Some(message)
+}
+
+/// Write `bytes` to `path`, making its folder if it is missing. Written beside it first, so Studio,
+/// which reloads a plugin whose file changes, never loads half of one.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("Could not write {}: {e}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        failed(e)
+    })
+}
+
+/// Keep `tree` current as its files change, calling `changed` after each batch, until Ctrl+C.
+fn watch(tree: Tree, changed: impl FnMut(&Tree) + Send + 'static) -> Result<(), String> {
+    let roots = tree.watched_roots();
+    let state = Mutex::new((tree, changed));
+    let (moved, roots_changed) = mpsc::channel();
+    let watcher = Watcher::new(roots.clone(), move |paths| {
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let (tree, changed) = &mut *state;
+        tree.refresh(&paths);
+        changed(tree);
+        let _ = moved.send(tree.watched_roots());
+    })?;
+    // A project change can add or drop folders to watch.
+    let mut watched = roots;
+    for roots in roots_changed {
+        if roots != watched {
+            watcher.set_roots(roots.clone())?;
+            watched = roots;
+        }
+    }
+    Ok(())
+}
+
+/// Write the sourcemap, and with --watch again whenever the files change, until Ctrl+C. File
+/// errors are listed but still let the map be written, since luau-lsp is better served by most of
+/// one than none; without --watch they fail the command after it.
 fn sourcemap(args: Args) -> Result<(), String> {
     let (folder, file) = args.project()?;
     let all = args.switches.contains("--include-non-scripts");
@@ -298,39 +444,36 @@ fn sourcemap(args: Args) -> Result<(), String> {
     };
     let first = tree.sourcemap(all);
     write(&first)?;
+    let incomplete = move |errors: &[FileError]| file_errors(errors, &folder, "The sourcemap may be incomplete");
+    let mut errors = tree.errors();
     if !args.switches.contains("--watch") {
-        return Ok(());
+        return incomplete(&errors).map_or(Ok(()), Err);
     }
-    let roots = tree.watched_roots();
-    let written = tree.layout_revision();
-    let state = Mutex::new((tree, first, written));
-    let (moved, roots_changed) = mpsc::channel();
-    let watcher = Watcher::new(roots.clone(), move |paths| {
-        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-        let (tree, last, written) = &mut *state;
-        tree.refresh(&paths);
-        if *written != tree.layout_revision() {
+    if let Some(message) = incomplete(&errors) {
+        eprintln!("hangar-sync: {message}");
+    }
+    let (mut last, mut written) = (first, tree.layout_revision());
+    watch(tree, move |tree| {
+        if written != tree.layout_revision() {
             let map = tree.sourcemap(all);
-            if map == *last {
-                *written = tree.layout_revision();
+            if map == last {
+                written = tree.layout_revision();
             } else if let Err(error) = write(&map) {
                 eprintln!("hangar-sync: {error}");
             } else {
-                *last = map;
-                *written = tree.layout_revision();
+                last = map;
+                written = tree.layout_revision();
             }
         }
-        let _ = moved.send(tree.watched_roots());
-    })?;
-    // A project change can add or drop folders to watch.
-    let mut watched = roots;
-    for roots in roots_changed {
-        if roots != watched {
-            watcher.set_roots(roots.clone())?;
-            watched = roots;
+        let now = tree.errors();
+        if now != errors {
+            match incomplete(&now) {
+                Some(message) => eprintln!("hangar-sync: {message}"),
+                None => eprintln!("Every file loads again"),
+            }
+            errors = now;
         }
-    }
-    Ok(())
+    })
 }
 
 const PROJECT_TEMPLATE: &str = r#"{
@@ -438,10 +581,7 @@ fn import_through(client: &Client, call: &ImportFolder) -> Result<String, Client
 /// Imports through a session of a host without `ImportFolder` (`hangar-sync serve`). The session
 /// works in the folder's parent, since an import must land strictly inside its working directory.
 fn import_in_session(client: &Client, call: &ImportFolder) -> Result<SyncReply, ClientError> {
-    let client_info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
-    let cwd = call.folder.parent().unwrap_or(&call.folder).to_path_buf();
-    let register = Register { client: client_info, cwd, pid: std::process::id(), resume: None, game: None };
-    let session = client.call(None, &register)?.session;
+    let session = register(client, call.folder.parent().unwrap_or(&call.folder).to_path_buf())?;
     let SyncReply::Status { studios, .. } = client.call(Some(session), &SyncCall::Status)? else {
         return Err(ClientError::Unreachable("an unexpected reply".into()));
     };
@@ -452,6 +592,218 @@ fn import_in_session(client: &Client, call: &ImportFolder) -> Result<SyncReply, 
     let studio = call.pick(&studios).map_err(refused)?;
     let import = SyncCall::Import { studio, path: call.folder.clone(), name: Some(call.name.clone()) };
     client.call(Some(session), &import)
+}
+
+/// Opens a session with the host `client` calls, working in `cwd`, as Hangar MCP opens one.
+fn register(client: &Client, cwd: PathBuf) -> Result<SessionId, ClientError> {
+    let info = ClientInfo { name: "hangar-sync".into(), version: VERSION.into() };
+    let register = Register { client: info, cwd, pid: std::process::id(), resume: None, game: None };
+    Ok(client.call(None, &register)?.session)
+}
+
+/// A session with whatever serves Studio's bridge on a port (hangar-sync serve or the app), for
+/// the commands that drive its Studio. Errors read as a person at a terminal needs them.
+struct Session {
+    client: Client,
+    id: SessionId,
+    port: u16,
+}
+
+impl Session {
+    fn open(port: u16) -> Result<Session, String> {
+        let client = Client::for_bridge(port).ok_or_else(|| nobody_serves(port))?;
+        let cwd = std::env::current_dir().map_err(|e| format!("No current folder: {e}"))?;
+        let id = register(&client, cwd).map_err(|error| said(error, port))?;
+        Ok(Session { client, id, port })
+    }
+
+    fn call<C: Call>(&self, call: &C) -> Result<C::Reply, String> {
+        self.client.call(Some(self.id), call).map_err(|error| said(error, self.port))
+    }
+}
+
+fn nobody_serves(port: u16) -> String {
+    format!("Nothing serves port {port}. Start hangar-sync serve, or name its port with --port.")
+}
+
+/// A control API error: `NotRunning` otherwise asks an agent to open the app.
+fn said(error: ClientError, port: u16) -> String {
+    match error {
+        ClientError::NotRunning => nobody_serves(port),
+        error => error.to_string(),
+    }
+}
+
+/// The Luau `arg` names: a file's contents when it is one, else `arg` as code. A .lua or .luau name
+/// that is no file is refused rather than run as code.
+fn luau_source(arg: &str) -> Result<String, String> {
+    let path = Path::new(arg);
+    if path.is_file() {
+        return std::fs::read_to_string(path).map_err(|e| format!("Could not read {arg}: {e}"));
+    }
+    let script =
+        path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lua") || ext.eq_ignore_ascii_case("luau"));
+    match script {
+        true => Err(format!("{arg}: no such file")),
+        false => Ok(arg.to_string()),
+    }
+}
+
+/// Run Luau in the connected Studio: Edit mode (after the latest file changes reach it), or a
+/// running playtest's server or client. Prints what it printed and returned; fails when it does.
+fn run_luau(args: Args) -> Result<(), String> {
+    let code = luau_source(args.positional.first().ok_or("run needs Luau code or a file of it")?)?;
+    let context = match args.values.get("--context").map(String::as_str) {
+        None | Some("edit") => LuauContext::Edit,
+        Some("server") => LuauContext::Server,
+        Some("client") => LuauContext::Client,
+        Some(other) => return Err(format!("--context takes edit, server or client, not {other}")),
+    };
+    let timeout = args.number("--timeout")?;
+    let session = Session::open(args.port()?)?;
+    ran(session.call(&RunLuau { code, context, player: None, game: false, timeout })?)
+}
+
+/// Prints what Luau printed, then what it returned (a string as it is, anything else as JSON), on
+/// stdout; notes on what two-way sync wrote for its edits on stderr. Its error when it failed.
+fn ran(result: LuauResult) -> Result<(), String> {
+    for line in &result.output {
+        println!("{}", line.text);
+    }
+    let text = |value: Value| value.as_str().map_or_else(|| value.to_string(), str::to_string);
+    for line in result.wrote.iter().flat_map(|wrote| &wrote.files) {
+        eprintln!("Two-way sync {line}");
+    }
+    for line in result.wrote.iter().flat_map(|wrote| &wrote.skipped) {
+        eprintln!("Not written: {line}");
+    }
+    if let Some(note) = result.unverified {
+        eprintln!("{note}");
+    }
+    match (result.ok, result.value) {
+        (false, error) => Err(text(error)),
+        (true, Value::Null) => Ok(()),
+        (true, value) => {
+            println!("{}", text(value));
+            Ok(())
+        }
+    }
+}
+
+/// How long `playtest run` waits for its players to spawn before running its code anyway.
+const PLAYER_WAIT: u64 = 45;
+/// How long `playtest run` lets the last Output reach the server before stopping (the bridge sends
+/// it every half second).
+const OUTPUT_SETTLE: Duration = Duration::from_millis(700);
+
+/// `playtest start|stop|run` in the connected Studio.
+fn playtest(rest: &[String]) -> Result<(), String> {
+    let usage = "Usage: hangar-sync playtest start|stop|run [CODE|FILE] [--players N] [--port N] [--timeout S]";
+    let Some((action, rest)) = rest.split_first() else { return Err(usage.into()) };
+    let args = Args::parse(rest, &["--port", "--players", "--timeout"], &[])?;
+    let players = args.number("--players")?.unwrap_or(1);
+    let code = match (action.as_str(), args.positional.first()) {
+        ("start" | "stop" | "run", None) => None,
+        ("run", Some(arg)) => Some(luau_source(arg)?),
+        _ => return Err(usage.into()),
+    };
+    let session = Session::open(args.port()?)?;
+    match action.as_str() {
+        "start" => {
+            let started = session.call(&Playtest::Start { players })?;
+            println!("Playtest running, {}", who_plays(players));
+            started.unverified.iter().for_each(|note| eprintln!("{note}"));
+            Ok(())
+        }
+        "stop" => {
+            session.call(&Playtest::Stop)?;
+            println!("Playtest stopped");
+            Ok(())
+        }
+        _ => playtest_run(&session, code, players, args.number("--timeout")?),
+    }
+}
+
+/// "solo", "with 3 players".
+fn who_plays(players: u8) -> String {
+    match players {
+        0 => "the server only".into(),
+        1 => "solo".into(),
+        players => format!("with {players} players"),
+    }
+}
+
+/// One playtest from start to stop: start it, wait for its players to spawn, run `code` in its
+/// server, stop it whatever happened, then print how it went, its Output and the code's result.
+/// Fails when it does not start or stop, or the code fails; a game that ends the playtest itself
+/// is fine.
+fn playtest_run(session: &Session, code: Option<String>, players: u8, timeout: Option<u64>) -> Result<(), String> {
+    let newest = session.call(&ReadOutput { limit: Some(1), ..ReadOutput::default() })?.lines;
+    let mark = newest.last().map_or(0, |line| line.seq);
+    if let Err(error) = session.call(&Playtest::Start { players }) {
+        // One that got going after all ends too, but never one that was running already.
+        if !error.starts_with("A playtest already runs") {
+            let _ = session.call(&Playtest::Stop);
+        }
+        return Err(error);
+    }
+    if players > 0 {
+        // A bridge too old to say when players spawn answers at once, and the code runs anyway.
+        let args = json!({ "count": players, "timeout": PLAYER_WAIT });
+        let _ = session.call(&StudioCall { tool: StudioTool::Players, args, context: LuauContext::Server });
+    }
+    let result = code
+        .map(|code| session.call(&RunLuau { code, context: LuauContext::Server, player: None, game: false, timeout }));
+    std::thread::sleep(OUTPUT_SETTLE);
+    let stopped = match session.call(&Playtest::Stop) {
+        Ok(_) => Ok(format!("Played {}, then stopped", who_plays(players))),
+        // StudioTestService:EndTest, as a test runner calls it.
+        Err(error) if error.starts_with("No playtest is running") => {
+            Ok(format!("Played {}; the game ended the playtest itself", who_plays(players)))
+        }
+        Err(error) => Err(format!("The playtest did not stop: {error}")),
+    };
+    if let Ok(played) = &stopped {
+        println!("{played}");
+    }
+    print_output(session, mark)?;
+    let code = result.map_or(Ok(()), |result| result.and_then(ran));
+    match stopped {
+        Err(error) if code.is_ok() => Err(error),
+        Err(error) => {
+            eprintln!("hangar-sync: {error}");
+            code
+        }
+        Ok(_) => code,
+    }
+}
+
+/// Prints the Output after `mark`, oldest first, each line tagged with where it was printed and
+/// warnings and errors marked. Lines other plugins printed are left out.
+fn print_output(session: &Session, mut mark: u64) -> Result<(), String> {
+    loop {
+        let read = ReadOutput { after: Some(mark), limit: Some(500), oldest: true, ..ReadOutput::default() };
+        let lines = session.call(&read)?.lines;
+        let Some(last) = lines.last() else { return Ok(()) };
+        mark = last.seq;
+        lines.iter().filter(|line| !line.plugin).for_each(|line| println!("{}", output_line(line)));
+    }
+}
+
+/// "[server] warning: Infinite yield possible".
+fn output_line(line: &OutputLine) -> String {
+    let context = match line.context {
+        LuauContext::Edit => "edit",
+        LuauContext::Server => "server",
+        LuauContext::Client => "client",
+    };
+    let level = match line.level {
+        Level::Output => "",
+        Level::Info => "info: ",
+        Level::Warning => "warning: ",
+        Level::Error => "error: ",
+    };
+    format!("[{context}] {level}{}", line.text)
 }
 
 fn install_plugin() -> Result<(), String> {
@@ -476,6 +828,61 @@ mod tests {
         assert!(init(folder.clone()).is_err());
         let file = folder.join("default.project.json");
         assert_eq!(init(file.clone()), Err(format!("{} is a file, not a folder", file.display())));
+    }
+
+    /// A new project with a model file that does not parse.
+    fn broken_project(dir: &Path) -> PathBuf {
+        let folder = dir.join("MyGame");
+        init(folder.clone()).unwrap();
+        std::fs::write(folder.join("src/shared/Data.model.json"), "{").unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_file_error_fails_the_build_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = broken_project(dir.path());
+        let project = folder.join("default.project.json");
+        let out = dir.path().join("build").join("MyGame.rbxl");
+        let error = write_build(&Tree::open(&project).unwrap(), &folder, &out, Format::Rbxl).unwrap_err();
+        assert!(error.contains("not built: 1 file error\n  src/shared/Data.model.json: "), "{error}");
+        assert!(!out.exists());
+        std::fs::remove_file(folder.join("src/shared/Data.model.json")).unwrap();
+        write_build(&Tree::open(&project).unwrap(), &folder, &out, Format::Rbxl).unwrap();
+        assert!(out.is_file() && !out.with_extension("rbxl.partial").exists());
+    }
+
+    #[test]
+    fn a_sourcemap_with_a_file_error_is_still_written_but_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = broken_project(dir.path());
+        let map = dir.path().join("sourcemap.json");
+        let values = HashMap::from([("--output".to_string(), map.to_string_lossy().into_owned())]);
+        let args = Args { positional: vec![folder.to_string_lossy().into_owned()], values, ..Args::default() };
+        let error = sourcemap(args).unwrap_err();
+        assert!(error.contains("src/shared/Data.model.json: "), "{error}");
+        let written: Value = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
+        assert_eq!(written["className"], "DataModel");
+    }
+
+    #[test]
+    fn a_plugin_build_stays_in_the_plugins_folder() {
+        let args = |name: &str| Args { values: HashMap::from([("--plugin".into(), name.into())]), ..Args::default() };
+        for outside in ["../MyPlugin.rbxm", "Tools/MyPlugin.rbxm", "/MyPlugin.rbxm"] {
+            assert!(build_output(&args(outside)).unwrap_err().contains("takes a file name"), "{outside}");
+        }
+        assert!(build_output(&args("MyPlugin.rbxl")).unwrap_err().contains("an .rbxm or .rbxmx"));
+    }
+
+    #[test]
+    fn run_takes_a_file_or_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Check.luau");
+        std::fs::write(&file, "return game.PlaceId").unwrap();
+        assert_eq!(luau_source(&file.to_string_lossy()).unwrap(), "return game.PlaceId");
+        assert_eq!(luau_source("print(workspace.Gravity)").unwrap(), "print(workspace.Gravity)");
+        let missing = dir.path().join("Missing.luau").to_string_lossy().into_owned();
+        assert_eq!(luau_source(&missing), Err(format!("{missing}: no such file")), "a typo is not run as code");
     }
 
     #[test]

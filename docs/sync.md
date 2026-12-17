@@ -1066,23 +1066,44 @@ and import; there is nothing to sync, so the barrier passes at once. A machine w
 `hangar-sync` is Hangar Sync without the app: one binary (`crates/cli`) on Windows, macOS and Linux,
 with no `windows` crate in its tree.
 
-- `serve [project] [--port N]`: serve a Rojo project (a folder with a `*.project.json`, or the file)
-  on the bridge port, 34881 by default, so pick another while the app runs. Two-way sync, the
-  journal, the live `sourcemap.json`, the barrier, playtest sync off, Team Create lock, first-connect
-  choice, all as in the app; every Studio that connects syncs this project, unless the project's
+- `serve [project] [--port N] [--one-way]`: serve a Rojo project (a folder with a
+  `*.project.json`, or the file) on the bridge port, 34881 by default, so pick another while the
+  app runs. Two-way sync, the journal, the live `sourcemap.json`, the barrier, playtest sync off,
+  Team Create lock, first-connect choice, all as in the app; every Studio that connects syncs this project, unless the project's
   place rules refuse its place (see Place rules; that Studio stays connected for import). It prints what it
   serves, the port, the journal folder, Studios connecting and leaving, sync errors and Studio edits
   written back; nothing else. It serves the control API (Attach) and sleeps between changes.
-- `build [project] -o FILE`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel, `.rbxm` or
-  `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s).
+  `--one-way` turns two-way sync off (see Two-way switch): files reach Studio, Studio's edits stay
+  there, as with Rojo's default, and Keep Studio is refused.
+- `build [project] -o FILE [--watch]`: `.rbxl` or `.rbxlx` for a project rooted at a DataModel,
+  `.rbxm` or `.rbxmx` for any other, as `rojo build` writes them (no `HangarId`s). A file error
+  (any `Tree::errors`) fails it with nothing written, each listed as `path: message`, as `rojo
+  build` fails, so a build never silently lacks a file. `--plugin NAME` (an `.rbxm` or `.rbxmx`
+  file name) builds into Studio's Plugins folder (`HANGAR_PLUGINS_DIR` overrides it) instead of
+  `-o`, written beside it first so Studio never loads half of it. `--watch` builds again whenever
+  the tree or its errors change, until Ctrl+C; while a file has an error the last build stays.
 - `sourcemap [project] [-o FILE] [--watch] [--include-non-scripts]`: Rojo's sourcemap shape, to
-  stdout without `-o`; `--watch` rewrites it whenever it changes.
+  stdout without `-o`; `--watch` rewrites it whenever it changes. File errors are listed on stderr
+  but the map is still written, since luau-lsp is better served by most of one; without `--watch`
+  they then fail the command.
 - `init [folder]`: a project file with server, client and shared folders, a script in each, and a
   `.gitignore`.
 - `import [folder] [--port N] [--name NAME] [--studio PLACE]`: a project from the place open in
   Studio, through the port's owner when one runs (the app imports into any empty folder, in a game
   or not), else hosting the bridge until a Studio connects. With several Studios connected,
   `--studio` names one by its place name or bridge id; without it the import is refused.
+- `run CODE|FILE [--port N] [--context edit|server|client] [--timeout S]`: runs Luau (a file's,
+  when the argument is one) in the Studio of whatever serves the port, `hangar-sync serve` or the
+  app, through its control API (Attach, a session in the current folder): Edit mode after the
+  barrier, or a running playtest's server or first client. Prints what it printed, then what it
+  returned (a string as it is, else JSON) on stdout, and files two-way sync wrote for its edits on
+  stderr; fails with its error.
+- `playtest start|stop [--players N]`: starts (0 players the server only, 1 solo, 2 to 8 clients;
+  1 by default) or stops a playtest there. `playtest run [CODE|FILE] [--players N] [--timeout S]`
+  is one playtest: start, wait for the players to spawn, run the code in its server, stop whatever
+  happened, then print how it ended, its Output since the start (`[server]` and `[client]` lines,
+  other plugins' left out) and the code's result. It fails when the playtest does not start or
+  stop or the code fails; a game that ends the playtest itself (StudioTestService:EndTest) is fine.
 - `plugin install`: writes `HangarBridge.rbxm` into Studio's Plugins folder (`HANGAR_PLUGINS_DIR`
   overrides it). Open Studios reload it.
 
