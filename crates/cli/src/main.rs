@@ -225,6 +225,11 @@ impl Host for Cli {
         self.name.clone()
     }
 
+    /// The user wrote the project's `placeId` and `gameId`, as for `rojo serve`.
+    fn sets_place_ids(&self) -> bool {
+        true
+    }
+
     fn emit(&self, event: Event) {
         match event {
             Event::Studio { place, connected, .. } => {
