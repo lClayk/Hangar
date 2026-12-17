@@ -17,8 +17,8 @@ base64 = "0.22"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # Adds HangarRojo to Rojo's plugin.
-rbx_binary = "3"
-rbx_dom_weak = "4.2"
+rbx_binary = "3.1"
+rbx_dom_weak = "4.3"
 
 [dev-dependencies]
 tempfile = "3"

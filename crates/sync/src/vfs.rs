@@ -29,6 +29,8 @@ pub(crate) enum Parsed {
     /// A file's instance, and what it left out (a `.model.json` property Argon skips), which each
     /// build that reads it lists.
     Node(Node, Vec<String>),
+    /// A JSON file holding no value (empty, whitespace or comments only): it makes no instance.
+    Empty,
     Meta(Meta),
     Project(Project),
 }

@@ -16,8 +16,12 @@ connects.
   `emitLegacyScripts` rather than its parent's, the script `use` values of `syncRules`
   (`legacyServerScript`, `legacyClientScript`, `runContextServerScript`, `runContextClientScript`,
   whatever `emitLegacyScripts` says), Rojo 7.7's `.jsonc` files (project, model, meta and data files), and a
-  project without `name` taking its folder's (a default project) or file's name. `.rbxmx` files keep
-  properties newer than its reflection database. A property place files never save is kept as the
+  project without `name` taking its folder's (a default project) or file's name. A `.model.json`,
+  `.json` or meta file holding no JSON value (empty, whitespace or comments only) makes no instance
+  or sets nothing, rather than failing. A YAML data file's mapping keys keep their type (`1:` is
+  the key `[1]`, not `["1"]`), and `.inf`, `-.inf` and `.nan` read as those numbers. `.rbxmx` files keep
+  properties newer than its reflection database, and binary models keep an `AssetContentMap` (Terrain's
+  `VoxelGridAssetContentMap` with Expanded Terrain) as they hold it; JSON never holds one. A property place files never save is kept as the
   one that holds it (`Position`, `Orientation` and `Rotation` in `CFrame`, `Enabled` as `Disabled`,
   `WorldPivot` as `WorldPivotData`, `Transparency` as `BackgroundTransparency`, `TextColor` as
   `TextColor3`, `Pitch` as `PlaybackSpeed`, `Health` as `Health_XML`), and a key Roblox replaced
@@ -306,23 +310,39 @@ Who owns what, and so where an edit goes:
   in that path's meta file too, except the keys its `$properties` or `$attributes` set. A directory
   that is not a Folder (a service's `$path` folder) gets `"className"` in its `init.meta.json`, since
   Rojo, and Hangar with it, reads one without it as a Folder's.
+- Project file: the properties, attributes and tags of a node without `$path`, in that node's
+  `$properties`, `$attributes` (Rojo's reference attributes kept as the file has them; Argon's
+  `Attributes` property folded in) and Argon's `$tags` where it has them, in the project file that
+  declares it (a nested project's own file). The file is edited in place, through jsonc-parser's
+  CST: its other keys, their order, its comments and its layout stay. Each value written goes on
+  one line, a property back at its default loses its key, and an emptied `$properties` or
+  `$attributes` goes. Under Rojo's rules and Argon's alike.
 - `.model.json`, `.rbxm`, `.rbxmx`: the whole subtree inside. A `.model.json` is patched in place,
   keeping keys Hangar does not read; a binary model is rewritten as it was, with only Studio's
   edit changed (refs between its instances kept, no pivots added). A model file is rewritten only
   when Studio sends an edit inside it, so one whose instances Studio never changed keeps its bytes,
   even where Studio would save it differently.
 - A new instance under a folder the files own: a new file, named by the rules the tree is read
-  with (Rojo's or Argon's) so it reads back as what it is. Scripts get `.luau` with the suffix
+  with (Rojo's or Argon's) so it reads back as what it is. Scripts get `.luau` (`.lua` where the
+  scripts beside them are all `.lua`, or in a new folder those of the nearest folder above that has
+  any) with the suffix
   their class, `RunContext` and the `emitLegacyScripts` of the project that reads the folder call for (a
   `.server` or `.client` script moved into a project with another setting is written new there, and
   a folder holding one is not moved); a `RunContext` no suffix gives goes in the meta file: Legacy
   beside `.server.luau` where `emitLegacyScripts` is off, Plugin under Argon's rules, which have no
   `.plugin` file. Where it is off a LocalScript has no script file, so it goes to a `.model.json`.
   A name that would read back as another instance (a ModuleScript named `Door.server`, or
-  `Door.local` under Rojo's rules) is refused. A Folder, or a container (such as a Ctrl+G
+  `Door.local` under Rojo's rules) is refused. A name a file can't hold (one of `< > : " / \ | ? *`
+  or a control character, a name Windows reserves such as `CON`, `init`, or a trailing dot or space)
+  is refused under Rojo's rules, which read no `originalName`. Under Argon's it goes under the name
+  Argon's `rename_instances` gives it, those characters removed (trailing dots and spaces too, `_`
+  after a reserved name, `_` for nothing left), with its own name as `originalName` in its meta file
+  (a folder's `init.meta.json`); one that would need a model file, which takes no meta file, is a
+  directory naming its class when JSON holds it, and is refused otherwise. A rename does the same,
+  and edits, renames and removals find its files by the name they carry. A Folder, or a container (such as a Ctrl+G
   Model) holding scripts or other instances whose properties fit an `init.meta.json`, becomes a
   directory with `"className"`; anything else a `.model.json`, or `.rbxm` when JSON cannot hold a
-  value, the subtree has refs inside it, or two children share a name. A script file that gains a
+  value (an `AssetContentMap` included), the subtree has refs inside it, or two children share a name. A script file that gains a
   child becomes a directory with an init file. A new instance is written whole or not at all, and
   without markers (`HangarId`, `__` attributes). One added back where writeback deleted one of the
   same name and class (an undo, a cut and paste) takes the deleted one's form: a `.lua` script
@@ -336,12 +356,15 @@ Who owns what, and so where an edit goes:
   `id` or a `Rojo_Id` attribute). A target without one gets a new `Rojo_Id` in its files, made as
   Rojo's syncback makes one; a reference set to nil loses its attribute. Studio's copies never hold
   these attributes, so writeback keeps them as the files have them and a hydrate leaves them out.
-- Not written, and listed with why: anything declared in the project file (names, and properties of
-  nodes without `$path`), roblox-ts output (the `outDir` of the tsconfig.json beside the project
+- Not written, and listed with why: what else the project file declares (names, removals, moves,
+  additions under a node without `$path`, the keys a node with `$path` sets itself, and the root of
+  a project another node mounts with `$path`, which that node names), roblox-ts output (the `outDir` of the tsconfig.json beside the project
   file, when its package.json names roblox-ts or `@rbxts/` packages: rbxtsc overwrites it, so the
   reason points at the .ts sources, and Studio tools give its instances no `file`), anything under
   `$ignoreUnknownInstances` (Studio owns it, as in Rojo: an instance added
-  or moved there stays in Studio only, and the files of one moved there stay), instances made
+  or moved there stays in Studio only, and the files of one moved there stay), a new instance, rename
+  or move whose file or folder the `globIgnorePaths` of the project reading that folder leave out
+  (it would not read back, so it stays in Studio, whole, as other Studio-only edits), instances made
   from non-script files (`.json`, `.csv`, ...) except a `.txt` StringValue's `Value`, and values JSON
   cannot hold in a `.meta.json`. The first two hold until the project changes, so the log and the
   Studio hear each once per Studio session, but the agent call whose edit it was hears it every
@@ -764,7 +787,9 @@ Bridge 10 takes them, and nothing new needs gating: an older bridge still takes 
   Argon has no `.jsonc`, `.plugin`, `.local` or `.legacy` forms, so `Door.local.luau` is a
   ModuleScript named `Door.local`. A `.model.json` value that does not read is left out and listed
   while the rest of the file loads, as Argon reads it; under Rojo's rules it fails the file, as
-  `rojo build` does. Every project also reads the implicit values Argon writes: keypoint lists for
+  `rojo build` does. Under Argon's rules a `.model.json` also takes `tags`, `Attributes` as well as
+  `attributes`, and no `className` for a Folder; writeback drops `tags` and `Attributes` once it
+  writes that instance's tags or attributes, so they never read back over Studio's. Every project also reads the implicit values Argon writes: keypoint lists for
   sequences, `"Default"` or an object for PhysicalProperties, a BrickColor's name or number, Faces
   and Axes as lists of names, a part's `Color` as 0-255 bytes (when a channel is over 1), Ray and
   Region3 as nested lists, `"null"` for an empty OptionalCFrame, and a SharedString as text. A project with `syncRules` uses those alone, and a nested project

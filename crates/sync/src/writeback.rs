@@ -3,8 +3,9 @@
 //! data file or directory go to its `.meta.json` (`init.meta.json` for a directory); anything inside
 //! a `.model.json`, `.rbxm` or `.rbxmx` rewrites that file; a new instance under a directory becomes
 //! new files; removals delete or rewrite what owned the instance; renames and moves move files.
-//! References go as Rojo keeps them (see `Plan::refs`). Instances a project file declares, and
-//! roblox-ts output, are left alone and reported as not written.
+//! References go as Rojo keeps them (see `Plan::refs`). The properties of a project node without
+//! `$path` are edited in its project file in place (see `Plan::project_node`); what else a project
+//! file declares, and roblox-ts output, are left alone and reported as not written.
 //!
 //! Changes are planned against the tree as it is, then done in an order that keeps every planned
 //! path valid: file contents, additions, moves (before removals, so what moves out of a removed
@@ -19,6 +20,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
 use rbx_dom_weak::WeakDom;
 use rbx_dom_weak::types::{Attributes, Color3, Ref, UniqueId, Variant, VariantType};
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, Scriptability};
@@ -481,7 +484,7 @@ enum Where {
     Dir(PathBuf),
     /// Inside a model file (or its root), which is rewritten whole.
     Model { file: PathBuf, root: Id },
-    /// Declared by a project file with no `$path`.
+    /// Declared by a project file with no `$path`: its properties live there.
     Project,
 }
 
@@ -620,6 +623,8 @@ struct Plan<'a> {
     /// What went into `claimed`, `written` and `converted`, in order, so `back_to` can take an
     /// addition's out without a copy of them for each.
     inserted: Vec<Inserted>,
+    /// Whether each folder looked at holds scripts, all `.lua` (see `Plan::lua_in`).
+    lua_dirs: HashMap<PathBuf, Option<bool>>,
 }
 
 enum Inserted {
@@ -659,6 +664,7 @@ impl<'a> Plan<'a> {
             new_ids: HashMap::new(),
             child_sets: HashMap::new(),
             inserted: Vec::new(),
+            lua_dirs: HashMap::new(),
         }
     }
 
@@ -879,10 +885,24 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Refused when the project's `globIgnorePaths` leave out `path`, where this batch would put a
+    /// file or folder: it would not read back, and its instance would drop out of the tree.
+    fn read_back(&self, path: &Path) -> Result<(), Refusal> {
+        match self.tree.ignores(path) {
+            true => Err(Refusal::StudioOnly(format!(
+                "{} would match the project's globIgnorePaths, so it would not read back; it stays in Studio",
+                self.shown(path)
+            ))),
+            false => Ok(()),
+        }
+    }
+
     /// Claims the path a new instance is written at (see `claim`). Where the project leaves that
     /// path to Studio, the addition is refused when the instance is its root, and the instance is
-    /// left out (false) when it is inside it.
+    /// left out (false) when it is inside it. A path `globIgnorePaths` leave out refuses the
+    /// addition (see `read_back`).
     fn claim_new(&mut self, path: &Path, root: bool) -> Result<bool, Refusal> {
+        self.read_back(path)?;
         match self.file_left(path) {
             Some(why) if root => Err(Refusal::Declared(why)),
             Some(_) => Ok(false),
@@ -967,10 +987,12 @@ impl<'a> Plan<'a> {
             self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
         }
         // A project override must not prevent the same copy's other properties reaching its $path.
-        if let Some((key, _)) = changes.iter().find(|(key, _)| node.project_props.contains(key)) {
+        // A node without one keeps them all in the project file, which is edited (`project_node`).
+        let in_project = matches!(place, Where::Project);
+        if let Some((key, _)) = changes.iter().find(|(key, _)| !in_project && node.project_props.contains(key)) {
             let refusal = self.set_there(key);
             changes.retain(|(key, _)| !node.project_props.contains(key));
-            if changes.is_empty() || matches!(place, Where::Project) {
+            if changes.is_empty() {
                 return Err(refusal);
             }
             self.refuse(self.tree.instance_path(id).unwrap_or_else(|| node.name.clone()), refusal);
@@ -980,7 +1002,7 @@ impl<'a> Plan<'a> {
         }
         match place {
             Where::Model { file, root } => drop(self.model(&file, &root).props.insert(id.into(), changes)),
-            Where::Project => return Err(self.declared()),
+            Where::Project => self.project_node(id, node, changes)?,
             Where::File(path) if file_name(&path).ends_with(".txt") && changes.iter().all(|(k, _)| k == "Value") => {
                 let text = match changes.into_iter().next() {
                     Some((_, Some(Variant::String(text)))) => text,
@@ -1049,15 +1071,121 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// A meta file's JSON as this batch leaves it so far: what an earlier change planned for it,
-    /// else the file's (empty when there is none).
-    fn read_meta(&self, path: &Path) -> Result<Map<String, Value>, String> {
+    /// Apply property changes to the project node that declares the instance `id` without `$path`:
+    /// its `$properties`, its `$attributes` (where Rojo's reference attributes stay as the file
+    /// has them) and Argon's `$tags` where it has them. The project file is edited in place, so
+    /// its other keys, their order, its comments and its layout stay; each value written goes on
+    /// one line. The root of a project another one mounts with `$path` is refused, as its node
+    /// there sets it.
+    fn project_node(&mut self, id: &str, node: &Node, changes: Vec<(String, Option<Variant>)>) -> Result<(), Refusal> {
+        let file = node.owner.clone().expect("located");
+        let keys = self.project_keys(id, &file).ok_or_else(|| self.declared())?;
+        let shown = self.shown(&file);
+        let bytes = self.planned_bytes(&file).ok_or_else(|| format!("{shown} no longer exists"))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8"))?;
+        let root = CstRootNode::parse(&text, &ParseOptions::default()).map_err(|e| format!("{shown}: {e}"))?;
+        let mut found = root.object_value().and_then(|project| project.object_value("tree"));
+        for key in &keys {
+            found = found.and_then(|object| object.object_value(key));
+        }
+        let object = found.ok_or_else(|| format!("{shown} no longer declares it"))?;
+        let at = self.tree.instance_path(id).unwrap_or_default();
+        for (key, value) in changes {
+            if key == "Attributes" {
+                let mut attributes = match &value {
+                    Some(Variant::Attributes(a)) => self.attributes_json(&at, a),
+                    _ => Map::new(),
+                };
+                // Argon keeps them as a property too; folded in and gone, as in a meta file.
+                let nested = object.object_value("$properties").and_then(|p| p.get("Attributes"));
+                let mut old = match cst_json(nested.clone()) {
+                    Some(Value::Object(old)) => old,
+                    _ => Map::new(),
+                };
+                if let Some(Value::Object(top)) = cst_json(object.get("$attributes")) {
+                    old.extend(top);
+                }
+                nested.into_iter().for_each(CstObjectProp::remove);
+                keep_references(Some(&Value::Object(old)), &mut attributes);
+                cst_entries(&object, "$attributes", &attributes);
+                continue;
+            }
+            if key == "Tags" && object.get("$tags").is_some() {
+                match value.as_ref().and_then(|v| json_value(&node.class, &key, v)) {
+                    Some(tags) => cst_set(&object, "$tags", &tags),
+                    None => object.get("$tags").into_iter().for_each(CstObjectProp::remove),
+                }
+                continue;
+            }
+            let json = match &value {
+                Some(v) => match json_value(&node.class, &key, v) {
+                    Some(json) => Some(json),
+                    None => {
+                        let why = format!("{key} cannot be written to {shown}");
+                        self.refuse(at.clone(), Refusal::Declared(why));
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let properties = match &json {
+                Some(_) => Some(cst_object(&object, "$properties")),
+                None => object.object_value("$properties"),
+            };
+            let Some(properties) = properties else { continue };
+            for other in properties.properties() {
+                let name = other.decoded_name().unwrap_or_default();
+                if (name == key && json.is_none()) || holds_as(&node.class, &name, &key) {
+                    other.remove();
+                }
+            }
+            if let Some(json) = &json {
+                cst_set(&properties, &key, json);
+            }
+        }
+        if let Some(properties) = object.get("$properties")
+            && properties.object_value().is_some_and(|p| p.properties().is_empty())
+        {
+            properties.remove();
+        }
+        self.replan(file.clone(), Op::Write { path: file, bytes: root.to_string().into_bytes() });
+        Ok(())
+    }
+
+    /// The keys from the `tree` of the project file `file` down to the node declaring the instance
+    /// `id`. None when that node is the root of a project another one mounts with `$path`.
+    fn project_keys(&self, id: &str, file: &Path) -> Option<Vec<String>> {
+        let tree = self.tree;
+        let mut keys = Vec::new();
+        let mut at = id;
+        loop {
+            let node = tree.node(at)?;
+            let parent = tree.parent_id(at);
+            // A project's root lists its project file among the files that describe it.
+            if node.paths.iter().any(|path| path == file) {
+                keys.reverse();
+                return (!keys.is_empty() || parent.is_none()).then_some(keys);
+            }
+            keys.push(node.name.clone());
+            at = parent?;
+        }
+    }
+
+    /// A text file's bytes as this batch leaves it so far: what an earlier change planned for it,
+    /// else the file's; None when there is none.
+    fn planned_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         let planned = self.phases[CONTENT].iter().rev().find_map(|op| match op {
             Op::Write { path: at, bytes } if at == path => Some(Some(bytes.clone())),
             Op::Delete { path: at } if at == path => Some(None),
             _ => None,
         });
-        let Some(bytes) = planned.unwrap_or_else(|| std::fs::read(path).ok()) else { return Ok(Map::new()) };
+        planned.unwrap_or_else(|| std::fs::read(path).ok())
+    }
+
+    /// A meta file's JSON as this batch leaves it so far (see `planned_bytes`), empty when there
+    /// is none.
+    fn read_meta(&self, path: &Path) -> Result<Map<String, Value>, String> {
+        let Some(bytes) = self.planned_bytes(path) else { return Ok(Map::new()) };
         let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", self.shown(path)))?;
         match parse_json(&text).map_err(|e| format!("{}: {e}", self.shown(path)))? {
             Value::Object(map) => Ok(map),
@@ -1072,6 +1200,11 @@ impl<'a> Plan<'a> {
             true => Op::Delete { path: path.clone() },
             false => Op::Write { path: path.clone(), bytes: pretty(&Value::Object(map)) },
         };
+        self.replan(path, op);
+    }
+
+    /// Plan `op` for `path` in place of what an earlier change of this batch planned for it.
+    fn replan(&mut self, path: PathBuf, op: Op) {
         let planned = self.phases[CONTENT].iter().position(|op| match op {
             Op::Write { path: at, .. } | Op::Delete { path: at } => *at == path,
             _ => false,
@@ -1108,38 +1241,73 @@ impl<'a> Plan<'a> {
         if new == node.name {
             return Ok(());
         }
-        check_name(new)?;
+        let dialect = self.tree.dialect;
+        // The name its files carry, and the one they will (see `stem_for`).
+        let stem = node.stem.as_deref().unwrap_or(&node.name);
+        let new_stem = stem_for(dialect, new)?;
+        // Argon's `originalName`, in the meta file, where the files' name differs from the new one.
+        let original = match (new_stem != new, node.stem.is_some()) {
+            (true, _) => Some(Some(new)),
+            (false, true) => Some(None),
+            (false, false) => None,
+        };
         let parent = self.tree.parent_id(id).unwrap_or_default();
         self.left_at(&self.child_path(parent, new), new, &node.class)?;
         match place {
             Where::Model { file, root } if root != id => {
                 drop(self.model(&file, &root).names.insert(id.into(), new.into()))
             }
+            Where::Model { .. } if new_stem != new => {
+                return Err(Refusal::StudioOnly(format!(
+                    "\"{new}\" cannot be a file name, and a model file has no meta file to keep it in"
+                )));
+            }
             Where::Model { file, .. } | Where::File(file) => {
                 let file_name = file_name(&file);
-                let suffix =
-                    file_name.strip_prefix(node.name.as_str()).ok_or("its file name does not start with its name")?;
+                let suffix = file_name.strip_prefix(stem).ok_or("its file name does not start with its name")?;
                 // The new name must read back as this instance: a ModuleScript named "Main.server"
                 // would come back as a Script named "Main". (Files a custom sync rule names are
                 // left to that rule.)
-                if file_for(self.tree.dialect, &node.name, suffix).is_ok() {
-                    file_for(self.tree.dialect, new, suffix)?;
+                if file_for(dialect, stem, suffix).is_ok() {
+                    file_for(dialect, &new_stem, suffix)?;
                 }
-                let meta = meta_for(self.tree.dialect, node, &file);
-                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(node.name.as_str()));
-                let meta_name = format!("{new}{}", ending.unwrap_or(".meta.json"));
+                let meta = meta_for(dialect, node, &file);
+                let ending = meta.file_name().and_then(|n| n.to_str()?.strip_prefix(stem));
+                let meta_name = format!("{new_stem}{}", ending.unwrap_or(".meta.json"));
                 if meta.is_file() {
                     self.free(&meta, &meta_name)?;
                 }
-                self.rename(id, &file, format!("{new}{suffix}"))?;
+                self.read_back(&file.with_file_name(format!("{new_stem}{suffix}")))?;
+                self.rename(id, &file, format!("{new_stem}{suffix}"))?;
+                if let Some(original) = original {
+                    self.original_name(meta.clone(), original)?;
+                }
                 self.rename_meta(id, meta, meta_name);
             }
-            Where::Dir(dir) => self.rename(id, &dir, new.to_string())?,
+            Where::Dir(dir) => {
+                self.read_back(&dir.with_file_name(&new_stem))?;
+                self.rename(id, &dir, new_stem.clone())?;
+                if let Some(original) = original {
+                    self.original_name(dir_meta(node, &dir), original)?;
+                }
+            }
             Where::Project => return Err(self.declared()),
         }
         let parent = self.tree.parent_id(id).unwrap_or_default().to_string();
         self.shifts(&parent, Some(id));
         self.follow_move(id, node, parent, new);
+        Ok(())
+    }
+
+    /// Set (or with None remove) Argon's `originalName` in the meta file `path` (see `stem_for`).
+    /// Written before renames run, so it moves with a meta file or folder the batch renames.
+    fn original_name(&mut self, path: PathBuf, name: Option<&str>) -> Result<(), String> {
+        let mut map = self.read_meta(&path)?;
+        match name {
+            Some(name) => drop(map.insert("originalName".into(), json!(name))),
+            None => drop(map.remove("originalName")),
+        }
+        self.write_meta(path, map);
         Ok(())
     }
 
@@ -1412,8 +1580,9 @@ impl<'a> Plan<'a> {
         if let Some(dir) = self.converted.get(id) {
             return Ok(dir.clone());
         }
-        let dir = file.with_file_name(&node.name);
-        let suffix = file_name(file).strip_prefix(node.name.as_str()).map(str::to_string);
+        let stem = node.stem.as_deref().unwrap_or(&node.name);
+        let dir = file.with_file_name(stem);
+        let suffix = file_name(file).strip_prefix(stem).map(str::to_string);
         let suffix = suffix.ok_or_else(|| Refusal::StudioOnly("its file name does not start with its name".into()))?;
         if dir.exists() {
             return Err(Refusal::Retry(format!("{} already exists", self.shown(&dir))));
@@ -1451,14 +1620,16 @@ impl<'a> Plan<'a> {
         let instance = dom.get_by_ref(r).expect("children exist");
         let root = dom.root().children().first() == Some(&r);
         let name = instance.name.as_str();
-        check_name(name)?;
+        let dialect = self.tree.dialect;
+        // The name its files carry, and its own where that differs (see `stem_for`).
+        let stem = stem_for(dialect, name)?;
+        let original = (stem != name).then_some(name);
         let class = instance.class.as_str();
         let mut props = kept(class, instance.properties.iter().map(|(k, v)| (k.as_str(), v)), false);
         let children = instance.children().to_vec();
         let apart = !shared_names(dom, &children);
         let former = self.former(dir, name, class);
         let context = props.get("RunContext").and_then(|v| enum_name("RunContext", v));
-        let dialect = self.tree.dialect;
         let script = is_script(class).then(|| script_suffix(class, context, self.tree.legacy_in(dir), dialect));
         // A script no script file reads back as goes into a model file.
         if let Some((suffix, implied)) = script.flatten().filter(|_| children.is_empty() || apart) {
@@ -1474,14 +1645,14 @@ impl<'a> Plan<'a> {
             } else if context.is_none() {
                 props.insert("RunContext".into(), enum_item("RunContext", "Legacy"));
             }
-            let suffix = match former {
-                Some(Form::Lua) => suffix.strip_suffix('u').unwrap_or(suffix),
-                _ => suffix,
+            let suffix = match former == Some(Form::Lua) || self.lua_in(dir) {
+                true => suffix.strip_suffix('u').unwrap_or(suffix),
+                false => suffix,
             };
             let (folder, file, meta) = match children.is_empty() && former != Some(Form::Dir) {
-                true => (None, dir.join(file_for(dialect, name, suffix)?), dir.join(format!("{name}.meta.json"))),
+                true => (None, dir.join(file_for(dialect, &stem, suffix)?), dir.join(format!("{stem}.meta.json"))),
                 false => {
-                    let folder = dir.join(name);
+                    let folder = dir.join(&stem);
                     (Some(folder.clone()), folder.join(format!("init{suffix}")), folder.join("init.meta.json"))
                 }
             };
@@ -1489,25 +1660,31 @@ impl<'a> Plan<'a> {
                 return Ok(());
             }
             self.push(ADD, Op::Write { path: file, bytes: source.into_bytes() });
-            self.new_meta(dom, r, meta, class, props, false)?;
+            self.new_meta(name, meta, class, props, false, original)?;
             for child in children {
                 self.create(folder.as_deref().expect("children make a folder"), dom, child, false)?;
             }
         } else if apart
             && !is_script(class)
             && (class == "Folder"
-                || ((holds || former == Some(Form::Dir) || holds_script(dom, r)) && fits_json(class, &props)))
+                || ((holds || former == Some(Form::Dir) || holds_script(dom, r) || original.is_some())
+                    && fits_json(class, &props)))
         {
             // A directory without an init script is a Folder unless its init.meta.json names a class.
-            let folder = dir.join(name);
+            // One whose name a file can't hold is one too, its init.meta.json keeping that name.
+            let folder = dir.join(&stem);
             if !self.claim_new(&folder, root)? {
                 return Ok(());
             }
             self.push(ADD, Op::MakeDir { path: folder.clone() });
-            self.new_meta(dom, r, folder.join("init.meta.json"), class, props, class != "Folder")?;
+            self.new_meta(name, folder.join("init.meta.json"), class, props, class != "Folder", original)?;
             for child in children {
                 self.create(&folder, dom, child, false)?;
             }
+        } else if original.is_some() {
+            return Err(Refusal::StudioOnly(format!(
+                "\"{name}\" cannot be a file name, and the model file it needs has no meta file to keep it in"
+            )));
         } else {
             let mut inside = HashSet::new();
             collect_refs(dom, r, &mut inside);
@@ -1539,24 +1716,52 @@ impl<'a> Plan<'a> {
         Ok(())
     }
 
-    /// A meta file for a new script or directory, when it has properties or attributes to hold, or
-    /// `names_class` (a directory of another class than Folder).
+    /// Whether a new script in `dir` is written as `.lua`: the scripts beside it are all `.lua`, or,
+    /// where there are none (a new folder), those of the nearest folder above it in the project
+    /// that has some. Anything else gets `.luau`.
+    fn lua_in(&mut self, dir: &Path) -> bool {
+        let base = self.base.clone();
+        for at in dir.ancestors().take_while(|at| at.starts_with(&base)) {
+            let found = self.lua_dirs.entry(at.to_path_buf()).or_insert_with(|| {
+                let names = std::fs::read_dir(at).into_iter().flatten().flatten().map(|entry| entry.file_name());
+                let mut lua = None;
+                for name in names {
+                    match Path::new(&name).extension().and_then(|ext| ext.to_str()) {
+                        Some("luau") => return Some(false),
+                        Some("lua") => lua = Some(true),
+                        _ => {}
+                    }
+                }
+                lua
+            });
+            if let Some(lua) = *found {
+                return lua;
+            }
+        }
+        false
+    }
+
+    /// A meta file for the new instance `at` (a script or directory), when it has properties or
+    /// attributes to hold, `names_class` (a directory of another class than Folder), or an
+    /// `original` name its file's can't hold (Argon's `originalName`, see `stem_for`).
     fn new_meta(
         &mut self,
-        dom: &WeakDom,
-        r: Ref,
+        at: &str,
         path: PathBuf,
         class: &str,
         mut props: Props,
         names_class: bool,
+        original: Option<&str>,
     ) -> Result<(), String> {
-        let at = dom.get_by_ref(r).map_or_else(String::new, |i| i.name.clone());
         let mut map = Map::new();
         if names_class {
             map.insert("className".into(), json!(class));
         }
+        if let Some(name) = original {
+            map.insert("originalName".into(), json!(name));
+        }
         if let Some(Variant::Attributes(attributes)) = props.remove("Attributes") {
-            let attributes = self.attributes_json(&at, &attributes);
+            let attributes = self.attributes_json(at, &attributes);
             if !attributes.is_empty() {
                 map.insert("attributes".into(), Value::Object(attributes));
             }
@@ -1565,7 +1770,7 @@ impl<'a> Plan<'a> {
         for (key, value) in props {
             match json_value(class, &key, &value) {
                 Some(json) => drop(properties.insert(key, json)),
-                None => self.skip(at.clone(), format!("{key} cannot be written to a .meta.json")),
+                None => self.skip(at.to_string(), format!("{key} cannot be written to a .meta.json")),
             }
         }
         if !properties.is_empty() {
@@ -1622,6 +1827,7 @@ impl<'a> Plan<'a> {
             if let Some(why) = self.file_left(&dir.join(&name)) {
                 return Err(Refusal::Declared(why));
             }
+            self.read_back(&dir.join(&name))?;
             let meta = meta_for(self.tree.dialect, node, &path);
             let file = matches!(from, Where::File(_));
             // Claimed, so another move or a new instance of this batch cannot land on it: a move
@@ -1687,13 +1893,14 @@ impl<'a> Plan<'a> {
                 own_content(&mut own, &file);
             }
             let name = file_name(&file);
+            let argon = self.tree.dialect == Dialect::Argon;
             let bytes = if name.ends_with(".model.json") {
                 // The file's own JSON is edited in place, so keys Hangar does not read stay.
                 let mut lost = Vec::new();
                 let read = std::fs::read(&file).ok().and_then(|b| String::from_utf8(b).ok());
                 let json = match read.and_then(|text| parse_json(&text).ok()) {
                     Some(mut json) if same_shape(&json, &own) => {
-                        patch_json(&mut json, &own, &edit.root, &edit, &mut lost);
+                        patch_json(&mut json, &own, &edit.root, &edit, argon, &mut lost);
                         json
                     }
                     _ => {
@@ -1836,8 +2043,16 @@ fn key<'k>(map: &Map<String, Value>, camel: &'k str, pascal: &'k str) -> &'k str
 }
 
 /// Apply a model file's edits to its JSON, `json` being the instance `id` (see [`same_shape`]).
-/// Values JSON cannot hold are left out and listed in `lost`.
-fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &mut Vec<(String, String)>) {
+/// Values JSON cannot hold are left out and listed in `lost`. Under Argon's rules (`argon`) the
+/// file may hold `tags` and `Attributes`, which go once Studio's tags or attributes are written.
+fn patch_json(
+    json: &mut Value,
+    node: &Node,
+    id: &str,
+    edit: &ModelEdit,
+    argon: bool,
+    lost: &mut Vec<(String, String)>,
+) {
     let Some(map) = json.as_object_mut() else { return };
     let mut changes = edit.props.get(id).cloned().unwrap_or_default();
     if let Some(source) = edit.sources.get(id) {
@@ -1854,9 +2069,15 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
                     }
                 }
             }
+            if argon && let Some(pascal) = map.remove("Attributes") {
+                map.entry("attributes").or_insert(pascal);
+            }
             let properties_key = key(map, "properties", "Properties");
             put_attributes(map, properties_key, attributes);
             continue;
+        }
+        if argon && property == "Tags" {
+            map.remove("tags");
         }
         let properties_key = key(map, "properties", "Properties");
         let properties = map.entry(properties_key).or_insert_with(|| json!({}));
@@ -1884,7 +2105,7 @@ fn patch_json(json: &mut Value, node: &Node, id: &str, edit: &ModelEdit, lost: &
             std::mem::take(children).into_iter().zip(node.children.iter()).zip(&ids)
         {
             if !edit.removed.contains(child_id) {
-                patch_json(&mut child, child_node, child_id, edit, lost);
+                patch_json(&mut child, child_node, child_id, edit, argon, lost);
                 children.push(child);
             }
         }
@@ -2400,7 +2621,8 @@ fn numbers(xs: &[f32]) -> Option<Value> {
     xs.iter().map(|x| number(*x)).collect::<Option<Vec<_>>>().map(Value::Array)
 }
 
-/// A value fully qualified, `{"Vector3": [1, 2, 3]}`, as Rojo and Hangar read it.
+/// A value fully qualified, `{"Vector3": [1, 2, 3]}`, as Rojo and Hangar read it. None for the
+/// opaque types only a binary model keeps (an `AssetContentMap`, such as Terrain's voxel grid).
 fn qualified(value: &Variant) -> Option<Value> {
     if matches!(
         value.ty(),
@@ -2411,6 +2633,7 @@ fn qualified(value: &Variant) -> Option<Value> {
             | VariantType::SecurityCapabilities
             | VariantType::MaterialColors
             | VariantType::BinaryString
+            | VariantType::AssetContentMap
     ) {
         return None;
     }
@@ -2574,6 +2797,76 @@ fn dom_json(dom: &WeakDom, r: Ref, root: bool, inside: &HashSet<Ref>) -> Option<
 
 // ------------------------------------------------------------- files
 
+// A project file is edited in place (see `Plan::project_node`) through jsonc-parser's CST, which
+// keeps what Hangar does not change byte for byte. Values go in as Hangar writes them inline.
+
+/// A property's value in a project file as JSON; None when it is missing or does not parse.
+fn cst_json(prop: Option<CstObjectProp>) -> Option<Value> {
+    parse_json(&prop?.value()?.to_string()).ok()
+}
+
+/// Whether two JSON values are the same, numbers by value (`1` and `1.0` alike).
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// Set `key` of `object` to `value`, written on one line, appended when the object lacks it. A
+/// value already the same stays as it is written.
+fn cst_set(object: &CstObject, key: &str, value: &Value) {
+    let prop = match object.get(key) {
+        Some(prop) if cst_json(Some(prop.clone())).is_some_and(|old| same_json(&old, value)) => return,
+        Some(prop) => {
+            prop.set_value(CstInputValue::String(String::new()));
+            prop
+        }
+        None => object.append(key, CstInputValue::String(String::new())),
+    };
+    // The placeholder string's raw text is the value, as `inline` writes it.
+    if let Some(text) = prop.value().and_then(|value| value.as_string_lit()) {
+        text.set_raw_value(inline(value));
+    }
+}
+
+/// The object `key` of a project node `object` holds, made after the node's `$` keys, before its
+/// children, when it has none (or holds something else).
+fn cst_object(object: &CstObject, key: &str) -> CstObject {
+    if let Some(found) = object.object_value(key) {
+        return found;
+    }
+    if let Some(prop) = object.get(key) {
+        prop.remove();
+    }
+    let props = object.properties();
+    let index = props.iter().take_while(|p| p.decoded_name().is_some_and(|n| n.starts_with('$'))).count();
+    object.insert(index, key, CstInputValue::Object(Vec::new()));
+    object.object_value(key).expect("just inserted")
+}
+
+/// Make the object `key` of a project node hold `entries`: keys it lacks go, the rest are set
+/// (see `cst_set`). Without entries the key goes.
+fn cst_entries(object: &CstObject, key: &str, entries: &Map<String, Value>) {
+    if entries.is_empty() {
+        object.get(key).into_iter().for_each(CstObjectProp::remove);
+        return;
+    }
+    let target = cst_object(object, key);
+    for prop in target.properties() {
+        if !prop.decoded_name().is_some_and(|name| entries.contains_key(&name)) {
+            prop.remove();
+        }
+    }
+    for (name, value) in entries {
+        cst_set(&target, name, value);
+    }
+}
+
 /// Columns a nested value may fill on one line before it is broken up.
 const WIDTH: usize = 100;
 
@@ -2675,7 +2968,11 @@ fn is_model_file(name: &str) -> bool {
 /// sync rule named it).
 fn meta_for(dialect: Dialect, node: &Node, file: &Path) -> PathBuf {
     // A project node's name is its key in the project file, not the file's.
-    let name = if node.declared { instance_name(dialect, file) } else { node.name.clone() };
+    let name = match (node.declared, &node.stem) {
+        (true, _) => instance_name(dialect, file),
+        (false, Some(stem)) => stem.clone(),
+        (false, None) => node.name.clone(),
+    };
     node.meta.clone().unwrap_or_else(|| file.with_file_name(format!("{name}.meta.json")))
 }
 
@@ -2730,10 +3027,12 @@ fn read_model(bytes: &[u8]) -> Result<WeakDom, String> {
     }
 }
 
+/// Characters no file name can hold on Windows (which also refuses control characters).
+const FORBIDDEN: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
 /// Whether an instance name can be a file or directory name everywhere Rojo runs, and is not one
 /// Rojo reads as something else (`init`).
 fn check_name(name: &str) -> Result<(), String> {
-    const BAD: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     // Windows reserves the superscript digits too.
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
@@ -2742,13 +3041,43 @@ fn check_name(name: &str) -> Result<(), String> {
     ];
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     let bad = name.is_empty()
-        || name.chars().any(|c| BAD.contains(&c) || c.is_control())
+        || name.chars().any(|c| FORBIDDEN.contains(&c) || c.is_control())
         || name.ends_with(['.', ' '])
         || RESERVED.contains(&stem.as_str())
         || stem == "INIT";
     match bad {
         true => Err(format!("\"{name}\" cannot be a file name")),
         false => Ok(()),
+    }
+}
+
+/// The name an instance's files carry: its own, or under Argon's rules, where it can't be a file
+/// name, the one Argon renames it to (see `clean_name`), its own then going in its meta file's
+/// `originalName`. Rojo reads no `originalName`, so under its rules such a name is refused.
+fn stem_for(dialect: Dialect, name: &str) -> Result<String, String> {
+    match check_name(name) {
+        Ok(()) => Ok(name.to_string()),
+        Err(_) if dialect == Dialect::Argon => Ok(clean_name(name)),
+        Err(why) => Err(why),
+    }
+}
+
+/// A name that can't be a file name made into one, as Argon's `rename_instances` does: without the
+/// characters a file name can't hold. Trailing dots and spaces go too, a name Windows reserves (or
+/// `init`, which would read as its folder's) gets `_` after its first part, and nothing left is
+/// `_`.
+fn clean_name(name: &str) -> String {
+    let kept: String = name.chars().filter(|c| !FORBIDDEN.contains(c) && !c.is_control()).collect();
+    let kept = kept.trim_end_matches(['.', ' ']);
+    if kept.is_empty() {
+        return "_".into();
+    }
+    match check_name(kept) {
+        Ok(()) => kept.to_string(),
+        Err(_) => match kept.split_once('.') {
+            Some((first, rest)) => format!("{first}_.{rest}"),
+            None => format!("{kept}_"),
+        },
     }
 }
 
@@ -2792,4 +3121,18 @@ fn script_suffix(
         (_, _, false) => (".server.luau", Some("Server")),
         (_, _, true) => (".server.luau", None),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_a_file_cant_hold_are_cleaned_into_ones_it_can() {
+        let cleaned = ["What?", "A:B", "Door. ", "???", "CON", "con.backup", "init", "Fine"].map(clean_name);
+        assert_eq!(cleaned, ["What", "AB", "Door", "_", "CON_", "con_.backup", "init_", "Fine"]);
+        assert!(cleaned.iter().all(|name| check_name(name).is_ok()), "{cleaned:?}");
+        assert_eq!(stem_for(Dialect::Argon, "What?"), Ok("What".to_string()));
+        assert!(stem_for(Dialect::Rojo, "What?").is_err());
+    }
 }

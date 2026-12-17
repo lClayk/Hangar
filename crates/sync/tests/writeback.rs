@@ -6,7 +6,9 @@ use std::path::Path;
 
 use common::{UTIL, id, open, open_fixture, read};
 use hangar_sync::{Change, Dialect, FileAction, Format, ID_ATTRIBUTE, PIVOT_ATTRIBUTE, RefTarget, Tree, WriteBack};
-use rbx_dom_weak::types::{Attributes, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3};
+use rbx_dom_weak::types::{
+    AssetContentMap, Attributes, BinaryString, CFrame, Color3, Enum, Matrix3, Ref, Tags, UDim, UDim2, Variant, Vector3,
+};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
 
@@ -406,10 +408,10 @@ fn renames_and_moves_move_files_and_remap_ids() {
 fn declared_and_generated_instances_are_not_written() {
     let (dir, mut tree) = open_fixture("place");
     let project = text(dir.path(), "default.project.json");
-    let part = InstanceBuilder::new("Part").with_name("Baseplate").with_property("Anchored", false);
     let done = write_back(dir.path(), &mut tree, |t| {
         vec![
-            Change::Properties { id: id(t, "Workspace/Baseplate"), model: Some(model(part)) },
+            // Its name is the project file's key.
+            Change::Name { id: id(t, "Workspace/Baseplate"), name: "Floor".into() },
             // Workspace is the project's and Studio owns what is added there.
             added(id(t, "Workspace"), model(InstanceBuilder::new("Part").with_name("Wall"))),
             // Data.json makes a ModuleScript; its source is not a script file's.
@@ -430,6 +432,93 @@ fn declared_and_generated_instances_are_not_written() {
     let [declared] = &done.declared[..] else { panic!("{:?}", done.declared) };
     assert_eq!(declared.instance, "Workspace/Baseplate");
     assert!(declared.reason.contains("default.project.json"), "{}", declared.reason);
+}
+
+#[test]
+fn a_project_node_without_path_takes_property_edits_in_place() {
+    let (dir, mut tree) = open_fixture("place");
+    let before = text(dir.path(), "default.project.json");
+    // Size changes, Material goes back to its default, Transparency is new.
+    let part = InstanceBuilder::new("Part")
+        .with_name("Baseplate")
+        .with_property("Size", Vector3::new(64.0, 2.0, 64.0))
+        .with_property("Anchored", true)
+        .with_property("Color", Color3::new(0.2, 0.4, 0.6))
+        .with_property("Material", Enum::from_u32(256))
+        .with_property("CFrame", CFrame::new(Vector3::new(0.0, -0.5, 0.0), Matrix3::identity()))
+        .with_property("Transparency", 0.5f32);
+    // Speed changes, Label goes, Mode is new; Enabled and Offset stay.
+    let config = InstanceBuilder::new("Configuration").with_name("Config").with_property(
+        "Attributes",
+        attributes(&[
+            ("Speed", Variant::Float64(20.0)),
+            ("Enabled", Variant::Bool(true)),
+            ("Offset", Variant::Vector3(Vector3::new(1.0, 2.0, 3.0))),
+            ("Mode", "hard".into()),
+        ]),
+    );
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Properties { id: id(t, "Workspace/Baseplate"), model: Some(model(part)) },
+            Change::Properties { id: id(t, "ReplicatedStorage/Config"), model: Some(model(config)) },
+        ]
+    });
+    assert!(done.skipped.is_empty() && done.declared.is_empty(), "{:?} {:?}", done.skipped, done.declared);
+    assert!(done.unwritten.is_empty() && done.patch.is_some());
+    // Only the changed values differ: the comment, the key order and the trailing commas stay.
+    let after = text(dir.path(), "default.project.json");
+    let expected = before
+        .replace(
+            r#"{ "Speed": 16, "Label": "fast", "Enabled": true, "Offset": { "Vector3": [1, 2, 3] } }"#,
+            "{\n          \"Speed\": 20,\n          \"Enabled\": true,\n          \"Offset\": { \"Vector3\": [1, 2, 3] },\n          \"Mode\": \"hard\"\n        }",
+        )
+        .replace("\"Size\": [64, 1, 64],", "\"Size\": [64, 2, 64],")
+        .replace("          \"Material\": \"Grass\",\n", "")
+        .replace(
+            "\"CFrame\": [0, -0.5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],\n",
+            "\"CFrame\": [0, -0.5, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],\n          \"Transparency\": 0.5,\n",
+        );
+    assert_eq!(after, expected);
+    // The old file is in the journal.
+    let [entry] = &journal_entries(dir.path())[..] else { panic!("one journal entry") };
+    assert_eq!(std::fs::read_to_string(entry.join("default.project.json")).unwrap(), before);
+    // The files read back as Studio has them.
+    let dom = read(&open(dir.path()).build(Format::Rbxl).unwrap());
+    let baseplate = dom.descendants().find(|i| i.name == "Baseplate").unwrap();
+    assert_eq!(baseplate.properties.get(&"Size".into()), Some(&Variant::Vector3(Vector3::new(64.0, 2.0, 64.0))));
+    assert_eq!(baseplate.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.5)));
+    // Its name is still the project file's.
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Name { id: id(t, "Workspace/Baseplate"), name: "F".into() }]
+    });
+    assert_eq!(done.declared.len(), 1, "{:?}", done.declared);
+    assert_eq!(text(dir.path(), "default.project.json"), after);
+}
+
+#[test]
+fn a_nested_projects_node_is_edited_in_its_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = r#"{"name": "MyGame", "tree": {"$className": "DataModel",
+        "ReplicatedStorage": {"Pack": {"$path": "pack"}}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), outer).unwrap();
+    std::fs::create_dir(dir.path().join("pack")).unwrap();
+    let inner = r#"{"name": "Pack", "tree": {"$className": "Folder",
+        "Settings": {"$className": "Configuration", "$attributes": {"Level": 1}}}}"#;
+    std::fs::write(dir.path().join("pack/default.project.json"), inner).unwrap();
+    let mut tree = open(dir.path());
+    let level = |level: f64| attributes(&[("Level", Variant::Float64(level))]);
+    let settings = InstanceBuilder::new("Configuration").with_name("Settings").with_property("Attributes", level(2.0));
+    let pack = InstanceBuilder::new("Folder").with_name("Pack").with_property("Attributes", level(3.0));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Properties { id: id(t, "ReplicatedStorage/Pack/Settings"), model: Some(model(settings)) },
+            // The mounted project's root is the outer node's, which has a `$path`.
+            Change::Properties { id: id(t, "ReplicatedStorage/Pack"), model: Some(model(pack)) },
+        ]
+    });
+    assert_eq!(done.unwritten, [1], "{:?}", done.declared);
+    assert_eq!(text(dir.path(), "default.project.json"), outer);
+    assert_eq!(json(dir.path(), "pack/default.project.json")["tree"]["Settings"]["$attributes"], json!({ "Level": 2 }));
 }
 
 #[test]
@@ -769,6 +858,41 @@ fn a_binary_model_is_rewritten_as_it_was_and_keeps_refs_between_its_instances() 
     assert_eq!(weld.properties.get(&"Part0".into()), Some(&Variant::Ref(a.referent())));
     assert_eq!(weld.properties.get(&"Part1".into()), Some(&Variant::Ref(b.referent())));
     assert_eq!(b.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+}
+
+#[test]
+fn a_binary_model_keeps_an_asset_content_map_through_a_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = r#"{"name": "MyGame", "tree": {"$className": "DataModel", "ServerStorage": {"$path": "assets"}}}"#;
+    std::fs::write(dir.path().join("default.project.json"), project).unwrap();
+    std::fs::create_dir(dir.path().join("assets")).unwrap();
+    let mut voxels = AssetContentMap::new();
+    voxels.insert("chunk".into(), BinaryString::from(vec![0u8, 1, 2, 255]));
+    voxels.set_bundle_asset_id(Some(123456));
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let island = dom.insert(root, InstanceBuilder::new("Model").with_name("Island"));
+    let terrain = InstanceBuilder::new("Terrain").with_name("Terrain");
+    dom.insert(island, terrain.with_property("VoxelGridAssetContentMap", voxels.clone()));
+    dom.insert(island, InstanceBuilder::new("Part").with_name("Rock"));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[island]).unwrap();
+    std::fs::write(dir.path().join("assets/Island.rbxm"), bytes).unwrap();
+    let mut tree = open(dir.path());
+    // Read: the build carries the map as the file holds it.
+    let built = read(&tree.build(Format::Rbxl).unwrap());
+    let kept = |dom: &WeakDom| {
+        let terrain = dom.descendants().find(|i| i.class == "Terrain").unwrap();
+        terrain.properties.get(&"VoxelGridAssetContentMap".into()).cloned()
+    };
+    assert_eq!(kept(&built), Some(Variant::AssetContentMap(voxels.clone())));
+    // Write: an edit elsewhere in the model rewrites it with the map untouched.
+    let rock = id(&tree, "ServerStorage/Island/Rock");
+    let anchored = model(InstanceBuilder::new("Part").with_name("Rock").with_property("Anchored", true));
+    let done = write_back(dir.path(), &mut tree, |_| vec![Change::Properties { id: rock, model: Some(anchored) }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    let written = read(&std::fs::read(dir.path().join("assets/Island.rbxm")).unwrap());
+    assert_eq!(kept(&written), Some(Variant::AssetContentMap(voxels)));
 }
 
 #[test]
@@ -1345,6 +1469,142 @@ fn new_files_are_named_by_the_rules_the_place_reads_them_with() {
     let dom = read(&Tree::open_as(&file, Dialect::Argon).unwrap().build(Format::Rbxl).unwrap());
     assert_eq!(script_class(&dom, "Lamp.local"), ("ModuleScript".into(), 0));
     assert_eq!(script_class(&dom, "Tool"), ("Script".into(), 3));
+}
+
+#[test]
+fn an_argon_model_json_loses_its_tags_and_pascal_attributes_keys_once_studio_writes_them() {
+    let crate_json = r#"{ "className": "Part", "tags": ["Loot"], "Attributes": { "Weight": 3, "Rojo_Id": "crate" } }"#;
+    let dir = project(&[("Crate.model.json", crate_json)]);
+    let file = dir.path().join("default.project.json");
+    let mut tree = Tree::open_as(&file, Dialect::Argon).unwrap();
+    let copy = InstanceBuilder::new("Part")
+        .with_name("Crate")
+        .with_property("Tags", Tags::new())
+        .with_property("Attributes", attributes(&[("Weight", Variant::Float64(4.0))]));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Properties { id: id(t, "ServerScriptService/Crate"), model: Some(model(copy)) }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    // Left there, the old tags would read back; Rojo's reference attributes stay.
+    let expected = json!({ "className": "Part", "attributes": { "Weight": 4, "Rojo_Id": "crate" } });
+    assert_eq!(json(dir.path(), "src/Crate.model.json"), expected);
+}
+
+#[test]
+fn names_a_file_cant_hold_are_written_clean_with_their_original_name_under_argon() {
+    let dir = project(&[]);
+    let file = dir.path().join("default.project.json");
+    let mut tree = Tree::open_as(&file, Dialect::Argon).unwrap();
+    let what = || model(InstanceBuilder::new("ModuleScript").with_name("What?").with_property("Source", "return 1"));
+    let folder = InstanceBuilder::new("Folder")
+        .with_name("A:B")
+        .with_child(InstanceBuilder::new("Script").with_name("C").with_property("Source", "print(1)"));
+    let part = InstanceBuilder::new("Part").with_name("CON").with_property("Anchored", true);
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![added(at.clone(), what()), added(at.clone(), model(folder)), added(at, model(part))]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/What.luau"), "return 1");
+    assert_eq!(json(dir.path(), "src/What.meta.json"), json!({ "originalName": "What?" }));
+    assert_eq!(json(dir.path(), "src/AB/init.meta.json"), json!({ "originalName": "A:B" }));
+    assert_eq!(text(dir.path(), "src/AB/C.server.luau"), "print(1)");
+    // Not a Folder and no model file to keep the name: a directory naming its class.
+    let con = json!({ "className": "Part", "originalName": "CON", "properties": { "Anchored": true } });
+    assert_eq!(json(dir.path(), "src/CON_/init.meta.json"), con);
+    for path in ["What?", "A:B/C", "CON"] {
+        assert!(common::has(&tree, &format!("ServerScriptService/{path}")), "{path}: {}", tree.hydrate());
+    }
+
+    // Later edits find its files.
+    let copy = InstanceBuilder::new("ModuleScript")
+        .with_name("What?")
+        .with_property("Attributes", attributes(&[("Level", Variant::Float64(2.0))]));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let what = id(t, "ServerScriptService/What?");
+        vec![
+            Change::Source { id: what.clone(), source: "return 2".into() },
+            Change::Properties { id: what, model: Some(model(copy)) },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/What.luau"), "return 2");
+    let meta = json!({ "originalName": "What?", "attributes": { "Level": 2 } });
+    assert_eq!(json(dir.path(), "src/What.meta.json"), meta);
+    // A rename to another such name keeps the meta file beside it; to a plain one, it loses originalName.
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![Change::Name { id: id(t, "ServerScriptService/What?"), name: "Why?".into() }]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(!dir.path().join("src/What.luau").exists() && !dir.path().join("src/What.meta.json").exists());
+    let meta = json!({ "originalName": "Why?", "attributes": { "Level": 2 } });
+    assert_eq!(json(dir.path(), "src/Why.meta.json"), meta);
+    let done = write_back(dir.path(), &mut tree, |t| {
+        vec![
+            Change::Name { id: id(t, "ServerScriptService/Why?"), name: "Fine".into() },
+            Change::Name { id: id(t, "ServerScriptService/A:B"), name: "Kit".into() },
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/Fine.luau"), "return 2");
+    assert_eq!(json(dir.path(), "src/Fine.meta.json"), json!({ "attributes": { "Level": 2 } }));
+    assert!(dir.path().join("src/Kit/C.server.luau").is_file() && !dir.path().join("src/Kit/init.meta.json").exists());
+    let done = write_back(dir.path(), &mut tree, |t| vec![Change::Removed { id: id(t, "ServerScriptService/CON") }]);
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert!(!dir.path().join("src/CON_").exists());
+
+    // Rojo reads no originalName, so under its rules the name is refused, as before.
+    let dir = project(&[]);
+    let done = write_back(dir.path(), &mut open(dir.path()), |t| vec![added(id(t, "ServerScriptService"), what())]);
+    assert!(done.skipped.len() == 1 && done.skipped[0].reason.contains("cannot be a file name"), "{:?}", done.skipped);
+}
+
+#[test]
+fn what_glob_ignore_paths_leave_out_is_not_written_and_stays_in_studio() {
+    let dir = project_with(r#""globIgnorePaths": ["**/*.spec.luau"]"#, &[("Util.luau", "return 1")]);
+    let mut tree = open(dir.path());
+    let module = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 2");
+    let kit = InstanceBuilder::new("Folder").with_name("Kit").with_child(module("Kit.spec"));
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![
+            added(at.clone(), model(module("Door.spec"))),
+            // A new instance is written whole or not at all.
+            added(at.clone(), model(kit)),
+            added(at, model(module("Door"))),
+            Change::Name { id: id(t, "ServerScriptService/Util"), name: "Util.spec".into() },
+        ]
+    });
+    assert_eq!(done.studio_only, [0, 1, 3]);
+    let reasons: Vec<&str> = done.skipped.iter().map(|s| s.reason.as_str()).collect();
+    assert!(reasons.len() == 3 && reasons.iter().all(|r| r.contains("globIgnorePaths")), "{reasons:?}");
+    assert!(reasons[0].starts_with("src/Door.spec.luau would match"), "{reasons:?}");
+    assert!(!dir.path().join("src/Door.spec.luau").exists() && !dir.path().join("src/Kit").exists());
+    assert_eq!(text(dir.path(), "src/Door.luau"), "return 2");
+    assert_eq!(text(dir.path(), "src/Util.luau"), "return 1");
+}
+
+#[test]
+fn new_scripts_are_lua_where_the_scripts_beside_them_are() {
+    let module = |name: &str| InstanceBuilder::new("ModuleScript").with_name(name).with_property("Source", "return 2");
+    let kit = InstanceBuilder::new("Folder")
+        .with_name("Kit")
+        .with_child(InstanceBuilder::new("Script").with_name("Main").with_property("Source", "print(1)"));
+    let dir = project(&[("Old.lua", "return 1"), ("Mixed/A.lua", "return 1"), ("Mixed/B.luau", "return 1")]);
+    let mut tree = open(dir.path());
+    let done = write_back(dir.path(), &mut tree, |t| {
+        let at = id(t, "ServerScriptService");
+        vec![
+            added(at.clone(), model(module("New"))),
+            // A new folder has no scripts yet: the folder above it has.
+            added(at, model(kit)),
+            added(id(t, "ServerScriptService/Mixed"), model(module("C"))),
+        ]
+    });
+    assert!(done.skipped.is_empty(), "{:?}", done.skipped);
+    assert_eq!(text(dir.path(), "src/New.lua"), "return 2");
+    assert_eq!(text(dir.path(), "src/Kit/Main.server.lua"), "print(1)");
+    assert_eq!(text(dir.path(), "src/Mixed/C.luau"), "return 2");
 }
 
 #[test]

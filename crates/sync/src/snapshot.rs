@@ -11,7 +11,7 @@ use rbx_dom_weak::types::{Attributes, Enum, Tags, Variant};
 use rbx_dom_weak::{WeakDom, types::Ref};
 
 use crate::lua;
-use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json};
+use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json_value};
 use crate::props::Props;
 use crate::value;
 use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
@@ -47,6 +47,9 @@ pub(crate) struct Node {
     /// Made by its directory's init file (`owner`), so its meta file and children are that
     /// directory's.
     pub init: bool,
+    /// The name its file or directory gives it, where Argon's `originalName` in its meta file
+    /// names it otherwise (a name a file can't hold).
+    pub stem: Option<String>,
     pub children: ChildList,
 }
 
@@ -460,9 +463,38 @@ pub(crate) const INIT_FILES: &[&str] = &[
 ];
 
 /// `globIgnorePaths` of one project: the last matching pattern wins, `!` re-includes.
-struct Ignore {
+pub(crate) struct Ignore {
     base: PathBuf,
     globs: Vec<(GlobMatcher, bool)>,
+}
+
+/// Whether any of `ignores` leaves out `path`.
+fn ignored_by(ignores: &[Ignore], path: &Path) -> bool {
+    ignores.iter().any(|ignore| {
+        let Ok(relative) = path.strip_prefix(&ignore.base) else { return false };
+        let mut ignored = false;
+        for (glob, negated) in &ignore.globs {
+            if glob.is_match(relative) {
+                ignored = !negated;
+            }
+        }
+        ignored
+    })
+}
+
+/// How the files under a project node's `$path` are read, which writing new ones there follows:
+/// the `emitLegacyScripts` and `globIgnorePaths` of the project that reads them (a nested
+/// project's own).
+pub(crate) struct PathRules {
+    pub legacy: bool,
+    ignores: Arc<Vec<Ignore>>,
+}
+
+impl PathRules {
+    /// Whether the project's `globIgnorePaths` leave out `path`.
+    pub fn ignores(&self, path: &Path) -> bool {
+        ignored_by(&self.ignores, path)
+    }
 }
 
 /// What applies while snapshotting inside a project (nested projects add to it).
@@ -603,16 +635,7 @@ impl Ctx {
     }
 
     fn ignored(&self, path: &Path) -> bool {
-        self.ignores.iter().any(|ignore| {
-            let Ok(relative) = path.strip_prefix(&ignore.base) else { return false };
-            let mut ignored = false;
-            for (glob, negated) in &ignore.globs {
-                if glob.is_match(relative) {
-                    ignored = !negated;
-                }
-            }
-            ignored
-        })
+        ignored_by(&self.ignores, path)
     }
 
     fn rule(&self, path: &Path) -> Option<&Rule> {
@@ -648,9 +671,9 @@ pub(crate) struct Builder<'a> {
     pub roots: Vec<PathBuf>,
     /// The root project's `emitLegacyScripts`, for naming script files Studio adds.
     pub legacy: bool,
-    /// The `emitLegacyScripts` each project node's `$path` is read with: a nested project's is its
-    /// own, for naming the script files Studio adds there.
-    pub legacies: HashMap<PathBuf, bool>,
+    /// How each project node's `$path` is read (a nested project's by its own rules), for writing
+    /// the files Studio adds there.
+    pub path_rules: HashMap<PathBuf, PathRules>,
     /// The root project's place rules.
     pub places: PlaceRules,
     /// The root project's syncback rules.
@@ -672,7 +695,7 @@ impl<'a> Builder<'a> {
             errors: Vec::new(),
             roots: Vec::new(),
             legacy: true,
-            legacies: HashMap::new(),
+            path_rules: HashMap::new(),
             places: PlaceRules::default(),
             syncback: Arc::default(),
             dialect,
@@ -752,7 +775,8 @@ impl<'a> Builder<'a> {
                 }
                 Some(kind) => {
                     // Before its files, so a nested project at the same path has the last word.
-                    self.legacies.insert(full.clone(), ctx.legacy);
+                    let rules = PathRules { legacy: ctx.legacy, ignores: ctx.ignores.clone() };
+                    self.path_rules.insert(full.clone(), rules);
                     if !ctx.ignored(&full) {
                         self.class_hint = spec
                             .class_name
@@ -966,7 +990,10 @@ impl<'a> Builder<'a> {
                 node
             }
             Middleware::Msgpack => self.parsed_bytes(path, msgpack_module)?,
-            Middleware::Json => self.parsed(path, |t| Ok(data_module(lua::from_json(&parse_json(t)?))))?,
+            Middleware::Json => self.parsed_leaving(path, |b| {
+                let value = parse_json_value(text(b)?)?;
+                Ok(value.map(|value| (data_module(lua::from_json(&value)), Vec::new())))
+            })?,
             Middleware::Toml => self.parsed(path, |t| {
                 let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
                 Ok(data_module(lua::from_toml(&toml::Value::Table(table))))
@@ -979,9 +1006,10 @@ impl<'a> Builder<'a> {
             Middleware::JsonModel => {
                 let lenient = ctx.dialect == Dialect::Argon;
                 self.parsed_leaving(path, |b| {
+                    let Some(model) = JsonModel::parse(text(b)?, lenient)? else { return Ok(None) };
                     let mut left = Vec::new();
-                    let node = json_model(&JsonModel::parse(text(b)?)?, true, lenient.then_some(&mut left))?;
-                    Ok((node, left))
+                    let node = json_model(&model, true, lenient.then_some(&mut left))?;
+                    Ok(Some((node, left)))
                 })?
             }
             Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
@@ -1028,19 +1056,23 @@ impl<'a> Builder<'a> {
 
     /// The node the file `path` parses to, every node of it owned by the file, as cached.
     fn parsed_bytes(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Node, String>) -> Option<Node> {
-        self.parsed_leaving(path, |b| Ok((parse(b)?, Vec::new())))
+        self.parsed_leaving(path, |b| Ok(Some((parse(b)?, Vec::new()))))
     }
 
     /// `parsed_bytes` for a file that can leave parts out and still load (see `Parsed::Node`): each
-    /// build that reads it lists them as its errors.
+    /// build that reads it lists them as its errors. A parse that finds nothing (see
+    /// `Parsed::Empty`) makes no instance.
     fn parsed_leaving(
         &mut self,
         path: &Path,
-        parse: impl FnOnce(&[u8]) -> Result<(Node, Vec<String>), String>,
+        parse: impl FnOnce(&[u8]) -> Result<Option<(Node, Vec<String>)>, String>,
     ) -> Option<Node> {
-        let owned = |(mut node, left): (Node, Vec<String>)| {
-            node.set_owner(path);
-            Parsed::Node(node, left)
+        let owned = |parsed: Option<(Node, Vec<String>)>| match parsed {
+            Some((mut node, left)) => {
+                node.set_owner(path);
+                Parsed::Node(node, left)
+            }
+            None => Parsed::Empty,
         };
         let parsed = self.vfs.load(path, |b| Ok(owned(parse(b)?)))?;
         let Parsed::Node(node, left) = &*parsed else { return None };
@@ -1056,7 +1088,7 @@ impl<'a> Builder<'a> {
         node.paths.push(path.to_path_buf());
         node.meta = Some(path.to_path_buf());
         if let Some(name) = &meta.original_name {
-            node.name = name.clone();
+            node.stem = Some(std::mem::replace(&mut node.name, name.clone()));
         }
         if let Some(class) = &meta.class_name {
             if node.class == "Folder" {
@@ -1271,6 +1303,9 @@ fn json_model(model: &JsonModel, root: bool, mut left: Option<&mut Vec<String>>)
     };
     let mut node = Node::new(name, &model.class_name);
     node.rojo_id = model.id.clone().filter(|_| root);
+    if let Some(tags) = &model.tags {
+        node.props.insert("Tags".into(), Variant::Tags(Tags::from(tags.clone())));
+    }
     let (_, errors) = value::properties(&model.class_name, &model.properties, &mut node.props);
     let mut errors: Vec<String> = errors.into_iter().map(|(_, e)| e).collect();
     if !model.attributes.is_empty() {
