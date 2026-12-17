@@ -1720,8 +1720,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         ),
                         row!(
                             choice, "studio-tools", studio_tools, "Studio tools",
-                            Some("The MCP server whose tools agents use in Studio. Hangar's tools for tasks, places, \
-                                  lanes, sync and Open Cloud stay. Agents get it when they next connect."),
+                            Some("Whose tools agents use in Studio, from when they next connect. Hangar's own \
+                                  tools for places, lanes and sync stay."),
                         ),
                         row!(
                             choice, "idle-close", idle_close, "Close an idle Studio after",

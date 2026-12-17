@@ -277,9 +277,9 @@ fn synced<'a>(places: &[PlaceInfo], say: impl Fn(Block) -> &'a str) -> String {
 /// place of Hangar's Studio tools block.
 fn other_studio_tools(name: &str) -> String {
     format!(
-        "Studio tools come from {name}, which the user picked in Hangar. It reaches Studio through its own plugin and \
-         picks the Studio itself: with several open, make sure it works in your lane's. Before each of its calls Hangar \
-         waits until Studio has your latest file edits; edit synced scripts in their files, never through it."
+        "Studio tools come from {name}, which the user picked in Hangar. It reaches Studio its own way, not through your \
+         lane: with several Studios open, make sure it works in your lane's. Before each of its calls Hangar waits until \
+         Studio has your latest file edits; edit synced scripts in their files, never through it."
     )
 }
 

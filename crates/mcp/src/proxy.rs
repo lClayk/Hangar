@@ -27,6 +27,8 @@ use crate::tools;
 const START: Duration = Duration::from_secs(180);
 /// How long one of its tools may run; the agent's own client usually gives up sooner.
 const CALL: Duration = Duration::from_secs(900);
+/// How long it may take to exit once its input closes, before it is killed.
+const STOP: Duration = Duration::from_secs(3);
 
 /// Hangar's own Studio tools, which the other server's tools replace.
 pub const REPLACED: [&str; 14] = [
@@ -49,7 +51,8 @@ pub const REPLACED: [&str; 14] = [
 /// The other server, started on first need: its tools, or why it could not start.
 pub struct Proxy {
     name: String,
-    stdin: Arc<Mutex<ChildStdin>>,
+    /// Its input, until `stop` closes it.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     waiting: Arc<Mutex<HashMap<u64, Sender<Value>>>>,
     next: AtomicU64,
     child: Mutex<Child>,
@@ -153,7 +156,7 @@ impl Proxy {
             let _ = child.kill();
             return Err(failed("no stdio".into()));
         };
-        let stdin = Arc::new(Mutex::new(stdin));
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
         let waiting: Arc<Mutex<HashMap<u64, Sender<Value>>>> = Arc::default();
         let (reader_stdin, reader_waiting) = (stdin.clone(), waiting.clone());
         let read = move || {
@@ -240,13 +243,29 @@ impl Proxy {
             None => Ok(message["result"].clone()),
         }
     }
+
+    /// Ends it as MCP asks a client to: its input closes so it exits by itself, which also ends
+    /// what it started (npx runs it under cmd.exe on Windows, and it may relay to a node of its
+    /// own, which killing the first process would leave running), and it is killed only if it
+    /// has not exited after `STOP`.
+    fn stop(&self) {
+        lock(&self.stdin).take();
+        let mut child = lock(&self.child);
+        let deadline = Instant::now() + STOP;
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
-        let mut child = lock(&self.child);
-        let _ = child.kill();
-        let _ = child.wait();
+        self.stop();
     }
 }
 
@@ -254,14 +273,13 @@ impl Drop for Proxy {
 /// static is never dropped.
 pub fn end() {
     if let Some(Ok(proxy)) = PROXY.get() {
-        let mut child = lock(&proxy.child);
-        let _ = child.kill();
-        let _ = child.wait();
+        proxy.stop();
     }
 }
 
-fn send(stdin: &Mutex<ChildStdin>, message: &Value) -> Result<(), String> {
+fn send(stdin: &Mutex<Option<ChildStdin>>, message: &Value) -> Result<(), String> {
     let mut stdin = lock(stdin);
+    let stdin = stdin.as_mut().ok_or("it has ended")?;
     writeln!(stdin, "{message}").and_then(|()| stdin.flush()).map_err(|_| "it exited".to_string())
 }
 
