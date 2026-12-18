@@ -2,8 +2,9 @@
 //! the window's frames and video_sound what that Studio plays, and Media Foundation's H.264 and AAC
 //! encoders write them to an MP4; all come with Windows 10, so Hangar ships no encoder. A recording
 //! runs on a thread of its own, within the call that asks for it, or from a call that starts it to
-//! one that stops it, at most RECORD_SECS (see `Render::record`). `window_still` takes one frame the
-//! same way, for a still Studio cannot capture itself.
+//! one that stops it, at most RECORD_SECS (see `Render::record`), with Studio's window grown to fill
+//! the screen meanwhile for one asked full screen (see `fullscreen`). `window_still` takes one frame
+//! the same way, for a still Studio cannot capture itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +48,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetWindowRect, IsIconic, IsWindowVisible};
 use windows::core::{BOOL, HSTRING, Interface};
 
+use crate::fullscreen::FullScreen;
 use crate::video_sound::{self, CHANNELS, Listener, RATE, Track};
 
 /// Frames a second a video holds.
@@ -63,7 +65,7 @@ pub(crate) const MAX_STORYBOARD_WIDTH: u32 = 1600;
 /// 100-nanosecond units a frame lasts, as Media Foundation counts time.
 pub(crate) const TICK: i64 = 10_000_000 / FPS as i64;
 /// The widest video; a wider viewport is scaled down to this.
-const MAX_WIDTH: u32 = 1920;
+pub(crate) const MAX_WIDTH: u32 = 1920;
 /// The threads that scale a frame down.
 const FIT_THREADS: usize = 4;
 /// Videos kept in the videos folder; older ones are deleted as new ones arrive.
@@ -77,7 +79,7 @@ const SOUND_BYTES: u32 = 24_000;
 const FIRST_FRAME: Duration = Duration::from_secs(3);
 
 /// A rectangle on screen: left, top, right, bottom.
-type Rect = (i32, i32, i32, i32);
+pub(crate) type Rect = (i32, i32, i32, i32);
 
 /// A part of a window's capture, in its pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,12 +91,14 @@ struct Area {
 }
 
 /// What to record: the main window (`window`, its raw handle) and sound of the Studio `pid`, the
-/// sound made `gain` times as loud (see `studio_sound::Hush`).
+/// sound made `gain` times as loud (see `studio_sound::Hush`), with the window grown to fill the
+/// screen meanwhile when `fullscreen` (see `fullscreen`).
 #[derive(Clone, Copy)]
 pub struct Source {
     pub window: isize,
     pub pid: u32,
     pub gain: f32,
+    pub fullscreen: bool,
 }
 
 /// What a recording made: the MP4 at `path`, `width` x `height`, `millis` long, `bytes` in size;
@@ -282,6 +286,14 @@ fn take(
                     or render with seconds for a storyboard."
             .into());
     }
+    // Grown until the capture ends; the viewport is then its new size.
+    let (full, view) = match studio.fullscreen {
+        true => {
+            let (full, size) = FullScreen::fill(window, view)?;
+            (Some(full), Some(size))
+        }
+        false => (None, view),
+    };
     let capturing = Capturing::new(window, view, 2)?;
     let area = capturing.area;
     let (width, height) = video_size(area.width, area.height);
@@ -338,6 +350,7 @@ fn take(
     }
     let viewport = capturing.viewport;
     drop(capturing);
+    drop(full);
     let last = written.unwrap_or(0);
     // The last of the sound, up to the video's end.
     std::thread::sleep(Duration::from_millis(SOUND_LAG as u64 / 10_000));
@@ -582,36 +595,86 @@ fn read(
 /// The viewport in a `capture` of Studio's `window` (see `viewport_area`), from the window's child
 /// windows on screen.
 fn find_viewport(window: HWND, view: (u32, u32), capture: (u32, u32)) -> Option<Area> {
+    let (mut bounds, size) = (RECT::default(), size_of::<RECT>() as u32);
+    // SAFETY: `bounds` is the RECT DWMWA_EXTENDED_FRAME_BOUNDS writes.
+    unsafe { DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut bounds).cast(), size) }.ok()?;
+    let children: Vec<Rect> = children(window).into_iter().map(|(_, rect)| rect).collect();
+    let bounds = (bounds.left, bounds.top, bounds.right, bounds.bottom);
+    viewport_area(bounds, &children, view, dpi_scale(window), capture)
+}
+
+/// The child window of Studio's `window` that is its viewport, `view` in size (see `viewport_rect`).
+pub(crate) fn viewport_child(window: HWND, view: (u32, u32)) -> Option<HWND> {
+    let children = children(window);
+    let rects: Vec<Rect> = children.iter().map(|(_, rect)| *rect).collect();
+    let found = viewport_rect(&rects, view, dpi_scale(window))?;
+    // Of Qt's windows nested in each other, one size, the outermost.
+    children.into_iter().find(|(_, rect)| *rect == found).map(|(child, _)| child)
+}
+
+/// A window's rectangle on screen.
+pub(crate) fn window_rect(window: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: a plain query; a destroyed window fails.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some((rect.left, rect.top, rect.right, rect.bottom))
+}
+
+/// The child windows of `window` on screen, parents before their children, with their rectangles.
+fn children(window: HWND) -> Vec<(HWND, Rect)> {
     unsafe extern "system" fn each(child: HWND, found: LPARAM) -> BOOL {
-        let mut rect = RECT::default();
-        // SAFETY: plain queries, and `found` is the Vec passed to EnumChildWindows below, alive for
+        // SAFETY: a plain query, and `found` is the Vec passed to EnumChildWindows below, alive for
         // the whole call.
         unsafe {
-            if IsWindowVisible(child).as_bool() && GetWindowRect(child, &mut rect).is_ok() {
-                (*(found.0 as *mut Vec<Rect>)).push((rect.left, rect.top, rect.right, rect.bottom));
+            if IsWindowVisible(child).as_bool()
+                && let Some(rect) = window_rect(child)
+            {
+                (*(found.0 as *mut Vec<(HWND, Rect)>)).push((child, rect));
             }
         }
         BOOL(1)
     }
-    let (mut bounds, size) = (RECT::default(), size_of::<RECT>() as u32);
-    // SAFETY: `bounds` is the RECT DWMWA_EXTENDED_FRAME_BOUNDS writes.
-    unsafe { DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut bounds).cast(), size) }.ok()?;
-    let mut children: Vec<Rect> = Vec::new();
+    let mut children: Vec<(HWND, Rect)> = Vec::new();
+    let found = LPARAM(&mut children as *mut Vec<(HWND, Rect)> as isize);
     // SAFETY: the callback only pushes to `children`, which outlives the call.
-    let _ = unsafe { EnumChildWindows(Some(window), Some(each), LPARAM(&mut children as *mut Vec<Rect> as isize)) };
+    let _ = unsafe { EnumChildWindows(Some(window), Some(each), found) };
+    children
+}
+
+/// The window's DPI scale, 1.0 at 96 DPI.
+fn dpi_scale(window: HWND) -> f64 {
     // SAFETY: a plain query; 0 when it fails.
     let dpi = unsafe { GetDpiForWindow(window) };
-    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    viewport_area((bounds.left, bounds.top, bounds.right, bounds.bottom), &children, view, scale, capture)
+    if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
 }
 
 /// Where the viewport sits in a `capture` (its size in pixels) of Studio's window, whose screen
-/// rectangle is `window`: the one child, of `children`, `view` viewport pixels in size. Studio may
-/// count those scaled or not, and Hangar's own DPI awareness may scale the rectangles, so a size
-/// `scale` (the window's DPI scale) times larger or smaller matches too. Studio may also draw a
-/// larger screen than fits (1920 x 1080 pixels in a panel 841 wide), so without a match by size, a
-/// child of the same shape counts. None when no child, or several apart, match.
+/// rectangle is `window`: the child `viewport_rect` finds, mapped into the capture's pixels.
 fn viewport_area(window: Rect, children: &[Rect], view: (u32, u32), scale: f64, capture: (u32, u32)) -> Option<Area> {
+    let (left, top, right, bottom) = viewport_rect(children, view, scale)?;
+    let (width, height) = (i64::from(window.2 - window.0), i64::from(window.3 - window.1));
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    // From the window's rectangle to the capture's pixels, which may differ in scale.
+    let x = |at: i32| (i64::from(at - window.0) * i64::from(capture.0) / width).clamp(0, i64::from(capture.0)) as u32;
+    let y = |at: i32| (i64::from(at - window.1) * i64::from(capture.1) / height).clamp(0, i64::from(capture.1)) as u32;
+    let area = Area {
+        x: x(left),
+        y: y(top),
+        width: x(right).saturating_sub(x(left)),
+        height: y(bottom).saturating_sub(y(top)),
+    };
+    (area.width >= 16 && area.height >= 16).then_some(area)
+}
+
+/// The viewport's rectangle among a Studio window's `children`: the one child `view` viewport
+/// pixels in size. Studio may count those scaled or not, and Hangar's own DPI awareness may scale
+/// the rectangles, so a size `scale` (the window's DPI scale) times larger or smaller matches too.
+/// Studio may also draw a larger screen than fits (1920 x 1080 pixels in a panel 841 wide), so
+/// without a match by size, a child of the same shape counts. None when no child, or several
+/// apart, match.
+fn viewport_rect(children: &[Rect], view: (u32, u32), scale: f64) -> Option<Rect> {
     let close = |side: i32, viewed: u32| {
         [1.0, scale, 1.0 / scale].iter().any(|by| (f64::from(side) - f64::from(viewed) * by).abs() <= 2.0)
     };
@@ -632,21 +695,8 @@ fn viewport_area(window: Rect, children: &[Rect], view: (u32, u32), scale: f64, 
     if found.is_empty() {
         found = matching(&shaped);
     }
-    let [(left, top, right, bottom)] = found[..] else { return None };
-    let (width, height) = (i64::from(window.2 - window.0), i64::from(window.3 - window.1));
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    // From the window's rectangle to the capture's pixels, which may differ in scale.
-    let x = |at: i32| (i64::from(at - window.0) * i64::from(capture.0) / width).clamp(0, i64::from(capture.0)) as u32;
-    let y = |at: i32| (i64::from(at - window.1) * i64::from(capture.1) / height).clamp(0, i64::from(capture.1)) as u32;
-    let area = Area {
-        x: x(left),
-        y: y(top),
-        width: x(right).saturating_sub(x(left)),
-        height: y(bottom).saturating_sub(y(top)),
-    };
-    (area.width >= 16 && area.height >= 16).then_some(area)
+    let [rect] = found[..] else { return None };
+    Some(rect)
 }
 
 /// A video's size for a viewport `width` x `height`: no wider than MAX_WIDTH, keeping its shape,
@@ -999,8 +1049,16 @@ mod tests {
         }
         // No window to record, so it fails.
         let control = Arc::new(Control::default());
-        let failed =
-            record(Source { window: 0, pid: 0, gain: 1.0 }, None, 0.5, control, 2, 64, dir.path(), "video-new");
+        let failed = record(
+            Source { window: 0, pid: 0, gain: 1.0, fullscreen: false },
+            None,
+            0.5,
+            control,
+            2,
+            64,
+            dir.path(),
+            "video-new",
+        );
         assert!(failed.is_err());
         assert!(!dir.path().join("video-new.mp4").exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), KEPT + 1);

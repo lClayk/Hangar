@@ -3215,6 +3215,9 @@ impl Server {
         if call.records() || call.saved().is_some() {
             return Err("Only Hangar's app records or reads video, as it uses Windows' media".into());
         }
+        if call.fullscreen {
+            return Err("fullscreen is for a video; add video true, or record start".into());
+        }
         let context = crate::context(call.context);
         // A storyboard's span and frames, each frame as wide as its column of the whole width.
         let storyboard = match (call.seconds, call.frames) {

@@ -1976,8 +1976,9 @@ pub fn render(session: &Session, call: Render) -> Result<Reply, String> {
         .is_some_and(|video| video.millis + 1000 / video.fps.max(1) >= RECORD_SECS as u32 * 1000);
     let said = match call.record {
         Some(Record::Start) => Some(format!(
-            "Recording Studio's viewport. Do what it should show, then render with record stop for the MP4; it \
-             stops by itself after {RECORD_SECS} s."
+            "Recording Studio's viewport{}. Do what it should show, then render with record stop for the MP4; it \
+             stops by itself after {RECORD_SECS} s.",
+            if call.fullscreen { ", enlarged until then" } else { "" }
         )),
         Some(Record::Stop) if full => Some(format!("It reached {RECORD_SECS} s and stopped by itself.")),
         _ => None,

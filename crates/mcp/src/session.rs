@@ -187,8 +187,11 @@ impl Session {
             Ok(live) => {
                 let found = live.found();
                 // Tools listed before it connected were the app's (see `host`); another host has fewer,
-                // and another Studio MCP server (`studio_server`) has other Studio tools.
-                let other = found.2 != HostKind::App || live.registered.studio_tools.is_some();
+                // another Studio MCP server (`studio_server`) has other Studio tools, and the user's
+                // full-screen recordings add an option to render.
+                let registered = &live.registered;
+                let other =
+                    found.2 != HostKind::App || registered.studio_tools.is_some() || registered.fullscreen_recordings;
                 if other && self.listed.load(Ordering::Relaxed) {
                     self.changed.store(true, Ordering::Relaxed);
                 }
@@ -209,17 +212,18 @@ impl Session {
     /// A game it named, it names again.
     fn reconnect(&self, stale: SessionId) -> Result<Found, String> {
         let mut state = self.state();
-        let (before, no_game, game, named) = match &state.phase {
+        let (before, fullscreen, no_game, game, named) = match &state.phase {
             Phase::Live(live) if live.registered.session != stale => return Ok(live.found()),
             Phase::Live(live) => {
                 let r = &live.registered;
-                (r.host, r.no_game, r.workspace.clone(), r.folder.as_ref().map(|_| r.workspace.clone()))
+                let named = r.folder.as_ref().map(|_| r.workspace.clone());
+                (r.host, r.fullscreen_recordings, r.no_game, r.workspace.clone(), named)
             }
             _ => return Err("This session has ended.".into()),
         };
         let live = self.connect(&state.info, Some(stale), named, true)?;
         let found = live.found();
-        if found.2 != before {
+        if found.2 != before || live.registered.fullscreen_recordings != fullscreen {
             self.changed.store(true, Ordering::Relaxed);
         }
         if live.registered.no_game != no_game || live.registered.workspace != game {
@@ -339,6 +343,12 @@ impl Session {
     /// The kind of host the session has; the app's until it has one, as that offers every tool.
     pub fn host(&self) -> HostKind {
         self.with_registered(|registered| registered.host).unwrap_or(HostKind::App)
+    }
+
+    /// Whether `render` lists `fullscreen`: the user allowed full-screen recordings when the
+    /// session registered.
+    pub fn fullscreen_recordings(&self) -> bool {
+        self.with_registered(|registered| registered.fullscreen_recordings).unwrap_or(false)
     }
 
     /// `host`, for the tools a client lists: once the session connects to a host with fewer, the

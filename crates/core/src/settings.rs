@@ -288,6 +288,9 @@ pub struct Settings {
     pub keep_cursor: KeepCursor,
     /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
     pub hidden_sound: bool,
+    /// Agents may record a video with `fullscreen`: Studio's viewport grows to the user's screen
+    /// while it records. Off by default (Windows only).
+    pub fullscreen_recordings: bool,
     pub editor: Editor,
     /// A synced script opened in Studio opens in `editor` instead, as Rojo's "Open Scripts
     /// Externally" does. Off by default.

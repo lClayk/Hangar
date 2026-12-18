@@ -104,6 +104,8 @@
 
 mod backups;
 mod engine;
+#[cfg(windows)]
+mod fullscreen;
 pub mod install;
 pub mod lanes;
 mod output;

@@ -112,6 +112,7 @@ impl Handler for Attach {
             no_game: false,
             folder: None,
             studio_tools: None,
+            fullscreen_recordings: false,
         })
     }
 

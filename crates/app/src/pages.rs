@@ -1739,7 +1739,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         ),
                     ]
                     .into_iter()
-                    // Muting is Windows only.
+                    // Muting and video are Windows only.
                     .chain(cfg!(windows).then(|| {
                         setting(
                             "Mute hidden Studios",
@@ -1747,6 +1747,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                             toggle(view, "mute-hidden", !s.hidden_sound, |s, on| s.hidden_sound = !on, cx),
                         )
                         .into_any_element()
+                    }))
+                    .chain(cfg!(windows).then(|| {
+                        row!(
+                            toggle, "fullscreen-recordings", fullscreen_recordings, "Full-screen recordings",
+                            Some("Agents may enlarge Studio's view to your screen's size while recording a video, \
+                                  from when they next connect. Studio goes back after."),
+                        )
                     })),
                 ))
                 .child(h2("Approvals"))

@@ -181,7 +181,7 @@ fn handle(session: &Session, message: &Map<String, Value>) -> Option<Value> {
         }
         "ping" => json!({}),
         "tools/list" => {
-            let own = tools::specs(session.list_tools(), tools::can_check(session));
+            let own = tools::specs(session.list_tools(), tools::can_check(session), session.fullscreen_recordings());
             json!({ "tools": proxy::tools(session, own, LIST_WAIT) })
         }
         "tools/call" => {
