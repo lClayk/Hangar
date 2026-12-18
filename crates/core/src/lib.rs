@@ -33,7 +33,7 @@ pub use snapshot::{
 };
 pub use store::{SetAside, Store, write_atomic};
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -296,6 +296,37 @@ impl Workspace {
         self.agents.iter().enumerate().flat_map(|(agent, a)| a.pending().map(move |event| (agent, event)))
     }
 
+    /// Whether each agent is at work, by index: it waits on an approval, or it is its connected
+    /// session's current entry (the newest) and recorded something within `QUIET`. The sidebar and
+    /// Overview list only these; every other agent is settled, under Earlier, until it works
+    /// again. Nobody settles an agent by hand, and an agent never has to say it finished.
+    pub fn at_work(&self, now: SystemTime) -> Vec<bool> {
+        let current = self.current_entries();
+        let at_work = |a: &Agent| {
+            a.pending().next().is_some() || current.contains(&a.id) && a.quiet_at().is_some_and(|at| at > now)
+        };
+        self.agents.iter().map(at_work).collect()
+    }
+
+    /// When the next of its agents at work goes quiet and settles (see `at_work`), so the window
+    /// draws it then, with no timer ticking in between.
+    pub fn next_quiet(&self, now: SystemTime) -> Option<SystemTime> {
+        let current = self.current_entries();
+        let quiet = self.agents.iter().filter(|a| current.contains(&a.id)).filter_map(Agent::quiet_at);
+        quiet.filter(|&at| at > now).min()
+    }
+
+    /// The newest entry of each connected session: ids grow, and a session's entries share its
+    /// `Agent::session`.
+    fn current_entries(&self) -> HashSet<AgentId> {
+        let mut newest: HashMap<AgentId, AgentId> = HashMap::new();
+        for agent in self.agents.iter().filter(|a| a.connected) {
+            let id = newest.entry(agent.session.unwrap_or(agent.id)).or_insert(agent.id);
+            *id = (*id).max(agent.id);
+        }
+        newest.into_values().collect()
+    }
+
     /// Agent `agent` asks to do `action` to `target` in the `env` experience; `detail` is the full
     /// call the approval can unfold (code, a value, a path). Hangar picks a key that reaches it;
     /// then Deny rules refuse, session approvals and Allow rules pass, and Ask rules wait for
@@ -314,9 +345,9 @@ impl Workspace {
             }
             Some(_) => (ApprovalState::Pending, Outcome::Asked(agent.events.len())),
         };
-        // An agent that asks lists, even settled or never started, so its approval is seen.
+        // An agent that asks lists, even one that never started, so its approval is seen.
         if state == ApprovalState::Pending {
-            (agent.settled, agent.started) = (false, true);
+            agent.started = true;
         }
         let approval = Approval { action, env, target, detail, key: key.unwrap_or_default(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
@@ -340,7 +371,7 @@ impl Workspace {
         let (state, outcome) = match approve && !agent.session_allows.contains(&(Action::Places, env)) {
             false => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
             true => {
-                (agent.settled, agent.started) = (false, true);
+                agent.started = true;
                 (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
             }
         };
@@ -1223,10 +1254,6 @@ pub struct Agent {
     /// window only the lines printed since its last one. Runtime only.
     #[serde(skip)]
     pub printed: u64,
-    /// The user settled it: it leaves the sidebar and Overview until it asks for an approval, and
-    /// its events stay in Activity.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub settled: bool,
     /// The agent started it with the task tool, or asked the user something. Until then the
     /// window never sees it, so a client that only connects lists nowhere; its work so far shows
     /// once it starts.
@@ -1246,6 +1273,11 @@ pub struct Agent {
 fn started() -> bool {
     true
 }
+
+/// How long a connected session's current entry stays at work after the last thing it recorded
+/// (see `Workspace::at_work`). An agent's Hangar calls record nearly everything it does in the
+/// game; one that sits waiting on the user, or forgot to finish its task, settles after this.
+pub const QUIET: Duration = Duration::from_secs(60 * 60);
 
 /// The agent's own Studio window.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1515,7 +1547,6 @@ impl Agent {
             phase: Phase::Running,
             events: vec![Event { at: now, kind: EventKind::Started }].into(),
             session_allows: Vec::new(),
-            settled: false,
             started: false,
             session: Some(id),
             cwd: Some(cwd),
@@ -1523,6 +1554,12 @@ impl Agent {
             printed: 0,
             connected: false,
         }
+    }
+
+    /// When the entry goes quiet: `QUIET` after the last thing it recorded (see
+    /// `Workspace::at_work`).
+    pub fn quiet_at(&self) -> Option<SystemTime> {
+        Some(self.events.last()?.at + QUIET)
     }
 
     /// Adds a line of its lane's Studio Output, keeping the newest `kept`.
@@ -1612,22 +1649,20 @@ impl Agent {
         self.close(phase, EventKind::Finished { finish, summary }, now);
     }
 
-    /// The session went away: an unfinished task ends as disconnected, the session's Studio and
-    /// allowances end, and the entry settles until the session comes back (`resume`) or the user
-    /// brings it back. One that did something is started, so its work lists under Settled.
+    /// The session went away: an unfinished task ends as disconnected, and the session's Studio and
+    /// allowances end. No longer connected, the entry settles (see `Workspace::at_work`); one that
+    /// did something is started, so its work lists under Earlier.
     pub fn leave(&mut self, now: SystemTime) {
         self.started |= !self.idle();
-        self.settled = true;
         (self.studio, self.session_allows) = (Studio::Closed, Vec::new());
         if self.live() {
             self.finish(Finish::Disconnected, None, now);
         }
     }
 
-    /// The session came back after Hangar restarted (see `leave`): the entry lists again, and runs
-    /// again when its leaving ended its task.
+    /// The session came back after Hangar restarted (see `leave`): the entry runs again when its
+    /// leaving ended its task, and is at work at once.
     pub fn resume(&mut self, now: SystemTime) {
-        self.settled = false;
         let left = matches!(
             self.events.last(),
             Some(Event { kind: EventKind::Finished { finish: Finish::Disconnected, .. }, .. })
@@ -1812,7 +1847,6 @@ mod tests {
                 phase: Phase::Running,
                 events: Events::default(),
                 session_allows: vec![],
-                settled: false,
                 started: true,
                 session: None,
                 cwd: None,
@@ -1825,6 +1859,39 @@ mod tests {
 
     fn ask(action: Action, env: Env, target: &str) -> Ask {
         Ask { action, scopes: &action.scopes()[..1], env, target: target.into(), detail: None }
+    }
+
+    #[test]
+    fn at_work_is_asking_or_a_connected_sessions_newest_entry_that_recorded_something_lately() {
+        let (keys, t0) = (vec![key(&[1])], UNIX_EPOCH + Duration::from_secs(1_000_000));
+        let minutes = |m: u64| t0 + Duration::from_secs(m * 60);
+        let entry = |id: u64, session: u64| Agent {
+            session: Some(AgentId(session)),
+            connected: true,
+            ..Agent::start(AgentId(id), "Codex".into(), "Task".into(), PathBuf::new(), vec![], t0)
+        };
+        let mut game = game("MyGame", 1, 2);
+        // Session 1 finished a task and started the next; session 3 works on its own.
+        game.agents = vec![entry(1, 1), entry(2, 1), entry(3, 3)];
+        game.agents[0].finish(Finish::Done, None, t0);
+        assert_eq!(game.at_work(minutes(1)), [false, true, true], "a finished task settles once the next starts");
+        assert_eq!(game.next_quiet(minutes(1)), Some(t0 + QUIET));
+
+        // Session 3 goes away. Session 1 asks, and the approval keeps it listed past `QUIET`.
+        game.agents[2].connected = false;
+        let Outcome::Asked(event) = game.request(1, &keys, ask(Action::Publish, Env::Live, "Lobby"), t0) else {
+            panic!("publishing on live asks by default")
+        };
+        assert_eq!(game.at_work(minutes(90)), [false, true, false]);
+
+        // Answered, it is quiet: nothing recorded for over an hour, though its task never finished.
+        assert!(game.agents[1].decide(event, Decision::Allow));
+        assert_eq!(game.at_work(minutes(90)), [false, false, false]);
+        assert_eq!(game.next_quiet(minutes(90)), None);
+        // Its next call brings it back.
+        let call = EventKind::StudioTool { tool: "inspect".into(), change: None };
+        game.agents[1].events.push(Event { at: minutes(100), kind: call });
+        assert_eq!(game.at_work(minutes(101)), [false, true, false]);
     }
 
     fn key(universes: &[u64]) -> Key {

@@ -557,11 +557,10 @@ impl Hub {
 
     /// The saved account, or an empty one on the first launch (with where an unreadable
     /// account.json went, `Store::load_or_new`). Agents left working by a host that stopped have no
-    /// session any more, so they leave (`Agent::leave`) until their sessions come back. Entries
-    /// that recorded nothing go: working ones never started, and disconnected ones not settled
-    /// (Hangar left those before disconnected agents settled). An agent file that cannot be
-    /// written or removed (a full disk, a file another program holds) is logged, never a reason
-    /// not to start.
+    /// session any more, so they leave (`Agent::leave`) until their sessions come back. With no
+    /// session connected yet, every agent starts settled (see `Workspace::at_work`). Working
+    /// entries that never started and recorded nothing go. An agent file that cannot be written or
+    /// removed (a full disk, a file another program holds) is logged, never a reason not to start.
     pub fn load(store: &Store) -> std::io::Result<(Account, Option<hangar_core::SetAside>)> {
         let now = SystemTime::now();
         let unreadable = |path: &std::path::Path| {
@@ -569,12 +568,7 @@ impl Hub {
             crate::log::line(&format!("could not read agent file {name}, so that agent is left out"));
         };
         let Some(mut account) = store.load_noting(unreadable).unwrap_or(None) else { return store.load_or_new(now) };
-        let empty = |a: &Agent| {
-            let nothing = a.events.iter().all(|e| {
-                matches!(e.kind, EventKind::Started | EventKind::Finished { finish: Finish::Disconnected, .. })
-            });
-            nothing && (a.phase == Phase::Ended && !a.settled || a.live() && !a.started)
-        };
+        let empty = |a: &Agent| a.live() && !a.started && a.idle();
         for workspace in &mut account.workspaces {
             let (gone, left): (Vec<Agent>, Vec<Agent>) =
                 std::mem::take(&mut workspace.agents).into_iter().partition(empty);
@@ -3002,6 +2996,11 @@ impl Handler for Hub {
                     reply.push(format!("Your task is now {title}."));
                     entry.title = title;
                     entry.goal = call.goal.unwrap_or_else(|| entry.goal.clone());
+                    // A session that only connected starts now, so it is at work (see
+                    // `Workspace::at_work`) and its time worked counts from here.
+                    if !entry.started && entry.idle() {
+                        entry.events = vec![Event { at: now, kind: EventKind::Started }].into();
+                    }
                 } else {
                     // The last task finished: the next one is a new entry in the same lane and Studio.
                     let next = AgentId(state.account.next_id());
@@ -3025,10 +3024,9 @@ impl Handler for Hub {
                     agent = next;
                     reply.push(format!("Started {title}."));
                 }
-                // Naming a task lists the entry, even one the user settled.
+                // Naming a task lists the entry.
                 let (w, a) = find(&state.account, workspace, agent).expect("just found or added");
-                let entry = &mut state.account.workspaces[w].agents[a];
-                (entry.started, entry.settled) = (true, false);
+                state.account.workspaces[w].agents[a].started = true;
             }
             if let Some(outcome) = call.outcome {
                 let (w, a) = find(&state.account, workspace, agent).expect("just found or added");
@@ -6167,7 +6165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_lists_once_it_starts_a_task_and_settles_when_it_leaves() {
+    fn a_session_lists_once_it_starts_a_task_and_settles_when_it_moves_on_or_leaves() {
         let (_dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
         let game = folder(&hub, 0);
@@ -6175,15 +6173,18 @@ mod tests {
         let untitled = format!("Codex in {}", game.file_name().unwrap().to_string_lossy());
         let first = AgentId(session.0);
         assert_eq!(current(&hub, session), (first, untitled, Phase::Running), "recorded at once, by client and folder");
+        // Whether it lists, and whether it is at work there or settled.
         let entry = |id: AgentId| {
+            hub.snapshot(&mut hangar_core::Sent::default()); // sets which agents are connected
             let state = hub.lock();
-            let a = state.account.workspaces[0].agents.iter().find(|a| a.id == id).unwrap();
-            (a.started, a.settled)
+            let game = &state.account.workspaces[0];
+            let index = game.agents.iter().position(|a| a.id == id).unwrap();
+            (game.agents[index].started, game.at_work(SystemTime::now())[index])
         };
-        assert_eq!(entry(first), (false, false), "not listed until it starts a task");
+        assert!(!entry(first).0, "not listed until it starts a task");
         let listed = hub.task(session, task(None, None)).unwrap();
         assert!(listed.starts_with("You have no task yet"), "{listed}");
-        assert_eq!(entry(first), (false, false), "asking lists nothing");
+        assert!(!entry(first).0, "asking lists nothing");
 
         // Work is recorded without a task: a cloud call the game's rule denies.
         hub.command(Command::SetRule { workspace, env: Env::Live, action: Action::ReadData, rule: Rule::Deny });
@@ -6196,7 +6197,7 @@ mod tests {
         let long = "a".repeat(MAX_TITLE + 1);
         assert_eq!(hub.task(session, task(Some(&long), None)).unwrap_err().status, 400, "titles have a length cap");
         assert_eq!(current(&hub, session), (first, "Fix the shop door".into(), Phase::Running));
-        assert_eq!(entry(first), (true, false));
+        assert_eq!(entry(first), (true, true));
         let listed = hub.task(session, task(None, None)).unwrap();
         assert!(listed.starts_with("Your task: Fix the shop door.\nOther tasks running in this game:"), "{listed}");
         assert!(listed.contains("\n- Shop purchase fix (Codex)"), "{listed}");
@@ -6210,17 +6211,19 @@ mod tests {
         );
         let again = hub.task(session, task(None, Some(TaskOutcome::Failed))).unwrap_err();
         assert!(again.message.contains("No task is running"), "{}", again.message);
+        assert_eq!(entry(first), (true, true), "done, it lists until the session moves on");
 
         // The next title starts a new entry; the session keeps its tools.
         assert_eq!(hub.task(session, task(Some("Add a shop"), None)).unwrap(), "Started Add a shop.");
         let (second, _, phase) = current(&hub, session);
         assert!(second != first && phase == Phase::Running);
+        assert_eq!((entry(first), entry(second)), ((true, false), (true, true)), "the finished one settles");
         let tree: StudioCall = serde_json::from_value(json!({"tool": "tree"})).unwrap();
         assert_eq!(hub.studio(session, tree).unwrap_err().status, 400, "no lane yet, but not refused");
 
         // The process exits: the unfinished task ends, the finished one stays done, both settle.
         hub.end(session, EndSession).unwrap();
-        assert_eq!((entry(first), entry(second)), ((true, true), (true, true)));
+        assert_eq!((entry(first), entry(second)), ((true, false), (true, false)));
         let saved = hub.store.load().unwrap().unwrap();
         let phase = |id: AgentId| saved.workspaces[0].agents.iter().find(|a| a.id == id).map(|a| a.phase);
         assert_eq!((phase(first), phase(second)), (Some(Phase::Done), Some(Phase::Ended)));
@@ -6612,23 +6615,8 @@ mod tests {
         let (account, _) = Hub::load(&store).unwrap();
         let agents = &account.workspaces[0].agents;
         assert!(agents.iter().all(|a| a.id.0 != idle.0), "an entry that never started goes");
-        // One a host before this left disconnected with nothing recorded goes on the next start.
-        let mut ghost = Agent::start(
-            AgentId(900),
-            "Codex".into(),
-            "Codex in MyGame".into(),
-            game.clone(),
-            vec![],
-            SystemTime::now(),
-        );
-        ghost.started = true;
-        ghost.finish(Finish::Disconnected, None, SystemTime::now());
-        store.save_agent(account.workspaces[0].id, &ghost).unwrap();
-        let (account, _) = Hub::load(&store).unwrap();
-        assert!(account.workspaces[0].agents.iter().all(|a| a.id.0 != 900), "a ghost from before goes");
-        let agents = &account.workspaces[0].agents;
         let left = agents.iter().find(|a| a.id.0 == old.0).unwrap();
-        assert!(left.phase == Phase::Ended && left.settled, "the one that left settles");
+        assert_eq!(left.phase, Phase::Ended, "the one left working ends");
         let restarted = Hub::new(store, account, Settings::default(), dir.path().join("engine"), |_| {});
         assert_eq!(restarted.places(old, ListPlaces).unwrap_err().status, ControlError::UNKNOWN_SESSION);
 
@@ -6653,7 +6641,7 @@ mod tests {
         restarted.engine.stop(&own);
         let state = restarted.lock();
         let back = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == old.0).unwrap();
-        assert!(back.phase == Phase::Running && !back.settled && back.title == "Fix the door");
+        assert!(back.phase == Phase::Running && back.title == "Fix the door");
         assert!(matches!(back.events.last().unwrap().kind, EventKind::Reconnected));
         drop(state);
 

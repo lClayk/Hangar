@@ -1686,22 +1686,13 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
     match section {
         Section::Appearance => {
             // The sidebar's settings come first; the themes follow, a long run of tiles.
-            page = page.child(h2("Sidebar").mt_0()).child(card([
-                row!(
-                    choice,
-                    "switcher",
-                    switcher,
-                    "Switch between",
-                    Some("Games shows one game at a time. Workspaces shows a group of games together."),
-                ),
-                row!(
-                    toggle,
-                    "hide-finished",
-                    hide_finished,
-                    "Hide finished agents",
-                    Some("Done and ended agents leave the sidebar. They stay in Overview and Activity."),
-                ),
-            ]));
+            page = page.child(h2("Sidebar").mt_0()).child(card([row!(
+                choice,
+                "switcher",
+                switcher,
+                "Switch between",
+                Some("Games shows one game at a time. Workspaces shows a group of games together."),
+            )]));
             page = page.children(appearance::themes(view, cx));
         }
         Section::Agents => {

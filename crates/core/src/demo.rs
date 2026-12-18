@@ -188,7 +188,6 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         ]
         .into(),
         session_allows: vec![],
-        settled: false,
         started: true,
         session: None,
         connected: true,
@@ -229,7 +228,6 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         ]
         .into(),
         session_allows: vec![],
-        settled: false,
         started: true,
         session: None,
         connected: true,
@@ -258,7 +256,6 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         ]
         .into(),
         session_allows: vec![],
-        settled: false,
         started: true,
         session: None,
         connected: false,
@@ -326,7 +323,6 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
         ]
         .into(),
         session_allows: vec![],
-        settled: false,
         started: true,
         session: None,
         connected: true,

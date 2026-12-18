@@ -114,8 +114,6 @@ pub enum MenuAction {
     OpenFolder(usize),
     EndSession(usize),
     RemoveAgent(usize),
-    /// Settles an agent (true) or brings it back.
-    SettleAgent(usize, bool),
     /// Activity shows only this agent's events, or everyone's.
     FilterAgent(Option<AgentId>),
     EditKey(usize),
@@ -276,8 +274,6 @@ impl Hangar {
                     rows.push(item(Lead::Icon("copy"), "Copy goal", MenuAction::CopyGoal(agent)));
                 }
                 rows.extend([item(Lead::Icon("pencil"), "Rename", MenuAction::Rename(agent)), Row::Rule]);
-                let label = if found.settled { "Unsettle" } else { "Settle" };
-                rows.push(item(Lead::Icon("check"), label, MenuAction::SettleAgent(agent, !found.settled)));
                 rows.push(match found.live() || found.connected {
                     true => danger("stop", "End session", MenuAction::EndSession(agent)),
                     false => danger("trash", "Remove", MenuAction::RemoveAgent(agent)),
@@ -511,11 +507,6 @@ impl Hangar {
                     _ => crate::forms::Confirm::RemoveAgent(id),
                 };
                 self.confirm(confirm, window, cx);
-            }
-            MenuAction::SettleAgent(agent, settled) => {
-                if let Some(found) = self.workspace().agents.get(agent) {
-                    self.run(Command::SettleAgent { workspace: self.workspace_id(), agent: found.id, settled });
-                }
             }
             MenuAction::FilterAgent(agent) => self.activity.agent = agent,
             MenuAction::EditKey(key) => self.open_key(Some(key), window, cx),

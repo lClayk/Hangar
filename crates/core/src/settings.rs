@@ -277,8 +277,6 @@ pub struct Settings {
     /// The user's saved pictures: Hangar's own copies, file names in the data folder
     /// (`custom_background`), so moving the originals breaks nothing.
     pub pictures: Vec<String>,
-    /// Leave done and ended agents out of the sidebar.
-    pub hide_finished: bool,
     pub switcher: Switcher,
     /// Whether a new agent's Studio opens shown or hidden.
     pub new_studios: NewStudios,
