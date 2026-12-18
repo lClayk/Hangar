@@ -3691,6 +3691,12 @@ impl Handler for Hub {
             let folder = Self::session(&self.lock(), session)?.folder().to_path_buf();
             return self.engine.storyboard(&folder, &call).map_err(ControlError::bad);
         }
+        if call.fills_screen() && !self.lock().settings.fullscreen_recordings {
+            return Err(ControlError::bad(
+                "Full-screen recordings are off in Hangar's Settings (Agents, Studio). Record without fullscreen, or \
+                 ask the user to turn them on.",
+            ));
+        }
         self.lane_of(session)?.run(|target| self.engine.render(target, &call)).map_err(ControlError::bad)
     }
 

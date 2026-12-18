@@ -408,7 +408,11 @@ fn all() -> Vec<(Offered, Value)> {
                     default its start"},
                 "to": {"type": "number", "minimum": 0, "description": "With a saved video: default its end"},
                 "record": {"type": "string", "enum": ["start", "stop"], "description": "A video across calls \
-                    (Windows)"}
+                    (Windows)"},
+                "fullscreen": {"type": "boolean", "description": "With video or record start: Studio's viewport \
+                    grows to the user's screen, at most 1920 wide, while it records, for a sharper video, then \
+                    Studio goes back. Use it only for a video meant to show the user something, or after one at \
+                    the usual size lacked detail. The user allows it in Hangar's Settings"}
             }),
         ),
         Offered::All.tool(

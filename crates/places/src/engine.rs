@@ -2978,7 +2978,8 @@ impl Engine {
     /// `Render::video`), once file changes have synced as far as they can, as for an Edit-mode
     /// still, with `files` saying how far. A hidden Studio is refused, never shown. One behind other
     /// windows is heard in the video and by nobody else. With `Render::record` it records across
-    /// calls, one video a Studio at a time (see `RECORDINGS`).
+    /// calls, one video a Studio at a time (see `RECORDINGS`). With `Render::fullscreen` its window
+    /// grows to fill the screen while it records (see `fullscreen`).
     #[cfg(windows)]
     fn record(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         use hangar_control::Record;
@@ -3049,7 +3050,7 @@ impl Engine {
         }
         drop(turn);
         let gain = if hush.is_some() { crate::studio_sound::Hush::GAIN } else { 1.0 };
-        let studio = crate::video::Source { window, pid, gain };
+        let studio = crate::video::Source { window, pid, gain, fullscreen: call.fills_screen() };
         let control = Arc::new(crate::video::Control::default());
         let (server, target, asked, data_dir) = (self.server.clone(), id.clone(), call.clone(), self.data_dir.clone());
         let recording = {

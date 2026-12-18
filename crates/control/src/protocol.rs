@@ -1551,6 +1551,10 @@ pub struct Render {
     pub video: Option<VideoAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<Record>,
+    /// With a video: Studio's window grows so its viewport fills the user's screen, up to a
+    /// video's widest, while it records, then goes back. Only when the user's settings allow it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fullscreen: bool,
     /// With `instance`, where the camera looks from: degrees around it from its front (90 its
     /// right side) and above it (bridge 23).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1566,6 +1570,11 @@ impl Render {
     /// Whether it records a video rather than rendering images.
     pub fn records(&self) -> bool {
         self.video == Some(VideoAsk::Record(true)) || self.record.is_some()
+    }
+
+    /// Whether it starts a video with Studio's viewport filling the screen (a stop starts none).
+    pub fn fills_screen(&self) -> bool {
+        self.fullscreen && self.records() && self.record != Some(Record::Stop)
     }
 
     /// The saved video it makes a new storyboard of, as the call named it.
