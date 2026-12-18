@@ -1751,8 +1751,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     .chain(cfg!(windows).then(|| {
                         row!(
                             toggle, "fullscreen-recordings", fullscreen_recordings, "Full-screen recordings",
-                            Some("Agents may enlarge Studio's view, up to your screen's size, while they record a \
-                                  video. Studio goes back after."),
+                            Some("Agents may enlarge Studio's view to your screen's size while recording a video, \
+                                  from when they next connect. Studio goes back after."),
                         )
                     })),
                 ))

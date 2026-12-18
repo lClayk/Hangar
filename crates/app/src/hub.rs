@@ -2826,7 +2826,8 @@ impl Handler for Hub {
                 _ => SessionId(state.account.next_id()),
             };
             state.ended.remove(&session);
-            let studio_tools = studio_server(&state.settings);
+            let (studio_tools, fullscreen_recordings) =
+                (studio_server(&state.settings), state.settings.fullscreen_recordings);
             let w = &mut state.account.workspaces[index];
             w.reload_skills();
             let mut registered = Registered {
@@ -2840,6 +2841,7 @@ impl Handler for Hub {
                 no_game: false,
                 folder: named.map(|_| copy.clone()),
                 studio_tools,
+                fullscreen_recordings,
             };
             if !switched {
                 track(Usage::AgentConnected { client: Client::of(&call.client.name) });
@@ -4481,6 +4483,7 @@ impl Hub {
             no_game: true,
             folder: None,
             studio_tools: studio_server(&state.settings),
+            fullscreen_recordings: state.settings.fullscreen_recordings,
         })
     }
 

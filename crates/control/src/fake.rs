@@ -83,6 +83,7 @@ impl Handler for Fake {
                 no_game: true,
                 folder: None,
                 studio_tools: None,
+                fullscreen_recordings: false,
             });
         }
         Ok(Registered {
@@ -96,6 +97,7 @@ impl Handler for Fake {
             no_game: false,
             folder: call.game.map(|_| "C:/MyGame".into()),
             studio_tools: None,
+            fullscreen_recordings: false,
         })
     }
 

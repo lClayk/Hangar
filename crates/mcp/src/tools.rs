@@ -412,7 +412,7 @@ fn all() -> Vec<(Offered, Value)> {
                 "fullscreen": {"type": "boolean", "description": "With video or record start: Studio's viewport \
                     grows to the user's screen, at most 1920 wide, while it records, for a sharper video, then \
                     Studio goes back. Use it only for a video meant to show the user something, or after one at \
-                    the usual size lacked detail. The user allows it in Hangar's Settings"}
+                    the usual size lacked detail"}
             }),
         ),
         Offered::All.tool(
@@ -857,8 +857,8 @@ const OWNED: [&str; 17] = [
 const NAMES_GAME: [&str; 3] = ["task", "places", "lane"];
 
 /// The tools/list entries for `host`. `check` lists the check tool: luau-lsp is there, and so is a
-/// project.
-pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
+/// project. `fullscreen` lists render's fullscreen: the user allows full-screen recordings.
+pub fn specs(host: HostKind, check: bool, fullscreen: bool) -> Vec<Value> {
     let owner = json!({"type": "string", "maxLength": hangar_control::MAX_OWNER, "pattern": "^[A-Za-z0-9_-]+$",
         "description": "Your own short key, such as your name, when subagents share this connection"});
     let game = json!({"type": "string", "description": "Outside every game folder: the game to work in, by its name from places. You, and subagents sharing this connection, then work in its folder"});
@@ -877,6 +877,12 @@ pub fn specs(host: HostKind, check: bool) -> Vec<Value> {
                 && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
             {
                 properties.insert("game".into(), game.clone());
+            }
+            if spec["name"] == "render"
+                && !fullscreen
+                && let Some(properties) = spec["inputSchema"]["properties"].as_object_mut()
+            {
+                properties.remove("fullscreen");
             }
             if spec["name"] == "sync" {
                 spec["inputSchema"]["properties"]["action"]["enum"] = json!(sync_actions(host));
@@ -1695,6 +1701,17 @@ mod tests {
     }
 
     /// The cloud tool's description sends agents to docs cloud, so every action must be there.
+    #[test]
+    fn render_offers_fullscreen_only_when_the_user_allows_it() {
+        let offers = |allowed| {
+            let specs = specs(HostKind::App, false, allowed);
+            let render = specs.iter().find(|spec| spec["name"] == "render").unwrap();
+            render["inputSchema"]["properties"].get("fullscreen").is_some()
+        };
+        assert!(!offers(false));
+        assert!(offers(true));
+    }
+
     #[test]
     fn docs_cloud_explains_every_cloud_action() {
         for action in cloud_actions() {

@@ -184,6 +184,11 @@ pub struct Registered {
     /// tools (Settings > Agents > Studio tools); None for Hangar's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub studio_tools: Option<StudioServer>,
+    /// The user lets agents record full-screen videos (Settings > Agents > Full-screen
+    /// recordings), so `render` lists `fullscreen`. As with the Studio tools, a session gets what
+    /// the setting was when it registered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fullscreen_recordings: bool,
 }
 
 /// A tool of the session's other Studio MCP server (`Registered::studio_tools`) it is about to run,
