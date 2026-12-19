@@ -764,7 +764,7 @@ impl Hangar {
                     let why = format!("No game has experience {universe}, so a new game, {name}, takes it as live");
                     Some(tag("New game").id(eid("rm-new", i)).tip(tip(why)).into_any_element())
                 }
-                (None, _) if goes_live && self.settings.new_places.protected => Some(
+                (None, _) if goes_live && self.settings.new_places.protect_live => Some(
                     tag("Protected")
                         .id(eid("rm-protected", i))
                         .tip(tip("A live place: files never reach its Studio until you turn Protected off in its menu"))
