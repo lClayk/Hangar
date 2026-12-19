@@ -309,10 +309,11 @@ local function keepPlaceName()
 	end
 end
 
--- The name of an unpublished place, which Hangar matches to a place file's name.
+-- The place's name. Hangar matches an unpublished place's to a place file's name, and shows a
+-- published place's.
 local function placeName(): string?
 	if game.PlaceId ~= 0 then
-		return nil
+		return game.Name
 	end
 	local kept = game:GetService("ServerStorage"):GetAttribute(PLACE_ATTRIBUTE)
 	return if type(kept) == "string" then kept else game.Name

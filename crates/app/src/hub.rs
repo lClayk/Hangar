@@ -350,6 +350,47 @@ fn game_of(account: &Account, target: &TargetId) -> Option<WorkspaceId> {
     account.workspaces.iter().find(|w| w.places.iter().any(|p| holds(w, p))).map(|w| w.id)
 }
 
+/// What an agent hears once the Studio it picked by number (`SessionLane::bridge`) stops
+/// answering: it picks again, and never works in another Studio unasked.
+fn picked_gone(bridge: u64) -> String {
+    format!(
+        "Studio {bridge}, which you picked, stopped answering Hangar: it closed, or its plugin reloaded under a new \
+         number. sync status lists the open Studios; pick one again with lane open."
+    )
+}
+
+/// Why `place`'s own Studio has a place built from its files (`Workspace::published` has none),
+/// for its lane's reply. With no place ID it names the open Studios of published places in no
+/// game, from `studios`: the user may have the place open there.
+fn built_note(place: &hangar_core::Place, studios: &[OpenStudio]) -> String {
+    let name = &place.name;
+    let built = "so this Studio has a place built from its files, not a published place: services that need one, \
+                 such as DataStores, fail here";
+    if place.ids.live.or(place.ids.test).is_some() {
+        return format!(
+            "{name}'s game has no universe for its place ID, {built}. The user sets it on the game's page in Hangar."
+        );
+    }
+    let unlinked: Vec<String> = studios
+        .iter()
+        .filter(|s| s.place_id != 0 && s.syncs.as_deref().is_none_or(|target| target.starts_with(STUDIO_KEY)))
+        .map(|s| {
+            let named = if s.name.is_empty() { String::new() } else { format!("{}, ", s.name) };
+            let experience =
+                if s.universe_id == 0 { String::new() } else { format!(" in experience {}", s.universe_id) };
+            format!("{named}place {}{experience} (Studio {})", s.place_id, s.bridge)
+        })
+        .collect();
+    match unlinked.as_slice() {
+        [] => format!("{name} has no place ID, {built}."),
+        _ => format!(
+            "{name} has no place ID, {built}. Open in Studio and in no game: {}. If that is {name}, link its ID to \
+             {name} with places action link, which the user approves.",
+            unlinked.join("; ")
+        ),
+    }
+}
+
 /// The lane a session opened: the place's folder inside its working copy, as an engine target.
 /// Sessions with the same working copy share it.
 #[derive(Clone, PartialEq)]
@@ -2293,8 +2334,8 @@ impl Hub {
     /// The lane the call works in, for its owner (see `Caller`), once the session opened one. A
     /// session in the game folder that opened none gets the place the user has open in Studio, as
     /// `lane open` would give it (see `user_place`); one outside every game, a connected Studio (see
-    /// `studio_of`). A place's own Studio or a picked one that went away is looked for again the
-    /// same way.
+    /// `studio_of`). A place's own Studio that went away is looked for again the same way; a Studio
+    /// picked by its number is the one the agent chose, so its going is an error, never another.
     fn lane_of(&self, session: SessionId) -> Result<SessionLane, ControlError> {
         let owner = caller();
         let (outside, kept) = {
@@ -2312,6 +2353,9 @@ impl Hub {
                 return Ok(lane);
             }
             self.drop_lane(session, &lane);
+            if let Some(bridge) = lane.bridge {
+                return Err(ControlError::bad(picked_gone(bridge)));
+            }
             left = Some(lane.place);
         }
         let first = || {
@@ -3395,7 +3439,7 @@ impl Handler for Hub {
                 (place, hidden, keep_cursor, separate)
             }
         };
-        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync), (instead, open_own)) = {
+        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync), (instead, built, open_own)) = {
             let mut state = self.lock();
             let workspace = self.in_game(&mut state, session)?;
             let s = Self::session(&state, session)?;
@@ -3412,7 +3456,8 @@ impl Handler for Hub {
             // keeps agents out, nor when it asks for a lane of its own. Its bridge connects for the
             // Studio tools on its own (see Host).
             let in_game = lane_key(&copy) == lane_key(&game);
-            let user_has = self.engine.studios().iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
+            let studios = self.engine.studios();
+            let user_has = studios.iter().any(|s| s.syncs.as_deref() == Some(key.as_str()));
             let own = in_game && !w.protects(found) && !separate;
             let instead = (user_has && !own && !separate).then(|| {
                 let why = match in_game {
@@ -3421,6 +3466,7 @@ impl Handler for Hub {
                 };
                 format!("The user has {place} open in Studio, but {why}, so you got a lane of your own.")
             });
+            let built = (own && w.published(found).is_none()).then(|| built_note(found, &studios));
             let folder = match lane_folder(&game, &found.folder, &copy) {
                 Some(folder) => folder,
                 // The place's own Studio syncs the place's own folder, wherever it is.
@@ -3467,7 +3513,15 @@ impl Handler for Hub {
                 agent_state.lane = number;
                 self.save_agent(&state, workspace, agent);
             }
-            (lane, (before, was, workspace, agent, held), hidden, minutes, mode, flags, (instead, own && !user_has))
+            (
+                lane,
+                (before, was, workspace, agent, held),
+                hidden,
+                minutes,
+                mode,
+                flags,
+                (instead, built, own && !user_has),
+            )
         };
         let (before, was, workspace, agent, held) = previous;
         let opened = (|| -> Result<StudioState, String> {
@@ -3551,6 +3605,7 @@ impl Handler for Hub {
             studio,
             syncs,
             instead,
+            built,
             picked,
             preview: None,
             shared,
@@ -4177,6 +4232,7 @@ impl Hub {
             studio: Studio::Closed,
             syncs: false,
             instead: None,
+            built: None,
             picked: lane.bridge.is_some(),
             preview: None,
             shared: 0,
@@ -4320,8 +4376,11 @@ impl Hub {
         if let Some(before) = before.filter(|old| old.target != lane.target) {
             self.close_lanes(vec![before.target]);
         }
-        // A Studio new to its target reaches it with its next poll, within a few seconds.
-        let entered = self.engine.wait_studio(&lane.target);
+        // A Studio new to its target reaches it with its next poll, within a few seconds. The wait
+        // is for the picked Studio itself, not any on its place, so a number gone stale (its plugin
+        // reloaded under a new one) fails here instead of at the next call.
+        let entered = lane.run(|target| self.engine.wait_studio(target));
+        let entered = entered.map_err(|error| lane.bridge.map_or(error, picked_gone));
         let entered = entered.and_then(|()| self.engine.set_agent_keep_cursor(&lane.target, keep_cursor));
         if let Err(error) = entered {
             if let Some(s) = self.lock().sessions.get_mut(&session).filter(|s| s.has_lane(&owner, &lane)) {
@@ -4349,6 +4408,7 @@ impl Hub {
             studio,
             syncs,
             instead,
+            built: None,
             picked,
             preview,
             shared,
@@ -6961,6 +7021,51 @@ mod tests {
         assert!(close(&None).contains("Another agent"));
         assert!(close(&other).contains("stays open"));
         assert!(hub.close_lane(session, &other, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_picked_studio_that_went_away_is_an_error_not_another_studio() {
+        let (_dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let session = register(&hub, &game).unwrap().session;
+        let lane = SessionLane {
+            place: "Lobby".into(),
+            number: 0,
+            folder: game,
+            target: TargetId::place(&format!("{STUDIO_KEY}123456")),
+            bridge: Some(7),
+        };
+        hub.lock().sessions.get_mut(&session).unwrap().lanes.insert(None, lane);
+        let Err(error) = hub.lane_of(session) else { panic!("worked in another Studio") };
+        assert!(error.message.starts_with("Studio 7, which you picked"), "{}", error.message);
+        assert!(hub.lock().sessions[&session].lanes.is_empty());
+    }
+
+    #[test]
+    fn a_place_built_from_its_files_names_the_open_studios_of_no_game() {
+        let (_dir, hub) = hub();
+        let mut state = hub.lock();
+        let place = &mut state.account.workspaces[0].places[0];
+        place.ids = PlaceIds::default();
+        let studio = |bridge, place_id, name: &str, syncs: Option<&str>| OpenStudio {
+            bridge,
+            place_id,
+            universe_id: if place_id == 0 { 0 } else { 654321 },
+            name: name.into(),
+            syncs: syncs.map(Into::into),
+        };
+        let studios = [
+            studio(1, 123456, "Arena", None),
+            studio(2, 234567, "", Some("studio:234567")),
+            studio(3, 345678, "Shop", Some("1_Shop")),
+            studio(4, 0, "Draft.rbxl", None),
+        ];
+        let note = built_note(place, &studios);
+        let open = "Arena, place 123456 in experience 654321 (Studio 1); place 234567 in experience 654321 (Studio 2).";
+        assert!(note.contains(open), "{note}");
+        assert!(!note.contains("Shop") && !note.contains("Draft"), "a game's place and a place file: {note}");
+        place.ids.live = Some(123456);
+        assert!(built_note(place, &studios).contains("no universe for its place ID"));
     }
 
     #[test]

@@ -170,6 +170,7 @@ impl Handler for Fake {
                 studio: Studio::Hidden,
                 syncs: true,
                 instead: None,
+                built: None,
                 picked: false,
                 preview: None,
                 shared: 0,

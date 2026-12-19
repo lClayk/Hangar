@@ -68,7 +68,8 @@ pub enum Context {
 /// A line's MessageType, least severe first; the bridge sends it lowercase, as core names it.
 pub use hangar_core::Level;
 
-/// A bridge's poll: its DataModel, its place (an unpublished place by its file name), what it says
+/// A bridge's poll: its DataModel, its place (an unpublished one named by its file, a published
+/// one by its name, which older bridges leave out), what it says
 /// of itself, the result of the command the previous poll handed it, seconds since something last
 /// happened in its Studio, and how Hangar sync went (see docs/sync.md).
 #[derive(Debug, Default, Deserialize)]
