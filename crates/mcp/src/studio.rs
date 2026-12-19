@@ -202,7 +202,7 @@ fn unscriptable(error: &str) -> String {
     format!(
         "\n{class}.{property} is a property scripts can neither read nor set, so no Studio tool or sync reaches it \
          in an open Studio. Place files hold it: a lane built from the files has the project file's value, and sync \
-         build makes a place with it."
+         build makes a place with it. In an open Studio only the user sets it, in the Properties window."
     )
 }
 

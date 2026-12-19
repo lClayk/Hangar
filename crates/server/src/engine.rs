@@ -1038,13 +1038,15 @@ pub fn two_syncs(tool: SyncTool, syncing: &str) -> String {
 
 /// What a Studio that did not open Hangar's build of the files keeps as its own (see
 /// `Bridge::built`): `properties`, those the files set that scripts can neither read nor set
-/// (`Target::unscriptable`), which no sync reaches. None when the files set none.
+/// (`Target::unscriptable`), which no sync reaches, so the user sets them by hand. None when the
+/// files set none.
 fn kept_note(properties: &[String]) -> Option<String> {
+    let it = if properties.len() == 1 { "it" } else { "them" };
     (!properties.is_empty()).then(|| {
         format!(
-            "The files set {}, which scripts can neither read nor set: a Studio that did not open Hangar's build \
-             of the files keeps its own value, and no sync reaches it. sync build, or a lane built from the files, \
-             has the files' value.",
+            "The project sets {}, which Studio does not let plugins read or change, so sync cannot bring {it} into \
+             this Studio. Set {it} once by hand in Studio's Properties window, or take {it} out of the project file. \
+             Lanes and sync build have the project's value.",
             properties.join(", ")
         )
     })
