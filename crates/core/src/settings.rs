@@ -206,13 +206,15 @@ choice!(
 pub struct NewPlaces {
     pub sync: SyncTool,
     pub two_way: bool,
-    /// A new live place starts Protected, so files never reach its Studio. Off by default.
-    pub protected: bool,
+    /// A new live place starts Protected, so files never reach its Studio. Off by default. Saved as
+    /// `protect_live`: builds from before it started off saved their default, on, as `protected`,
+    /// which kept protecting every place added since, once it went live.
+    pub protect_live: bool,
 }
 
 impl Default for NewPlaces {
     fn default() -> Self {
-        NewPlaces { sync: SyncTool::Hangar, two_way: true, protected: false }
+        NewPlaces { sync: SyncTool::Hangar, two_way: true, protect_live: false }
     }
 }
 
@@ -237,14 +239,14 @@ impl NewPlaces {
         mode: Option<SyncMode>,
     ) -> Command {
         let mode = mode.unwrap_or_else(|| self.mode());
-        let (two_way, protected) = (self.two_way, self.protected);
+        let (two_way, protected) = (self.two_way, self.protect_live);
         Command::AddPlace { workspace, name, ids, folder, project, mode, two_way, protected }
     }
 
     /// The command adding game `name` for the live experience `live`, with `places` (name, live place
     /// ID, folder, chosen project file) synced by the default tool with these switches.
     pub fn add_game(self, name: String, live: u64, places: Vec<(String, u64, PathBuf, Option<String>)>) -> Command {
-        Command::AddGame { name, live, places, mode: self.mode(), two_way: self.two_way, protected: self.protected }
+        Command::AddGame { name, live, places, mode: self.mode(), two_way: self.two_way, protected: self.protect_live }
     }
 }
 
@@ -466,6 +468,16 @@ mod tests {
         assert_eq!(settings.switcher, Switcher::Workspaces, "the default, though listed second");
         let single = Settings::read(br#"{"switcher": "games"}"#).unwrap();
         assert_eq!(single.switcher, Switcher::Games);
+    }
+
+    /// Builds before Protect live places started off saved it on, though the user never chose it.
+    #[test]
+    fn protect_live_places_starts_off_even_where_an_old_build_saved_it_on() {
+        let old = Settings::read(br#"{"new_places": {"sync": "rojo", "protected": true}}"#).unwrap();
+        assert!(!old.new_places.protect_live);
+        assert_eq!(old.new_places.sync, SyncTool::Rojo, "the rest is kept");
+        let chosen = Settings::read(br#"{"new_places": {"protect_live": true}}"#).unwrap();
+        assert!(chosen.new_places.protect_live);
     }
 
     /// Two spellings of one folder would start two hosts on it.

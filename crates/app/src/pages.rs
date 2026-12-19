@@ -1797,7 +1797,7 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                 row!(
                     toggle,
                     "new-protected",
-                    new_places.protected,
+                    new_places.protect_live,
                     "Protect live places",
                     Some("Files never reach a live place's Studio until you turn Protected off in its menu."),
                 ),

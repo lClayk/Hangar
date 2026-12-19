@@ -467,7 +467,7 @@ mod tests {
         let (mut account, now) = account();
         let workspace = account.workspaces[0].id;
         let ids = PlaceIds { live: Some(123456), test: None };
-        let mine = NewPlaces { sync: SyncTool::Argon, two_way: false, protected: false };
+        let mine = NewPlaces { sync: SyncTool::Argon, two_way: false, protect_live: false };
         assert_eq!(
             mine.add(workspace, "Docks".into(), ids, "C:/MyGame/Docks".into(), None, None).apply(&mut account, now),
             Applied::Account
