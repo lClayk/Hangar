@@ -766,7 +766,8 @@ impl Tree {
     }
 
     /// The properties the files set that scripts can neither read nor set (see `value::unscriptable`),
-    /// as `Workspace.RejectCharacterDeletions`, on the instances they share with the place
+    /// with the files' value where the Properties window shows one (`value::shown`), as
+    /// `Workspace.RejectCharacterDeletions (Enabled)`, on the instances they share with the place
     /// (`Node::shared`) down from the services: a Studio that did not open a build of the files
     /// keeps its own value of each, which no sync reaches. An instance the files own whole comes as
     /// a model, which carries them.
@@ -774,8 +775,11 @@ impl Tree {
         fn walk(node: &Node, path: &str, found: &mut Vec<String>) {
             for child in node.children.iter().filter(|child| child.shared()) {
                 let path = if path.is_empty() { child.name.clone() } else { format!("{path}.{}", child.name) };
-                let keys = child.props.keys().filter(|key| value::unscriptable(&child.class, key));
-                found.extend(keys.map(|key| format!("{path}.{key}")));
+                let props = child.props.iter().filter(|(key, _)| value::unscriptable(&child.class, key));
+                found.extend(props.map(|(key, set)| match value::shown(&child.class, key, set) {
+                    Some(shown) => format!("{path}.{key} ({shown})"),
+                    None => format!("{path}.{key}"),
+                }));
                 walk(child, &path, found);
             }
         }

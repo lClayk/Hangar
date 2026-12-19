@@ -60,6 +60,25 @@ pub fn unscriptable(class: &str, property: &str) -> bool {
     descriptor(class, property).is_some_and(|(_, prop)| matches!(prop.scriptability, Scriptability::None))
 }
 
+/// `value` of `class.property` as Studio's Properties window shows it, for the types a user sets
+/// there by hand: an enum item's name, a bool, a number or a string. None for any other type.
+pub(crate) fn shown(class: &str, property: &str, value: &Variant) -> Option<String> {
+    match value {
+        Variant::Enum(item) => {
+            let Some(DataType::Enum(name)) = property_type(class, property) else { return None };
+            let items = &database().enums.get(&name)?.items;
+            items.iter().find(|(_, n)| **n == item.to_u32()).map(|(name, _)| name.to_string())
+        }
+        Variant::Bool(on) => Some(on.to_string()),
+        Variant::Float32(n) => Some(n.to_string()),
+        Variant::Float64(n) => Some(n.to_string()),
+        Variant::Int32(n) => Some(n.to_string()),
+        Variant::Int64(n) => Some(n.to_string()),
+        Variant::String(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// The type of `class.property`, looked up through its superclasses.
 pub(crate) fn property_type(class: &str, property: &str) -> Option<DataType<'static>> {
     descriptor(class, property).map(|(_, prop)| prop.data_type.clone())

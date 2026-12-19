@@ -1503,7 +1503,8 @@ fn a_studio_not_built_from_the_files_hears_it_keeps_what_scripts_cannot_set() {
     server.start(&place).unwrap();
     server.report_bridge(2, Poll { place_id: 123456, place_name: None, ..writer(None, SHARED_BRIDGE) }, None);
     let warning = server.status(&place).unwrap().sync.warning.unwrap_or_default();
-    assert!(warning.starts_with("The files set Workspace.RejectCharacterDeletions, which scripts"), "{warning}");
+    let set = "The project sets Workspace.RejectCharacterDeletions (Enabled), which Studio does not let plugins";
+    assert!(warning.starts_with(set), "{warning}");
     assert!(!warning.contains("Gravity"), "scripts set it, so it syncs");
     assert_eq!(server.kept_once(&place), Some(warning));
     assert_eq!(server.kept_once(&place), None, "once a Studio");
