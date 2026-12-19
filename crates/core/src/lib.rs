@@ -1556,6 +1556,14 @@ impl Agent {
         }
     }
 
+    /// Denies every approval still waiting.
+    pub fn deny_pending(&mut self) {
+        let pending: Vec<usize> = self.pending().collect();
+        for index in pending {
+            self.decide(index, Decision::Deny);
+        }
+    }
+
     /// When the entry goes quiet: `QUIET` after the last thing it recorded (see
     /// `Workspace::at_work`).
     pub fn quiet_at(&self) -> Option<SystemTime> {
@@ -1649,14 +1657,17 @@ impl Agent {
         self.close(phase, EventKind::Finished { finish, summary }, now);
     }
 
-    /// The session went away: an unfinished task ends as disconnected, and the session's Studio and
-    /// allowances end. No longer connected, the entry settles (see `Workspace::at_work`); one that
-    /// did something is started, so its work lists under Earlier.
+    /// The session went away: an unfinished task ends as disconnected, anything still waiting is
+    /// denied (a finished task can ask too), and the session's Studio and allowances end. No
+    /// longer connected, the entry settles (see `Workspace::at_work`); one that did something is
+    /// started, so its work lists under Earlier.
     pub fn leave(&mut self, now: SystemTime) {
         self.started |= !self.idle();
         (self.studio, self.session_allows) = (Studio::Closed, Vec::new());
         if self.live() {
             self.finish(Finish::Disconnected, None, now);
+        } else {
+            self.deny_pending();
         }
     }
 
@@ -1674,10 +1685,7 @@ impl Agent {
     }
 
     fn close(&mut self, phase: Phase, event: EventKind, now: SystemTime) {
-        let pending: Vec<usize> = self.pending().collect();
-        for index in pending {
-            self.decide(index, Decision::Deny);
-        }
+        self.deny_pending();
         self.phase = phase;
         if phase == Phase::Ended {
             self.studio = Studio::Closed;
@@ -1892,6 +1900,12 @@ mod tests {
         let call = EventKind::StudioTool { tool: "inspect".into(), change: None };
         game.agents[1].events.push(Event { at: minutes(100), kind: call });
         assert_eq!(game.at_work(minutes(101)), [false, true, false]);
+
+        // A finished task asks too; when its session leaves, the approval is denied and it settles.
+        let asked = game.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), minutes(101));
+        assert!(matches!(asked, Outcome::Asked(_)) && game.at_work(minutes(102))[0]);
+        game.agents[0].leave(minutes(103));
+        assert!(!game.at_work(minutes(104))[0] && game.agents[0].pending().next().is_none());
     }
 
     fn key(universes: &[u64]) -> Key {

@@ -283,8 +283,8 @@ pub struct Hangar {
     collapsed: Vec<Group>,
     /// The settled agents are unfolded under the sidebar's agents, as Earlier.
     earlier_open: bool,
-    /// Draws the window again when the next agent at work goes quiet (`settle_later`).
-    quiet_timer: Option<Task<()>>,
+    /// Draws the window again when the next agent at work goes quiet, and when (`settle_later`).
+    quiet_timer: Option<(SystemTime, Task<()>)>,
     pub focus: FocusHandle,
     /// Hangar's shortcuts, seen before any focused input (see `on_key`).
     _keys: Subscription,
@@ -647,11 +647,19 @@ impl Hangar {
         cx.notify();
     }
 
-    /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
-    /// `scope` at work (see `Workspace::at_work`). The open one always shows (a settled one under
-    /// Earlier, `sidebar_agents`).
+    /// The agents the sidebar shows, as (game, agent), in its order: those of the games in `scope`
+    /// at work (see `Workspace::at_work`), then the settled ones while Earlier is unfolded, or the
+    /// open one.
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
-        self.sidebar_agents().0
+        let (mut visible, settled) = self.sidebar_agents();
+        visible.extend(settled.into_iter().filter(|&(w, i)| self.earlier_shows(w, i)));
+        visible
+    }
+
+    /// Whether settled agent `i` of game `w` shows under Earlier: it is unfolded, or the agent is
+    /// open, which keeps its place.
+    fn earlier_shows(&self, w: usize, i: usize) -> bool {
+        self.earlier_open || self.is_open(w, self.agent_page(w, i))
     }
 
     /// `visible_agents`, and the settled agents of the games in `scope`, both in Overview's order.
@@ -668,20 +676,25 @@ impl Hangar {
     }
 
     /// Draws the window again when the next agent at work goes quiet, so it settles then: one
-    /// timer for that moment, replaced with each snapshot, never one that ticks.
+    /// timer for that moment, never one that ticks. A timer stays with Windows until it is due even
+    /// once its task is dropped, so a snapshot replaces it only when it must fire sooner; one that
+    /// fires early just looks again.
     fn settle_later(&mut self, cx: &mut Context<Self>) {
         let now = SystemTime::now();
         let next = self.account.workspaces.iter().filter_map(|w| w.next_quiet(now)).min();
-        self.quiet_timer = next.map(|at| {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
-                this.update(cx, |this, cx| {
-                    this.settle_later(cx);
-                    cx.notify();
-                })
-                .ok();
+        let Some(at) = next.filter(|next| self.quiet_timer.as_ref().is_none_or(|(due, _)| next < due)) else {
+            return;
+        };
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
+            this.update(cx, |this, cx| {
+                this.quiet_timer = None;
+                this.settle_later(cx);
+                cx.notify();
             })
+            .ok();
         });
+        self.quiet_timer = Some((at, timer));
     }
 
     /// Whether `page` of game `w` is the one showing.
@@ -1535,7 +1548,7 @@ impl Hangar {
                     .child(format!("Earlier {}", settled.len()))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().faint)),
             );
-            for found in settled.into_iter().filter(|&(w, i)| open || self.is_open(w, self.agent_page(w, i))) {
+            for found in settled.into_iter().filter(|&(w, i)| self.earlier_shows(w, i)) {
                 agents = agents.child(row(self, found, cx));
             }
         }
