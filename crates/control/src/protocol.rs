@@ -1186,6 +1186,10 @@ pub struct Lane {
     /// Why the session got a lane though the user has the place's own Studio open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead: Option<String>,
+    /// Why the place's own Studio (lane 0) has a place built from its files rather than its
+    /// published place, with what would fix it, such as an open Studio's place to link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<String>,
     /// An open Studio picked by number (`LaneCall::Open::studio`), not a place's own or a lane's.
     #[serde(default)]
     pub picked: bool,

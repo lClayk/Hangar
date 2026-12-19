@@ -1282,7 +1282,11 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
                 lane.place
             ),
         };
-        format!("You work in {}'s own Studio, the user's: {files}. The user may watch.", lane.place)
+        match &lane.built {
+            // A place built from its files: Hangar opened it, so it is not the user's place.
+            Some(built) => format!("You work in {}'s own Studio: {files}. The user may watch. {built}", lane.place),
+            None => format!("You work in {}'s own Studio, the user's: {files}. The user may watch.", lane.place),
+        }
     } else {
         let studio = match lane.studio {
             Studio::Shown => "its Studio, which the user sees",
@@ -1652,6 +1656,7 @@ mod tests {
             studio: Studio::Shown,
             syncs: false,
             instead: None,
+            built: None,
             picked: true,
             preview: None,
             shared: 0,
