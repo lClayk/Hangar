@@ -946,12 +946,14 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
     let keys = expiring(view, false, now);
     let needs = waiting.len() + keys.len();
 
-    let games = &view.account.workspaces;
+    let (games, at_work) = (&view.account.workspaces, view.at_work());
     let mut order = by_attention_in(&view.account, &view.scope());
-    order.retain(|&(w, i)| !games[w].agents[i].settled);
+    order.retain(|&(w, i)| at_work[w][i]);
     let (active, done): (Vec<_>, Vec<_>) =
         order.into_iter().partition(|&(w, i)| !finished(games[w].agents[i].status()));
     let count = active.len() + done.len();
+    // Settled agents wait under the sidebar's Earlier; Connect is for a game no agent worked in yet.
+    let worked = view.scope().iter().any(|&w| !games[w].agents.is_empty());
     let mut rows: Vec<AnyElement> = active.iter().map(|&key| agent_row(view, key, now, cx)).collect();
     if active.is_empty() {
         // With nothing going, the finished ones are all there is to show, so no fold.
@@ -985,7 +987,11 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                 .children(expiring_rows(view, &keys, now, cx))
         })
         .child(h2_count("Agents", count).when(!show_list && needs == 0, |d| d.mt_0()))
-        .child(if rows.is_empty() {
+        .child(if !rows.is_empty() {
+            list_card(rows)
+        } else if worked {
+            empty("No agents at work.", None)
+        } else {
             empty(
                 "No agents yet.",
                 Some(
@@ -993,8 +999,6 @@ pub fn overview(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> Any
                         .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings(Section::Agents), cx))),
                 ),
             )
-        } else {
-            list_card(rows)
         });
     // Games mode's glance sits beside or under; its chips stand in for the checklist while it is
     // put away or done.

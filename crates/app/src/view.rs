@@ -19,7 +19,7 @@ use crate::forms::{Field, GameFields, Overlay, SkillEditor};
 use crate::ipc::{Link, Open, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Before, Motion, SyncKey, diff};
-use crate::overview::{self, Filter, by_attention_in, finished};
+use crate::overview::{self, Filter, by_attention_in};
 use crate::sources::SourceCheck;
 use crate::theme;
 use crate::theme::rgb;
@@ -281,8 +281,10 @@ pub struct Hangar {
     last_fold: Option<Group>,
     /// Sidebar groups the user folded away.
     collapsed: Vec<Group>,
-    /// The settled agents are unfolded under the sidebar's agents.
-    settled_open: bool,
+    /// The settled agents are unfolded under the sidebar's agents, as Earlier.
+    earlier_open: bool,
+    /// Draws the window again when the next agent at work goes quiet, and when (`settle_later`).
+    quiet_timer: Option<(SystemTime, Task<()>)>,
     pub focus: FocusHandle,
     /// Hangar's shortcuts, seen before any focused input (see `on_key`).
     _keys: Subscription,
@@ -376,7 +378,7 @@ impl Hangar {
                 this.update(cx, |this, cx| this.on_key(&event.keystroke, window, cx));
             }
         });
-        Hangar {
+        let mut hangar = Hangar {
             account,
             no_game: Workspace {
                 // The global skills, for their page while there is no game.
@@ -396,7 +398,8 @@ impl Hangar {
             _activation: activation,
             _appearance: appearance,
             collapsed: Vec::new(),
-            settled_open: false,
+            earlier_open: false,
+            quiet_timer: None,
             motion: Motion::default(),
             flipped: None,
             startup: crate::startup::enabled(),
@@ -468,7 +471,9 @@ impl Hangar {
             settings,
             focus,
             _keys: keys,
-        }
+        };
+        hangar.settle_later(cx);
+        hangar
     }
 
     /// Hangar's keys. They are seen before the focused input, since inputs keep Enter and the
@@ -642,28 +647,54 @@ impl Hangar {
         cx.notify();
     }
 
-    /// The agents the sidebar lists, as (game, agent), in Overview's order: those of the games in
-    /// `scope` but settled ones, or, with "Hide finished agents" on, those still going. The open
-    /// one always shows (a settled one under Settled, `sidebar_agents`).
+    /// The agents the sidebar shows, as (game, agent), in its order: those of the games in `scope`
+    /// at work (see `Workspace::at_work`), then the settled ones while Earlier is unfolded, or the
+    /// open one.
     pub fn visible_agents(&self) -> Vec<(usize, usize)> {
-        self.sidebar_agents().0
+        let (mut visible, settled) = self.sidebar_agents();
+        visible.extend(settled.into_iter().filter(|&(w, i)| self.earlier_shows(w, i)));
+        visible
+    }
+
+    /// Whether settled agent `i` of game `w` shows under Earlier: it is unfolded, or the agent is
+    /// open, which keeps its place.
+    fn earlier_shows(&self, w: usize, i: usize) -> bool {
+        self.earlier_open || self.is_open(w, self.agent_page(w, i))
     }
 
     /// `visible_agents`, and the settled agents of the games in `scope`, both in Overview's order.
     pub fn sidebar_agents(&self) -> (Agents, Agents) {
-        let hide = self.settings.hide_finished;
-        let games = &self.account.workspaces;
-        // A settled one lists under Settled, even while open.
-        let (settled, rest): (Vec<_>, Vec<_>) =
-            by_attention_in(&self.account, &self.scope()).into_iter().partition(|&(w, i)| games[w].agents[i].settled);
-        let visible = rest
-            .into_iter()
-            .filter(|&(w, i)| {
-                let agent = &games[w].agents[i];
-                !(hide && finished(agent.status())) || self.is_open(w, Page::Agent(agent.id))
+        let at_work = self.at_work();
+        // A settled one lists under Earlier, even while open.
+        by_attention_in(&self.account, &self.scope()).into_iter().partition(|&(w, i)| at_work[w][i])
+    }
+
+    /// Which agents of each game are at work now (see `Workspace::at_work`), by game, then agent.
+    pub fn at_work(&self) -> Vec<Vec<bool>> {
+        let now = SystemTime::now();
+        self.account.workspaces.iter().map(|w| w.at_work(now)).collect()
+    }
+
+    /// Draws the window again when the next agent at work goes quiet, so it settles then: one
+    /// timer for that moment, never one that ticks. A timer stays with Windows until it is due even
+    /// once its task is dropped, so a snapshot replaces it only when it must fire sooner; one that
+    /// fires early just looks again.
+    fn settle_later(&mut self, cx: &mut Context<Self>) {
+        let now = SystemTime::now();
+        let next = self.account.workspaces.iter().filter_map(|w| w.next_quiet(now)).min();
+        let Some(at) = next.filter(|next| self.quiet_timer.as_ref().is_none_or(|(due, _)| next < due)) else {
+            return;
+        };
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(at.duration_since(SystemTime::now()).unwrap_or_default()).await;
+            this.update(cx, |this, cx| {
+                this.quiet_timer = None;
+                this.settle_later(cx);
+                cx.notify();
             })
-            .collect();
-        (visible, settled)
+            .ok();
+        });
+        self.quiet_timer = Some((at, timer));
     }
 
     /// Whether `page` of game `w` is the one showing.
@@ -955,6 +986,7 @@ impl Hangar {
         }
         self.motion.add(diff(&before, &account, &snapshot.studios), animate);
         self.account = account;
+        self.settle_later(cx);
         // A place stays starting or stopping until its sync is on or off.
         let account = &self.account;
         self.sync_pending.retain(|(id, name), starting| {
@@ -1499,10 +1531,10 @@ impl Hangar {
         // Settled agents wait folded at the end, a click away.
         if !settled.is_empty() {
             // Folded, it still lists the agent of it that is open, so that one keeps its place.
-            let open = self.settled_open;
+            let open = self.earlier_open;
             agents = agents.child(
                 row_with_gap(4.)
-                    .id("nav-settled")
+                    .id("nav-earlier")
                     .flex_shrink_0()
                     .h(px(28.))
                     .cursor_pointer()
@@ -1510,13 +1542,13 @@ impl Hangar {
                     .text_color(rgb(c().faint))
                     .hover(|s| s.text_color(rgb(c().text)))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.settled_open = !this.settled_open;
+                        this.earlier_open = !this.earlier_open;
                         cx.notify();
                     }))
-                    .child(format!("Settled {}", settled.len()))
+                    .child(format!("Earlier {}", settled.len()))
                     .child(icon(if open { "chevron-down" } else { "chevron-right" }, 12., c().faint)),
             );
-            for found in settled.into_iter().filter(|&(w, i)| open || self.is_open(w, self.agent_page(w, i))) {
+            for found in settled.into_iter().filter(|&(w, i)| self.earlier_shows(w, i)) {
                 agents = agents.child(row(self, found, cx));
             }
         }
