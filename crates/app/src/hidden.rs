@@ -204,10 +204,19 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             let places = view.account.workspaces.iter().filter(|w| w.id == p.workspace).flat_map(|w| &w.places);
             places.filter(|q| q.name == p.place).any(|q| q.sync.state == SyncState::Off)
         });
+        // Older bridges leave a published place's name out; then it goes by the place it syncs, like
+        // a lane's row.
+        let title = match (&studio.syncs, studio.name.is_empty()) {
+            (Some(syncs), true) => syncs.clone(),
+            (None, true) => "Studio".to_string(),
+            _ => studio.name.clone(),
+        };
+        // What it syncs, unless the title already says it.
         let syncs = match &studio.syncs {
-            Some(syncs) if off => format!("{syncs}, not synced"),
-            Some(syncs) => format!("Syncs {syncs}"),
-            None => "Not synced".to_string(),
+            Some(syncs) if *syncs == title => off.then(|| "Not synced".to_string()),
+            Some(syncs) if off => Some(format!("{syncs}, not synced")),
+            Some(syncs) => Some(format!("Syncs {syncs}")),
+            None => Some("Not synced".to_string()),
         };
         let lane = place.and_then(|p| view.place_ref(p.workspace, &p.place, 0));
         let hidden = place.is_some_and(|p| p.studio == Studio::Hidden);
@@ -227,8 +236,8 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             .h(px(40.))
             .px(px(20.))
             .child(icon(if hidden { "eye-off" } else { "monitor" }, 14., c().muted))
-            .child(div().flex_shrink_0().text_color(rgb(c().text)).child(studio.name.clone()))
-            .child(meta(syncs).flex_1().min_w_0().truncate())
+            .child(div().flex_shrink_0().text_color(rgb(c().text)).child(title))
+            .child(meta(syncs.unwrap_or_default()).flex_1().min_w_0().truncate())
             .children(toggle)
             .children(close)
     }));
