@@ -177,6 +177,8 @@ impl Route {
             return protocol::run(envelope.args, |call| self.handler.import(call));
         }
         let session = envelope.session.ok_or_else(|| ControlError::bad("Pass session"))?;
+        self.handler.calling(session, true);
+        let _ended = Ended(&*self.handler, session);
         if envelope.op == WaitApproval::OP {
             return protocol::run(envelope.args, |call: WaitApproval| self.wait(session, call.approval));
         }
@@ -202,6 +204,16 @@ impl Route {
                 return Ok(reply);
             }
         }
+    }
+}
+
+/// Tells the handler a session's call ended (`Handler::calling`) when dropped, also when the call
+/// failed or panicked.
+struct Ended<'a>(&'a dyn Handler, SessionId);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.calling(self.1, false);
     }
 }
 

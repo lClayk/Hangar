@@ -924,6 +924,7 @@ impl Hangar {
                 self.updates.unclean = Some(what);
                 cx.notify();
             }
+            ToWindow::AgentsWorking { names } => self.agents_working(names, window, cx),
             ToWindow::Show { open } => {
                 // macOS brings a window forward only with its app.
                 #[cfg(target_os = "macos")]

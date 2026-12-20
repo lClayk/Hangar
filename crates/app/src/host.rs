@@ -428,7 +428,15 @@ impl Host {
                     Ok(ToHost::Track { event }) => telemetry::track(event),
                     Ok(ToHost::CheckUpdates) => updater.check_now(),
                     Ok(ToHost::Restart) => post(Msg::Restart("Restart from Settings")),
-                    Ok(ToHost::InstallUpdate) => updater.install_now(),
+                    Ok(ToHost::InstallUpdate { anyway }) => {
+                        let names = if anyway { Vec::new() } else { hub.agents_using(Instant::now()) };
+                        match names.is_empty() {
+                            true => updater.install_now(),
+                            false => {
+                                let _ = replies.send(ipc::line(&ToWindow::AgentsWorking { names }));
+                            }
+                        }
+                    }
                     Ok(ToHost::Closing) => {
                         closing = true;
                         post(Msg::WindowClosed(window));

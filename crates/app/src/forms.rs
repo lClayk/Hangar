@@ -250,6 +250,8 @@ pub enum Confirm {
     RemovePicture(usize),
     /// Close a hidden lane Studio, or with None every hidden one.
     CloseStudio(Option<crate::hidden::LaneRef>),
+    /// Restart into the update while agents use Hangar (`Updates::working`).
+    Update,
 }
 
 pub struct Palette {
@@ -1255,6 +1257,7 @@ impl Hangar {
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
             Confirm::CloseStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Closed, cx),
             Confirm::CloseStudio(None) => self.set_all_hidden(hangar_core::Studio::Closed, cx),
+            Confirm::Update => self.install_update(true, cx),
             _ => {}
         }
     }
@@ -1970,6 +1973,24 @@ impl Hangar {
                     .into(),
                 "Close all",
             ),
+            Confirm::Update => {
+                let mut names = self.updates.working.clone();
+                let count = names.len();
+                names.sort();
+                names.dedup();
+                let listed = match names.split_last() {
+                    Some((last, [])) => last.clone(),
+                    Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                    None => String::new(),
+                };
+                let text = match count {
+                    1 => format!("{listed} is using Hangar right now. Restarting interrupts it for a moment."),
+                    n => format!(
+                        "{n} agents are using Hangar right now: {listed}. Restarting interrupts them for a moment."
+                    ),
+                };
+                ("Restart to update", text, "Restart")
+            }
         }
     }
 

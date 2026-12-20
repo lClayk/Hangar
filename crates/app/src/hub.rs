@@ -91,7 +91,13 @@ pub struct Hub {
     adopting: Mutex<()>,
     /// The window's place commands waiting their turn, by place (see `in_order`).
     queued: Mutex<HashMap<String, VecDeque<PlaceJob>>>,
+    /// Each session's calls (see `Handler::calling`): how many run, and when one last started or
+    /// ended. Its own lock, never held with the state's. See `agents_using`.
+    activity: Mutex<HashMap<SessionId, (usize, Instant)>>,
 }
+
+/// How lately a session called for `Hub::agents_using` to count it as at work.
+const RECENT: Duration = Duration::from_secs(30);
 
 /// A window command for a place, run off the window's thread (see `Hub::in_order`).
 type PlaceJob = Box<dyn FnOnce(&Hub) + Send>;
@@ -592,6 +598,7 @@ impl Hub {
                 me: me.clone(),
                 adopting: Mutex::new(()),
                 queued: Mutex::default(),
+                activity: Mutex::default(),
             }
         })
     }
@@ -1903,6 +1910,24 @@ impl Hub {
         self.engine.shutdown(quit);
     }
 
+    /// The live sessions using Hangar at `now`, by their current entry's title: a call of theirs
+    /// runs, or one started or ended within `RECENT`. Restarting into an update asks first while
+    /// there are any.
+    pub fn agents_using(&self, now: Instant) -> Vec<String> {
+        let busy: Vec<SessionId> = {
+            let activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+            let busy = activity.iter().filter(|(_, (running, at))| *running > 0 || now.duration_since(*at) < RECENT);
+            busy.map(|(session, _)| *session).collect()
+        };
+        let state = self.lock();
+        let title = |s: &Session| {
+            let entry = s.game().zip(s.agent()).and_then(|(game, agent)| find(&state.account, game, agent));
+            entry.map(|(w, a)| state.account.workspaces[w].agents[a].title.clone())
+        };
+        let sessions = busy.iter().filter_map(|id| state.sessions.get(id));
+        sessions.map(|s| title(s).unwrap_or_else(|| untitled(&s.client, &s.cwd))).collect()
+    }
+
     // ------------------------------------------------------------- the engine
 
     fn on_engine(&self, event: EngineEvent) {
@@ -2802,6 +2827,16 @@ impl Hub {
 }
 
 impl Handler for Hub {
+    fn calling(&self, session: SessionId, started: bool) {
+        let now = Instant::now();
+        let mut activity = self.activity.lock().unwrap_or_else(PoisonError::into_inner);
+        let (running, at) = activity.entry(session).or_insert((0, now));
+        *running = if started { *running + 1 } else { running.saturating_sub(1) };
+        *at = now;
+        // A session quiet for longer than `RECENT` no longer counts; forget it.
+        activity.retain(|_, (running, at)| *running > 0 || now.duration_since(*at) < RECENT);
+    }
+
     fn register(&self, call: Register) -> Result<Registered, ControlError> {
         // A live session outside every game folder registers again when it joined or left a game
         // (see `told`): it keeps its id and lanes, and hears that game. Once a game holds its folder,
@@ -6230,6 +6265,28 @@ mod tests {
 
     fn task(title: Option<&str>, outcome: Option<TaskOutcome>) -> SetTask {
         SetTask { title: title.map(Into::into), goal: None, outcome, summary: outcome.map(|_| "Fixed it".into()) }
+    }
+
+    #[test]
+    fn a_session_works_while_a_call_runs_and_for_30_seconds_after() {
+        let (_dir, hub) = hub();
+        let game = folder(&hub, 0);
+        let (one, two) = (register(&hub, &game).unwrap().session, register(&hub, &game).unwrap().session);
+        hub.task(two, task(Some("Fix the doors"), None)).unwrap();
+        let now = Instant::now();
+        assert!(hub.agents_using(now).is_empty(), "registering is no call");
+
+        hub.calling(one, true);
+        hub.calling(two, true);
+        hub.calling(two, false);
+        let mut working = hub.agents_using(Instant::now());
+        working.sort();
+        let untitled = format!("Codex in {}", game.file_name().unwrap().to_string_lossy());
+        assert_eq!(working, [untitled.clone(), "Fix the doors".into()], "by their entry's title");
+        let later = Instant::now() + RECENT + Duration::from_secs(1);
+        assert_eq!(hub.agents_using(later), [untitled], "a call still running counts however long it takes");
+        hub.calling(one, false);
+        assert!(hub.agents_using(Instant::now() + RECENT + Duration::from_secs(1)).is_empty());
     }
 
     #[test]
