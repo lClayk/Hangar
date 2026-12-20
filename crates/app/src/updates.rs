@@ -77,9 +77,8 @@ pub struct Offer {
     /// Its notes, GitHub Markdown (see `notes`).
     pub notes: String,
     pub beta: bool,
-    /// The version before it, and the link comparing the two on GitHub, built from the tags.
-    pub since: String,
-    pub compare: String,
+    /// Its release page on GitHub, built from the tag.
+    pub page: String,
 }
 
 /// What the updater is doing.
@@ -186,7 +185,7 @@ impl Updater {
         match found {
             Ok(releases) => {
                 let newer = newer(releases, env!("CARGO_PKG_VERSION"), beta);
-                state.offers = offers(&newer, env!("CARGO_PKG_VERSION"));
+                state.offers = offers(&newer);
                 *newest = newer.into_iter().next();
                 state.problem = None;
             }
@@ -251,25 +250,15 @@ fn newer(releases: Vec<Release>, installed: &str, beta: bool) -> Vec<Release> {
 
 /// What the window shows of each newer release. Links are built here from validated tags, never
 /// taken from release metadata.
-fn offers(newer: &[Release], installed: &str) -> Vec<Offer> {
-    newer
-        .iter()
-        .enumerate()
-        .map(|(index, release)| {
-            let version = release.tag_name.trim_start_matches('v').to_string();
-            let before = newer.get(index + 1).map(|r| r.tag_name.clone());
-            let since = before.as_deref().map_or(installed, |tag| tag.trim_start_matches('v')).to_string();
-            let from = before.unwrap_or_else(|| format!("v{installed}"));
-            Offer {
-                compare: format!("{REPO_URL}/compare/{from}...{}", release.tag_name),
-                since,
-                version,
-                published: release.published_at.as_deref().and_then(hangar_core::parse_time),
-                notes: release.body.clone().unwrap_or_default(),
-                beta: release.prerelease,
-            }
-        })
-        .collect()
+fn offers(newer: &[Release]) -> Vec<Offer> {
+    let offer = |release: &Release| Offer {
+        page: format!("{REPO_URL}/releases/tag/{}", release.tag_name),
+        version: release.tag_name.trim_start_matches('v').to_string(),
+        published: release.published_at.as_deref().and_then(hangar_core::parse_time),
+        notes: release.body.clone().unwrap_or_default(),
+        beta: release.prerelease,
+    };
+    newer.iter().map(offer).collect()
 }
 
 /// The feed's releases, or GitHub's. A repository GitHub will not show (private, or none yet)
@@ -639,17 +628,6 @@ mod tests {
         assert_eq!(tags(&newer(all(), "0.1.0", true)), ["v0.3.0", "v0.2.0"]);
         assert_eq!(tags(&newer(all(), "0.3.0", true)), Vec::<&str>::new());
         assert_eq!(tags(&newer(all(), "0.2.0-dev", false)), ["v0.2.0"]);
-    }
-
-    #[test]
-    fn offers_compare_each_release_with_the_one_before() {
-        let newer = newer(vec![release("v0.3.0", false), release("v0.2.0", false)], "0.1.0", false);
-        let offers = offers(&newer, "0.1.0");
-        assert_eq!(offers[0].compare, format!("{REPO_URL}/compare/v0.2.0...v0.3.0"));
-        assert_eq!(
-            (offers[1].since.as_str(), offers[1].compare.as_str()),
-            ("0.1.0", &*format!("{REPO_URL}/compare/v0.1.0...v0.2.0"))
-        );
     }
 
     #[test]

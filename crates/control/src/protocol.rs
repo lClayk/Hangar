@@ -1855,6 +1855,10 @@ macro_rules! calls {
             fn import(&self, _call: ImportFolder) -> Result<SyncReply, ControlError> {
                 Err(unoffered(ImportFolder::OP))
             }
+            /// A call from `session` started (`true`) or ended (`false`). Every call that names a
+            /// session comes through, approval waits included, so the host can tell which
+            /// sessions are at work right now.
+            fn calling(&self, _session: SessionId, _started: bool) {}
             $($(#[$doc])* fn $method(&self, _session: SessionId, _call: $call) -> Result<$reply, ControlError> {
                 Err(unoffered(stringify!($method)))
             })*

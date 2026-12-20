@@ -1,8 +1,9 @@
 //! The window's side of app updates and crash notices: the update button at the bottom of the
-//! sidebar (only while an update is ready), the popover it opens with each newer release's notes
-//! and Restart to update, Settings' Version, Beta updates and Logs rows, and the banner saying the
-//! last run or window ended without a clean exit. The host does the checking and installing
-//! (`updates.rs`) and sends `UpdateState`.
+//! sidebar (only while an update is ready), which restarts into the update when clicked and shows
+//! each newer release's notes in a popover while the pointer is on it, Settings' Version, Beta
+//! updates and Logs rows, and the banner saying the last run or window ended without a clean exit.
+//! The host does the checking and installing (`updates.rs`) and sends `UpdateState`. While agents
+//! use Hangar, restarting asks first (`Hub::agents_using`).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,10 +11,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hangar_core::ago;
 
+use crate::forms::Confirm;
 use crate::ipc::{ToHost, Unclean};
 use crate::theme::rgb;
 use crate::theme::*;
-use crate::tips::Tipped;
 use crate::ui::*;
 use crate::updates::{self, Offer, Phase, UpdateState};
 use crate::view::{Hangar, eid};
@@ -25,47 +26,104 @@ pub struct Updates {
     /// The popover is open; its number, so each opening grows in once.
     pub open: bool,
     seq: usize,
+    /// The pointer is on the update button, and on the popover.
+    over: (bool, bool),
+    /// The popover opening or closing a moment after the pointer came or went (`hover_updates`).
+    hover: Option<Task<()>>,
+    /// The agents using Hangar when the user clicked update, which the confirm names.
+    pub working: Vec<String>,
     /// Shown as a banner until dismissed.
     pub unclean: Option<Unclean>,
 }
 
 const POPOVER_WIDTH: f32 = 400.;
+/// How long the pointer rests on the update button before the popover opens.
+const OPEN: Duration = Duration::from_millis(120);
+/// How long the popover stays once the pointer left the button and the popover, so it can cross
+/// the gap between them.
+const LINGER: Duration = Duration::from_millis(200);
 /// Shown after the version in Settings > About while Hangar is in beta. Empty once it is not.
 const STAGE: &str = "beta";
 
 impl Hangar {
-    pub fn toggle_updates(&mut self, cx: &mut Context<Self>) {
-        self.updates.open = !self.updates.open;
-        self.updates.seq += 1;
-        cx.notify();
+    /// The pointer came onto or left the update button (`popover` false) or the popover: it opens
+    /// after `OPEN` on either, and closes `LINGER` after the pointer left both.
+    fn hover_updates(&mut self, popover: bool, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let updates = &mut self.updates;
+        match popover {
+            false => updates.over.0 = on,
+            true => updates.over.1 = on,
+        }
+        let open = updates.over.0 || updates.over.1;
+        if open == updates.open {
+            updates.hover = None;
+            return;
+        }
+        let delay = if open { OPEN } else { LINGER };
+        updates.hover = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.updates.hover = None;
+                match open {
+                    true => {
+                        this.updates.open = true;
+                        this.updates.seq += 1;
+                        cx.notify();
+                    }
+                    false => this.close_updates(cx),
+                }
+            });
+        }));
     }
 
     pub fn close_updates(&mut self, cx: &mut Context<Self>) {
+        // The popover goes without telling the pointer left it.
+        self.updates.over.1 = false;
+        self.updates.hover = None;
         self.updates.open = false;
         cx.notify();
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
+    /// Restarts into the newest update. Unless `anyway`, the host answers `AgentsWorking` instead
+    /// while agents use Hangar, and `agents_working` asks.
+    pub fn install_update(&mut self, anyway: bool, cx: &mut Context<Self>) {
+        if matches!(self.updates.state.phase, Phase::Installing(_) | Phase::Restarting) {
+            return;
+        }
         self.updates.state.phase = Phase::Installing("Downloading".into());
-        self.link.send(&ToHost::InstallUpdate);
+        self.link.send(&ToHost::InstallUpdate { anyway });
         cx.notify();
+    }
+
+    /// The host did not restart: `names` are using Hangar. Asks first.
+    pub fn agents_working(&mut self, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.updates.state.phase = Phase::Idle;
+        self.updates.working = names;
+        self.close_updates(cx);
+        self.confirm(Confirm::Update, window, cx);
     }
 }
 
-/// The sidebar's update button, an arrow in a circle, while an update is ready.
+/// The sidebar's update button, an arrow in a circle, while an update is ready: the popover shows
+/// while the pointer is on it, and a click restarts into the update.
 pub fn sidebar_button(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
-    let newest = view.updates.state.offers.first()?;
-    let hint = format!("Hangar {} is ready", newest.version);
+    view.updates.state.offers.first()?;
+    // Its own zone tracks the pointer: the button's hover listener eases its fill.
     Some(
-        ghost_icon("update-button", "update", 28., 16., c().title)
-            .when(view.updates.open, |d| d.bg(rgba(c().lift_press)))
-            .tip(tip(hint))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_updates(cx)))
+        div()
+            .id("update-zone")
+            .flex_shrink_0()
+            .on_hover(cx.listener(|this, on: &bool, window, cx| this.hover_updates(false, *on, window, cx)))
+            .child(
+                ghost_icon("update-button", "update", 28., 16., c().title)
+                    .when(view.updates.open, |d| d.bg(rgba(c().lift_press)))
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx))),
+            )
             .into_any_element(),
     )
 }
 
-/// The update popover over a scrim that closes it, rising from the sidebar's button.
+/// The update popover, rising from the sidebar's button.
 pub fn popover(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
     let updates = &view.updates;
     if !updates.open || updates.state.offers.is_empty() {
@@ -83,18 +141,9 @@ pub fn popover(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
         .flex()
         .flex_col()
         .occlude()
-        .child(
-            div()
-                .px(px(16.))
-                .pt(px(14.))
-                .pb(px(10.))
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(c().title))
-                .child("Update ready"),
-        )
+        .on_hover(cx.listener(|this, on: &bool, window, cx| this.hover_updates(true, *on, window, cx)))
+        .child(header(&updates.state.phase))
         .child(div().id("update-notes").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).pb(px(14.)).child(releases))
-        .child(footer(&updates.state.phase, cx))
         .with_animation(eid("updates-in", updates.seq), ease(180), |el, t| el.opacity(t).top(px(8. * (1. - t))));
     // Just above the sidebar's bottom row, where the button is.
     let at = point(px(10.), view.height - px(52.));
@@ -102,20 +151,30 @@ pub fn popover(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElement> {
         div()
             .absolute()
             .inset_0()
-            .child(
-                div()
-                    .id("updates-scrim")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_updates(cx))),
-            )
             .child(anchored().position(at).anchor(Anchor::BottomLeft).snap_to_window_with_margin(px(8.)).child(panel))
             .into_any_element(),
     )
 }
 
-/// One release: "0.3.0 · 3 h ago", its notes, and the link comparing it with the one before.
+/// "Update ready", with what a click does, how far installing got, or why it failed.
+fn header(phase: &Phase) -> Div {
+    let (line, failed) = match phase {
+        Phase::Installing(progress) => (progress.clone(), false),
+        Phase::Restarting => ("Restarting".to_string(), false),
+        Phase::Failed(error) => (format!("{}. Click to try again.", error.trim_end_matches('.')), true),
+        Phase::Idle | Phase::Checking => ("Click to restart into it.".to_string(), false),
+    };
+    column_with_gap(2.)
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(12.))
+        .child(
+            div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(c().title)).child("Update ready"),
+        )
+        .child(div().text_size(TEXT_SM).text_color(rgb(if failed { c().red } else { c().muted })).child(line))
+}
+
+/// One release: "0.3.0 · 3 h ago", its notes, and the link to its release page.
 fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
     let when = offer.published.map(|secs| ago(UNIX_EPOCH + Duration::from_secs(secs), now));
     let mut notes = column_with_gap(6.).mt(px(8.));
@@ -141,7 +200,7 @@ fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
                 .child(flex_cell().child(line)),
         );
     }
-    let url = offer.compare.clone();
+    let url = offer.page.clone();
     column_stack()
         .child(
             row_with_gap(6.)
@@ -163,34 +222,10 @@ fn release(index: usize, offer: &Offer, now: SystemTime) -> Div {
                 .text_size(TEXT_SM)
                 .text_color(rgb(c().faint))
                 .hover(|s| s.text_color(rgb(c().text)))
-                .child(format!("Changes since {}", offer.since))
+                .child("View release")
                 .child(icon("link", 12., c().faint))
                 .on_click(move |_, _, cx| cx.open_url(&url)),
         )
-}
-
-/// Restart to update, with how far installing got or why it failed.
-fn footer(phase: &Phase, cx: &mut Context<Hangar>) -> Div {
-    let (line, failed, busy) = match phase {
-        Phase::Installing(progress) => (Some(progress.clone()), false, true),
-        Phase::Restarting => (Some("Restarting".to_string()), false, true),
-        Phase::Failed(error) => (Some(error.clone()), true, false),
-        Phase::Idle | Phase::Checking => (None, false, false),
-    };
-    let label = if failed { "Retry" } else { "Restart to update" };
-    let action = if busy {
-        button("update-install", label, Tone::Off, None)
-    } else {
-        button("update-install", label, Tone::Primary, None)
-            .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
-    };
-    row_with_gap(12.)
-        .px(px(16.))
-        .py(px(12.))
-        .border_t_1()
-        .border_color(rgb(c().divider))
-        .child(flex_cell().text_size(TEXT_SM).text_color(rgb(if failed { c().red } else { c().muted })).children(line))
-        .child(action)
 }
 
 /// The banner saying the last run or the window ended without a clean exit, with Open log.
@@ -262,7 +297,7 @@ pub fn settings_rows(view: &Hangar, cx: &mut Context<Hangar>) -> [AnyElement; 4]
         div().flex().gap(px(8.)).child(check).when(ready, |d| {
             d.child(
                 button("settings-install", "Restart to update", Tone::Primary, None)
-                    .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx))),
             )
         }),
     );

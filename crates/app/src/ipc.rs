@@ -103,8 +103,11 @@ pub enum ToHost {
     },
     /// Check for an app update now.
     CheckUpdates,
-    /// Install the newest app update and restart.
-    InstallUpdate,
+    /// Install the newest app update and restart; unless `anyway`, only while no agent is using
+    /// Hangar (`Hub::agents_using`), else the host answers `AgentsWorking`.
+    InstallUpdate {
+        anyway: bool,
+    },
     /// Quit cleanly and start again (Settings > About).
     Restart,
     /// A usage event for telemetry; the host drops it unless the user shares usage data.
@@ -185,6 +188,10 @@ pub enum ToWindow {
     /// The last run or window ended without a clean exit; sent once, to the next window.
     Unclean {
         what: Unclean,
+    },
+    /// An update waits: these agents are using Hangar, so the window asks before it restarts.
+    AgentsWorking {
+        names: Vec<String>,
     },
 }
 
