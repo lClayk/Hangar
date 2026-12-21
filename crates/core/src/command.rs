@@ -176,6 +176,11 @@ pub enum Command {
         lane: u8,
         studio: Studio,
     },
+    /// Asks the Studio whose bridge is `studio` (see `Snapshot::open`) to close as its own close
+    /// button does, whoever opened it. The host's engine only.
+    CloseStudio {
+        studio: u64,
+    },
     /// The settings the host acts on changed; the window has saved them.
     Settings(Settings),
     /// Builds and installs Hangar's Studio bridge plugin. The host only; how it went comes back in
@@ -367,6 +372,7 @@ impl Command {
             | Command::ClearNotice
             | Command::Notice { .. }
             | Command::Studio { .. }
+            | Command::CloseStudio { .. }
             | Command::Settings(_)
             | Command::InstallBridge
             | Command::InstallRojoPlugin { .. } => Applied::Nothing,

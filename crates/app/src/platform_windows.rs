@@ -78,7 +78,8 @@ pub fn quit() {
     unsafe { PostQuitMessage(0) };
 }
 
-/// Let the window process take the foreground, which this process may have just been given.
+/// Let another process take the foreground, which this one has or was just given: the window's, or a
+/// Studio's the host brings to the front.
 pub fn allow_foreground() {
     // SAFETY: plain call.
     unsafe {

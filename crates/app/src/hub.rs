@@ -1162,6 +1162,16 @@ impl Hub {
                 });
                 return;
             }
+            Command::CloseStudio { studio } => {
+                let studio = *studio;
+                self.in_order(format!("studio {studio}"), move |hub| {
+                    hub.retry();
+                    if let Err(error) = hub.engine.ask_studio_to_close(studio) {
+                        hub.action_failed(error);
+                    }
+                });
+                return;
+            }
             Command::ImportPlace { workspace, studio, name, folder } => {
                 let (workspace, studio, name, folder) = (*workspace, *studio, name.clone(), folder.clone());
                 self.in_order(place_key(workspace, &name), move |hub| {
@@ -1983,6 +1993,7 @@ impl Hub {
                 crate::editor::open(editor, &file, 1);
             }
             EngineEvent::Studio { .. } => {}
+            EngineEvent::Studios => (self.changed)(),
             // Studio edits two-way sync wrote show in the lane's agents' activity; a place's stay in
             // its sync log.
             EngineEvent::Log { target, wrote: Some(wrote), .. } if target.lane.is_some() => {
