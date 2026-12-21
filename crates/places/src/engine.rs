@@ -863,9 +863,11 @@ impl Host for AppHost {
         true
     }
 
-    /// A bridge update that waits is tried again as bridges come and go (see `update_bridge`).
+    /// The app lists every open Studio, and a bridge update that waits is tried again as bridges
+    /// come and go (see `update_bridge`).
     fn bridges_changed(&self) {
         if let Some(engine) = self.0.upgrade() {
+            (engine.emit)(Event::Studios);
             engine.try_bridge_update();
         }
     }
@@ -3674,6 +3676,19 @@ mod tests {
         for path in paths {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
         }
+    }
+
+    #[test]
+    fn a_studio_that_syncs_no_place_is_told_when_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (told, heard) = std::sync::mpsc::channel();
+        let engine = Engine::new(dir.path().join("data"), move |event| {
+            if matches!(event, Event::Studios) {
+                let _ = told.send(());
+            }
+        });
+        engine.forget_studio(std::process::id(), Exit::Closed);
+        assert!(heard.try_recv().is_ok());
     }
 
     #[test]

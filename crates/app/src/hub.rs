@@ -1993,6 +1993,7 @@ impl Hub {
                 crate::editor::open(editor, &file, 1);
             }
             EngineEvent::Studio { .. } => {}
+            EngineEvent::Studios => (self.changed)(),
             // Studio edits two-way sync wrote show in the lane's agents' activity; a place's stay in
             // its sync log.
             EngineEvent::Log { target, wrote: Some(wrote), .. } if target.lane.is_some() => {

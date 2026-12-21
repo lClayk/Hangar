@@ -54,10 +54,14 @@ impl Hangar {
     }
 
     /// The open Studios that are no lane's: the user's own, as "Lobby" syncs or none does. A lane
-    /// Studio syncs "Lobby lane 2".
+    /// Studio syncs "Lobby lane 2". By name, since the host lists the last heard from first, which
+    /// would move a row under a click on Close.
     pub fn own_studios(&self) -> Vec<&OpenStudio> {
         let lanes: Vec<String> = self.studios.iter().map(|s| format!("{} lane {}", s.place, s.lane)).collect();
-        self.open.iter().filter(|s| !s.syncs.as_ref().is_some_and(|syncs| lanes.contains(syncs))).collect()
+        let own = self.open.iter().filter(|s| !s.syncs.as_ref().is_some_and(|syncs| lanes.contains(syncs)));
+        let mut own: Vec<&OpenStudio> = own.collect();
+        own.sort_by_key(|s| (s.name.as_str(), s.bridge));
+        own
     }
 
     /// Opens the Studio list and asks the host what each lane Studio uses now.

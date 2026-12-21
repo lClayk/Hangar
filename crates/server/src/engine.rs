@@ -319,6 +319,9 @@ pub enum Event {
         place: String,
         connected: bool,
     },
+    /// Which Studios are open changed, whether a target's or not (see `Server::studios`): a host's
+    /// `bridges_changed` sends it (the app's).
+    Studios,
     /// A short message for the user, such as a crashed server or an idle Studio closed.
     Notice(String),
     /// An update of the bridge plugin that waited for every Studio to close went in (what the
