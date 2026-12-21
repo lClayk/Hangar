@@ -1,17 +1,18 @@
 //! Studios: every open Studio, across every game, behind the Studios button in the title bar
 //! (shown while one is open). Lane Studios come first, shown or hidden, with the memory each uses,
-//! read once when the list opens, never polled; then the user's own Studios, which Hangar shows,
-//! hides and closes only when it opened them for a place. Closing always asks first, saying what is
-//! lost or, for a lane, saved first.
+//! read once when the list opens, never polled; then the user's own Studios, which Hangar hides only
+//! when it opened them for a place. Closing one Hangar opened asks first, saying what is lost or, for
+//! a lane, saved first; any other closes as with its own close button, so Studio asks.
 
 use std::collections::HashMap;
 
 use gpui_kit::*;
-use hangar_core::{LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, WorkspaceId};
+use hangar_core::{Command, LaneStudio, OpenStudio, PlaceStudio, Studio, SyncState, WorkspaceId};
 
 use crate::forms::{Confirm, Overlay, sheet_header};
 use crate::ipc::ToHost;
 use crate::overview::link;
+use crate::platform::allow_foreground;
 use crate::theme::rgb;
 use crate::theme::*;
 use crate::tips::Tipped;
@@ -139,7 +140,7 @@ pub fn eye(view: &Hangar, cx: &mut Context<Hangar>) -> Option<Stateful<Div>> {
 
 /// The Studio list: per lane Studio its game, place and lane, the agents in it (each opening its
 /// page) and its memory, with Show or Hide and Close; then the user's own Studios with what each
-/// syncs, and Show or Hide and Close where Hangar opened them; Show all and Close all for the hidden
+/// syncs, Close, and Show or Hide where Hangar opened them; Show all and Close all for the hidden
 /// lanes at the end.
 pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
     let lanes = view.lane_studios();
@@ -221,17 +222,23 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         let lane = place.and_then(|p| view.place_ref(p.workspace, &p.place, 0));
         let hidden = place.is_some_and(|p| p.studio == Studio::Hidden);
         let opened = place.is_some_and(|p| p.opened);
-        // A hidden one always shows again; only one Hangar opened hides or closes.
+        // A hidden one always shows again; only one Hangar opened hides.
         let toggle = lane.filter(|_| hidden || opened).map(|lane| {
             let (label, to) = if hidden { ("Show", Studio::Shown) } else { ("Hide", Studio::Hidden) };
             button_sm(eid("own-show", index), label, Tone::Secondary)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx)))
         });
-        let close = lane.filter(|_| opened).map(|lane| {
-            button_sm(eid("own-close", index), "Close", Tone::Secondary).on_click(
-                cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
-            )
-        });
+        let (bridge, ours) = (studio.bridge, lane.filter(|_| opened));
+        let close = button_sm(eid("own-close", index), "Close", Tone::Secondary).on_click(cx.listener(
+            move |this, _, window, cx| match ours {
+                Some(lane) => this.confirm(Confirm::CloseStudio(Some(lane)), window, cx),
+                None => {
+                    // The host brings that Studio to the front, to ask there about unsaved work.
+                    allow_foreground();
+                    this.run(Command::CloseStudio { studio: bridge });
+                }
+            },
+        ));
         row_with_gap(10.)
             .h(px(40.))
             .px(px(20.))
@@ -239,7 +246,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             .child(div().flex_shrink_0().text_color(rgb(c().text)).child(title))
             .child(meta(syncs.unwrap_or_default()).flex_1().min_w_0().truncate())
             .children(toggle)
-            .children(close)
+            .child(close)
     }));
     let body = match rows.is_empty() {
         true => div().px(px(20.)).py(px(16.)).child(meta("No Studio is open.")),

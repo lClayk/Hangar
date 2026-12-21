@@ -115,14 +115,14 @@ pub struct Snapshot {
 }
 
 /// A Studio in `Snapshot::open`, by its bridge, that syncs a game's place itself (lane 0). The
-/// Studios list hides and closes it only when Hangar opened it, so it is never lost hidden.
+/// Studios list hides it only when Hangar opened it, so it is never lost hidden.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PlaceStudio {
     pub bridge: u64,
     pub workspace: WorkspaceId,
     pub place: String,
     pub studio: Studio,
-    /// Hangar opened it, so it may hide and close it.
+    /// Hangar opened it, so it may hide it, and closes it itself.
     pub opened: bool,
 }
 

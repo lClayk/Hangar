@@ -2355,6 +2355,21 @@ impl Engine {
         )))
     }
 
+    /// Ask the Studio `bridge` runs in, whoever opened it, to close as its own close button does. It
+    /// comes to the front first, so the user sees it ask to save what is unsaved there, and may keep
+    /// it open. Its exit shows through `watch_exit`.
+    pub fn ask_studio_to_close(&self, bridge: u64) -> Result<(), String> {
+        let pid = self.lock().bridges.get(&bridge).and_then(|b| b.pid).filter(|pid| procs::is_studio(*pid));
+        let pid = pid.ok_or("Hangar cannot find that Studio's process, so it stays open. Close it in Studio.")?;
+        studio_process::set_hidden(pid, false);
+        match studio_process::request_close(pid) {
+            true => Ok(()),
+            false => {
+                Err("That Studio has no window to close yet (it may still be loading). Close it in Studio.".into())
+            }
+        }
+    }
+
     /// Before Hangar ends a Studio that syncs in `mode` (see `Ending::Saved`), saves what lives only
     /// there, which no file holds, in `folder` (see `crate::unsaved`), as its Edit-mode `bridge` says
     /// it (bridge 21), or as `silent` tells without one. Its files are read with `mode`'s rules (see
