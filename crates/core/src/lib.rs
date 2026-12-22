@@ -82,6 +82,16 @@ impl Account {
         self.next_id = id.checked_add(1).unwrap_or(1);
         id
     }
+
+    /// Reads every game's skills again; the user's own, which each game lists, once for all.
+    pub fn reload_skills(&mut self) {
+        let own = skills::load(None);
+        for workspace in &mut self.workspaces {
+            workspace.skills = workspace.folder.as_deref().map(skills::load_game).unwrap_or_default();
+            workspace.skills.extend_from_slice(&own);
+        }
+    }
+
     /// Brings what an older account.json held into today's shape: a place's single ID becomes its
     /// live one, or its test one in a game with only a test experience.
     pub fn migrate(&mut self) {

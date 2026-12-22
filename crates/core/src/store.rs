@@ -106,9 +106,7 @@ impl Store {
         let mut account: Account = serde_json::from_slice(without_bom(&bytes))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         account.migrate();
-        for workspace in &mut account.workspaces {
-            workspace.reload_skills();
-        }
+        account.reload_skills();
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
         // user queued before agents named their own work never ran: their files go (one that
         // cannot be removed now is left out the same way, never a reason not to load).

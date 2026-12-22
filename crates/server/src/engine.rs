@@ -3502,7 +3502,10 @@ impl Server {
             let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
             let mut hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
-            if let Some(rests) = self.rests_in(id).filter(|_| !asked) {
+            if !asked {
+                // While a command or a playtest runs there, look again in a while: the command may be
+                // one whose result this very poll brings.
+                let rests = self.rests_in(id).unwrap_or(REST_AFTER);
                 if rests.is_zero() && !urgent {
                     asked = true;
                     resting = self.host.rest(id);

@@ -1,7 +1,7 @@
 use hangar_control::LuauContext;
 
 use super::*;
-use crate::bridge::{Extra, Hydrated, ReportedLine};
+use crate::bridge::{CommandResult, Extra, Hydrated, ReportedLine};
 
 /// Routes polls by place: a place file's name, or a published place's ID. A Studio on a place file
 /// counts as opened by the host, as the app's own Studios are.
@@ -1654,10 +1654,10 @@ fn a_studio_with_nothing_to_do_rests_until_it_hears_something() {
     host.rests.store(true, Ordering::SeqCst);
     let server = Server::new(dir.path().join("data"), Arc::clone(&host));
     let resting = || host.resting.load(Ordering::SeqCst);
-    let hold = |playtest: Option<&str>| {
+    let hold = |playtest: Option<&str>, result: Option<CommandResult>| {
         let playtest = playtest.map(str::to_string);
         let status = Reported { bridge: Some(WAKE_BRIDGE), playtest, ..Reported::default() };
-        let (server, poll) = (Arc::clone(&server), Poll { status, ..poll(0, Some(FILE), Context::Edit) });
+        let (server, poll) = (Arc::clone(&server), Poll { status, result, ..poll(0, Some(FILE), Context::Edit) });
         std::thread::spawn(move || server.poll_bridge(1, poll, None))
     };
     let until = |done: &dyn Fn() -> bool| {
@@ -1667,28 +1667,29 @@ fn a_studio_with_nothing_to_do_rests_until_it_hears_something() {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    hold(None).join().unwrap();
+    hold(None, None).join().unwrap();
     assert_eq!(resting(), 0, "it only just connected");
 
-    let held = hold(None);
+    let held = hold(None, None);
     until(&|| resting() == 1);
     server.link.nudge(1);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(resting(), 1, "nothing new for it");
     let asked = {
         let server = Arc::clone(&server);
-        std::thread::spawn(move || server.link.run(1, "inspect", json!({}), Duration::from_secs(1)))
+        std::thread::spawn(move || server.link.run(1, "inspect", json!({}), Duration::from_secs(5)))
     };
-    assert_eq!(held.join().unwrap()["command"]["action"], "inspect");
+    let told = held.join().unwrap();
+    assert_eq!(told["command"]["action"], "inspect");
     assert_eq!(resting(), 0, "awake before it hears the command");
-    let held = hold(None);
-    std::thread::sleep(REST_AFTER * 3);
-    assert_eq!(resting(), 0, "its command still runs");
-    assert!(asked.join().unwrap().is_err());
+    let result = CommandResult { id: told["command"]["id"].as_u64().unwrap(), ok: true, value: json!({}) };
+    let held = hold(None, Some(result));
+    assert!(asked.join().unwrap().is_ok());
+    until(&|| resting() == 1); // still in the poll that brought the result
     server.wake(1);
     held.join().unwrap();
 
-    let held = hold(Some("play"));
+    let held = hold(Some("play"), None);
     std::thread::sleep(REST_AFTER * 3);
     assert_eq!(resting(), 0, "a playtest runs");
     server.wake(1);
