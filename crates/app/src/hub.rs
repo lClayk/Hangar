@@ -6840,6 +6840,8 @@ mod tests {
             (workspace, place)
         };
         let idle = register(&hub, &game).unwrap().session;
+        // As quitting does: a diff refresh of its own thread may keep the hub past the drop.
+        hub.store.flush();
         drop(hub);
         let store = Store::new(dir.path().join("data"));
         let (account, _) = Hub::load(&store).unwrap();
