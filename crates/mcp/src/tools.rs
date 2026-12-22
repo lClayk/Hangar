@@ -1307,6 +1307,9 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
         (n, false) => format!(" Shared with {n} other session(s); separate true gives you a Studio of your own."),
     };
     text.push_str(&shared);
+    if let Some(saved) = &lane.saved {
+        let _ = write!(text, " {saved}");
+    }
     if lane.held && !lane.picked {
         text.push_str(
             " Your session already worked in this lane, so agents sharing your connection (subagents) share it: give \

@@ -31,7 +31,8 @@ use hangar_core::{
     discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
-    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, StudioPlace, StudioState, TargetId, install, lanes,
+    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, StudioPlace, StudioState, TargetId, Unwritten,
+    install, lanes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -566,6 +567,7 @@ impl Hub {
             engine.on_lane_base(move |target| seeding.upgrade().map_or(Ok(None), |hub| hub.lane_base(target)));
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
+            engine.set_hidden_desktop(settings.hidden_desktop);
             engine.set_open_scripts(settings.open_scripts);
             let saved = me.clone();
             engine.on_saved(move |target, said| {
@@ -1518,6 +1520,7 @@ impl Hub {
         let minutes = idle_minutes(settings.idle_close);
         self.engine.set_keep_cursor(settings.keep_cursor);
         self.engine.set_mute_hidden(!settings.hidden_sound);
+        self.engine.set_hidden_desktop(settings.hidden_desktop);
         self.engine.set_open_scripts(settings.open_scripts);
         let (lanes, places) = {
             let mut state = self.lock();
@@ -1757,7 +1760,7 @@ impl Hub {
                 Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
                 Studio::Closed => {
                     let id = self.place_target(workspace, place);
-                    id.and_then(|id| self.engine.close_studio(&id, false)).map(|said| {
+                    id.and_then(|id| self.engine.close_studio(&id, Unwritten::Copy)).map(|said| {
                         if let Some(said) = said {
                             self.notice(format!("{place}: {said}"));
                         }
@@ -1774,17 +1777,22 @@ impl Hub {
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
-            Studio::Closed => self.engine.close_studio(&target, false).map(|said| {
+            Studio::Closed => self.engine.close_studio(&target, Unwritten::Copy).map(|said| {
                 if let Some(said) = said {
                     self.notice(format!("{place} lane {lane}: {said}"));
                     self.lane_saved(&target, &said);
                 }
             }),
-            Studio::Shown if !open => match Self::bridge_missing() {
+            Studio::Shown if open && !self.engine.unseen(&target) => self.engine.set_hidden(&target, false),
+            // One on Hangar's own desktop opens again to show, once what lives only there is saved.
+            Studio::Shown => match Self::bridge_missing().filter(|_| !open) {
                 Some(missing) => Err(missing.to_string()),
-                None => self.engine.open_studio(&target, false).map(|_| ()),
+                None => self.engine.open_studio(&target, false).map(|(_, said)| {
+                    if let Some(said) = said {
+                        self.notice(format!("{place} lane {lane}: {said}"));
+                    }
+                }),
             },
-            Studio::Shown => self.engine.set_hidden(&target, false),
             Studio::Hidden => self.engine.set_hidden(&target, true),
         };
         match result {
@@ -3570,7 +3578,7 @@ impl Handler for Hub {
             )
         };
         let (before, was, workspace, agent, held) = previous;
-        let opened = (|| -> Result<StudioState, String> {
+        let opened = (|| -> Result<(StudioState, Option<String>), String> {
             // The place's own Studio is the user's: it stays as they left it, shown or hidden, and
             // open. One the user has not open opens shown, as the window's Open in Studio does.
             if lane.target.lane.is_none() {
@@ -3582,7 +3590,7 @@ impl Handler for Hub {
                 self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
                 (self.changed)();
                 let status = self.engine.status(&lane.target).ok_or("The place is gone from Hangar.")?;
-                return Ok(status.studio);
+                return Ok((status.studio, None));
             }
             let (place_name, lane_name) = (lane.target.place.clone(), lane.target.lane.clone().unwrap_or_default());
             self.engine.add_lane(&place_name, &lane_name, &lane.folder, project.as_deref(), mode)?;
@@ -3598,9 +3606,10 @@ impl Handler for Hub {
             let _ = self.engine.set_idle_close(&lane.target, minutes);
             self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
             (self.changed)();
-            Ok(self.engine.open_studio(&lane.target, hidden)?.studio)
+            let (status, said) = self.engine.open_studio(&lane.target, hidden)?;
+            Ok((status.studio, said))
         })();
-        let opened = match opened {
+        let (opened, saved) = match opened {
             Ok(opened) => opened,
             // A Studio still loading was shown for the user (see `Engine::wait_studio`): the lane
             // stays, and opening it again waits for that Studio.
@@ -3633,7 +3642,10 @@ impl Handler for Hub {
         if let Some(before) = before.filter(|old| old.target != lane.target) {
             self.close_lanes(vec![before.target]);
         }
-        self.record(session, EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true, saved: None });
+        self.record(
+            session,
+            EventKind::Lane { place: lane.place.clone(), lane: lane.number, open: true, saved: saved.clone() },
+        );
         let status = self.engine.status(&lane.target);
         let syncs = lane.target.lane.is_some() || status.as_ref().is_some_and(|s| s.sync.state != SyncState::Off);
         // What a lane's files could not load, such as a gitignored folder its working copy lacks.
@@ -3643,7 +3655,6 @@ impl Handler for Hub {
         };
         let shared = self.sharing(session, &lane.target);
         let (place, number, folder, studio) = (lane.place, lane.number, lane.folder, studio(opened));
-        let (picked, saved) = (false, None);
         Ok(Some(Lane {
             place,
             lane: number,
@@ -3652,7 +3663,7 @@ impl Handler for Hub {
             syncs,
             instead,
             built,
-            picked,
+            picked: false,
             preview: None,
             shared,
             held,
@@ -4225,8 +4236,9 @@ impl Hub {
         // A picked window belongs to the user unless this caller opened that exact file
         // preview. A shared Studio stays open until the last caller leaves.
         let closes = last && lane.target.lane.is_some() && self.engine.opened_by_hangar(&lane.target);
+        let edits = if discard { Unwritten::Lose } else { Unwritten::Refuse };
         let saved = match (closes, preview) {
-            (true, _) => match self.engine.close_studio(&lane.target, discard) {
+            (true, _) => match self.engine.close_studio(&lane.target, edits) {
                 Ok(saved) => match (saved, self.engine.kept_journal(&lane.target)) {
                     (Some(saved), Some(kept)) => Some(format!("{saved} {kept}")),
                     (saved, kept) => saved.or(kept),

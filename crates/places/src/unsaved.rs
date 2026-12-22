@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hangar_server::Unsaved;
+use hangar_sync::ImportRoot;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{UstrMap, WeakDom};
 
@@ -24,6 +25,39 @@ const PASTE: &str = "then run for _, r in workspace:GetChildren() do if r.Name =
                      true) end end in the command bar to put it back where it was";
 /// What a Terrain cleared of every cell takes to make again.
 const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.Terrain:Clear() clears it again.";
+
+/// Save `roots`, a whole place as its Studio exported it, in `folder`'s `.hangar/unsaved/<time>/place`:
+/// each container's children as a model named after it, and the services' own properties in
+/// `properties.json`. Answers that folder.
+pub fn save_place(folder: &Path, roots: &[ImportRoot], at: SystemTime) -> Result<PathBuf, String> {
+    let saved = folder.join(".hangar").join("unsaved").join(hangar_sync::stamp(at)).join("place");
+    let failed = |e: std::io::Error| format!("Could not save a copy of its place to {}: {e}", saved.display());
+    std::fs::create_dir_all(&saved).map_err(failed)?;
+    let paths: Vec<String> = roots.iter().map(|root| root.path.join("/")).collect();
+    for (root, name) in roots.iter().zip(file_names(paths.iter().map(String::as_str))) {
+        if !root.children.is_empty() {
+            std::fs::write(saved.join(name), &root.children).map_err(failed)?;
+        }
+    }
+    let properties: serde_json::Map<String, serde_json::Value> = paths
+        .into_iter()
+        .zip(roots)
+        .filter(|(_, root)| !root.properties.is_empty())
+        .map(|(path, root)| (path, root.properties.clone().into()))
+        .collect();
+    let properties = serde_json::to_vec_pretty(&properties).map_err(|e| failed(e.into()))?;
+    std::fs::write(saved.join("properties.json"), properties).map_err(failed)?;
+    ignore(folder);
+    Ok(saved)
+}
+
+/// Keep what Hangar saves in `folder`'s `.hangar` out of the working copy's changes in Git.
+fn ignore(folder: &Path) {
+    let ignore = folder.join(".hangar").join(".gitignore");
+    if !ignore.exists() {
+        let _ = std::fs::write(ignore, "*\n");
+    }
+}
 
 /// Save `unsaved` in `folder`'s `.hangar/unsaved/<time>`. Answers what it saved where, in a
 /// sentence, how to clear Terrain again when it was cleared, and where its Terrain was saved before
@@ -47,11 +81,7 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     for (tile, name) in unsaved.terrain.iter().zip(&tiles) {
         std::fs::write(saved.join(name), tile).map_err(failed)?;
     }
-    // Git leaves the saved models out of the working copy's changes.
-    let ignore = folder.join(".hangar").join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(ignore, "*\n");
-    }
+    ignore(folder);
     // Where its Terrain went, and how it goes back.
     let terrain = match tiles.as_slice() {
         [] => String::new(),
@@ -167,6 +197,28 @@ mod tests {
             "Lighting.a_b.rbxm",
         ];
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn a_copy_of_a_place_holds_each_containers_children_and_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = |path: &[&str], children: &[u8], properties: serde_json::Value| ImportRoot {
+            path: path.iter().map(|name| name.to_string()).collect(),
+            class: path[path.len() - 1].to_string(),
+            children: children.to_vec(),
+            properties: properties.as_object().cloned().unwrap_or_default(),
+        };
+        let roots = [
+            root(&["Lighting"], b"", serde_json::json!({ "ClockTime": 3 })),
+            root(&["StarterPlayer", "StarterPlayerScripts"], b"scripts", serde_json::json!({})),
+        ];
+        let saved = save_place(dir.path(), &roots, SystemTime::UNIX_EPOCH).unwrap();
+        assert!(saved.starts_with(dir.path().join(".hangar").join("unsaved")));
+        assert_eq!(std::fs::read(saved.join("StarterPlayer.StarterPlayerScripts.rbxm")).unwrap(), b"scripts");
+        assert!(!saved.join("Lighting.rbxm").exists(), "it has no children");
+        let properties: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(saved.join("properties.json")).unwrap()).unwrap();
+        assert_eq!(properties, serde_json::json!({ "Lighting": { "ClockTime": 3 } }));
     }
 
     #[test]

@@ -1203,7 +1203,8 @@ pub struct Lane {
     /// sharing the agent's MCP connection (subagents) share it unless each passes its own owner.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
-    /// What closing the lane did, including where it saved changes or why a window stayed open.
+    /// What closing the lane did, including where it saved changes or why a window stayed open, or what
+    /// opening it did to show a Studio on a hidden desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<String>,
     /// Files the lane's project could not load, such as a gitignored folder a fresh working copy lacks.

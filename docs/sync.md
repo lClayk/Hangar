@@ -1067,6 +1067,16 @@ on a timer; a notice and that row say once it went in.
   each lane's sync mode, so a lane a custom command syncs, whose files Hangar cannot read, says it
   cannot tell and closes saving nothing, after a restart too. A hidden
   Studio kept open that no session holds is shown.
+- **Studios on Hangar's own desktop.** With Open hidden Studios on their own desktop on (Settings >
+  Labs, Windows), one opened hidden runs on a desktop called `HangarStudios`, which nothing can
+  show, so it is never left open for the user to look after. Whoever closes it but an agent (the
+  window, idle close, a session ending, a restart's leftovers, quitting) saves the edits above that
+  would keep it open as a copy of the whole place, `place/` beside the models: the containers an
+  Import place exports, each one's children as `<container>.rbxm`, and the services' own properties
+  in `properties.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
+  names the edit and leaves the Studio open, as it can write it to the files. Showing one closes it
+  so and opens it again. One whose bridge does not answer stays open, and the error names its
+  process.
 - **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
   (each edit to a synced instance, two-way sync on or off, each new instance in a synced service,
   each undo step but Hangar's sync steps, each undo and redo; never batching or sending an edit

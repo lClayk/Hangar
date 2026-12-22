@@ -2,6 +2,13 @@
 //! its windows (with those of the playtest Studios it starts). On Windows a hidden Studio is muted
 //! too, unless muting is turned off (studio_sound). Ported from Rojo Manager; macOS hiding is in
 //! studio_process_macos.rs.
+//!
+//! A Studio opened hidden has its windows hidden as they show, but a starting Studio is too busy to
+//! hide them for seconds, so they flash up and take the focus. On Windows it can instead run on a
+//! desktop of Hangar's own (`Opening::Unseen` on `DESKTOP`, Settings > Labs), so it can never do
+//! that or move the cursor, and it keeps drawing as any Studio behind other windows does. Windows
+//! never lets a window change desktops, so such a Studio is `unseen` for as long as it runs, and
+//! showing it takes opening it again (see `Engine::open_studio`).
 
 use std::io;
 
@@ -20,8 +27,8 @@ mod platform {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-        WPARAM,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL, HANDLE,
+        HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
     };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
     use windows::Win32::System::JobObjects::{
@@ -29,13 +36,19 @@ mod platform {
         JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
+    use windows::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, OpenDesktopW,
+    };
     use windows::Win32::System::Threading::{
-        GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-        PROCESS_TERMINATE,
+        CreateProcessW, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_CREATION_FLAGS,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTUPINFOW,
     };
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-    use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::Shell::{
+        ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_IS_PROTOCOL, ASSOCSTR_COMMAND, AssocQueryStringW, SEE_MASK_NOCLOSEPROCESS,
+        SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
@@ -43,7 +56,12 @@ mod platform {
         QS_ALLINPUT, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
         WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
-    use windows::core::{BOOL, HSTRING, w};
+    use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
+
+    /// The desktop Studios opened `Unseen` run on (see the module doc). It lasts while Hangar or a
+    /// Studio on it runs, so a restarted Hangar finds the same one. What a Studio there starts, such as
+    /// a multiplayer playtest's server and clients, runs there too.
+    const DESKTOP: PCWSTR = w!("HangarStudios");
 
     /// The windows `hide` hid, by process, so `show` brings back the same ones.
     static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
@@ -183,7 +201,7 @@ mod platform {
         // SAFETY: plain Win32 calls with structs that outlive them; every handle is closed on failure.
         // No kill-on-close limit: the job ends with its processes, never the other way round.
         unsafe {
-            let Ok(job) = CreateJobObjectW(None, windows::core::PCWSTR::null()) else { return };
+            let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else { return };
             let set = |class, info: *const std::ffi::c_void, size: usize| {
                 SetInformationJobObject(job, class, info, size as u32).is_ok()
             };
@@ -207,7 +225,7 @@ mod platform {
                     let _ = AssignProcessToJobObject(job, process);
                     let _ = CloseHandle(process);
                 }
-                if hidden(*member).is_none() {
+                if hidden(*member).is_none() && !unseen(pid) {
                     hide_while_starting(*member, Instant::now() + super::STARTUP);
                 }
                 // Watched on its own first, as when it reached a restarted Hangar before
@@ -280,7 +298,7 @@ mod platform {
                         continue;
                     }
                     family.members.push(pid);
-                    if family.hidden && hidden(root) != Some(false) {
+                    if family.hidden && hidden(root) != Some(false) && !unseen(root) {
                         hide_while_starting(pid, Instant::now() + super::STARTUP);
                     }
                     drop(families);
@@ -322,18 +340,57 @@ mod platform {
         pid
     }
 
-    /// Every top-level window of a process.
+    /// The callback of the two below: adds each window to the Vec<HWND> whose address `found` is.
+    unsafe extern "system" fn add_window(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the Vec passed to the enumeration, alive for the whole call.
+        unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
+        BOOL(1)
+    }
+
+    /// Every top-level window of a process on the user's desktop.
     fn windows_of(pid: u32) -> Vec<HWND> {
-        unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
-            // SAFETY: `found` is the Vec passed to EnumWindows below, alive for the whole call.
-            unsafe { (*(found.0 as *mut Vec<HWND>)).push(window) };
-            BOOL(1)
-        }
         let mut windows: Vec<HWND> = Vec::new();
         // SAFETY: the callback only pushes to `windows`, which outlives the call.
-        let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut windows as *mut Vec<HWND> as isize)) };
+        let _ = unsafe { EnumWindows(Some(add_window), LPARAM(&mut windows as *mut Vec<HWND> as isize)) };
         windows.retain(|window| owner(*window) == pid);
         windows
+    }
+
+    /// Every top-level window of a process on `DESKTOP`.
+    fn unseen_windows(pid: u32) -> Vec<HWND> {
+        let mut windows: Vec<HWND> = Vec::new();
+        if let Ok(desktop) = desktop(false) {
+            let found = LPARAM(&mut windows as *mut Vec<HWND> as isize);
+            // SAFETY: the callback only pushes to `windows`, which outlives the call.
+            let _ = unsafe { EnumDesktopWindows(Some(desktop), Some(add_window), found) };
+            windows.retain(|window| owner(*window) == pid);
+        }
+        windows
+    }
+
+    /// `DESKTOP`, kept open once it is; with `make`, made when there is none.
+    fn desktop(make: bool) -> windows::core::Result<HDESK> {
+        static OPEN: Mutex<Option<isize>> = Mutex::new(None);
+        let mut open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(raw) = *open {
+            return Ok(HDESK(raw as *mut _));
+        }
+        let none = DESKTOP_CONTROL_FLAGS(0);
+        // SAFETY: plain calls with a static name; the handle stays open as long as Hangar runs.
+        let desktop = unsafe {
+            match make {
+                true => CreateDesktopW(DESKTOP, None, None, none, GENERIC_ALL.0, None),
+                false => OpenDesktopW(DESKTOP, none, false, GENERIC_ALL.0),
+            }
+        }?;
+        *open = Some(desktop.0 as isize);
+        Ok(desktop)
+    }
+
+    /// Whether this Studio runs on `DESKTOP`, where nothing can show it.
+    /// False until it made its first window, a moment after it started.
+    pub fn unseen(pid: u32) -> bool {
+        !unseen_windows(pid).is_empty()
     }
 
     fn visible(window: HWND) -> bool {
@@ -366,7 +423,7 @@ mod platform {
         if let Some(window) = main.get(&pid).map(|window| HWND(*window as *mut _)).filter(|window| is_main(*window)) {
             return Some(window);
         }
-        let found = windows_of(pid).into_iter().find(|window| is_main(*window));
+        let found = windows_of(pid).into_iter().chain(unseen_windows(pid)).find(|window| is_main(*window));
         match found {
             Some(window) => main.insert(pid, window.0 as isize),
             None => main.remove(&pid),
@@ -390,26 +447,74 @@ mod platform {
         windows_of(pid).into_iter().filter(window_like).collect()
     }
 
+    /// What opening a file or link failed with: nothing registered to open it, or its program gone
+    /// (Studio not installed), is `NotFound`.
+    fn not_opened(error: windows::core::Error) -> io::Error {
+        let missing = [ERROR_NO_ASSOCIATION, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].map(|code| code.to_hresult());
+        match missing.contains(&error.code()) {
+            true => io::Error::new(io::ErrorKind::NotFound, error),
+            false => io::Error::other(error),
+        }
+    }
+
+    /// The command line that opens `target`, a file or a link, as Windows has it registered.
+    fn open_command(target: &str) -> windows::core::Result<String> {
+        let extension = std::path::Path::new(target).extension().map(|e| format!(".{}", e.to_string_lossy()));
+        let (kind, flags) = match target.split_once(':') {
+            // A drive letter is no scheme.
+            Some((scheme, _)) if scheme.len() > 1 => (scheme.to_string(), ASSOCF_IS_PROTOCOL),
+            _ => (extension.unwrap_or_default(), ASSOCF_INIT_IGNOREUNKNOWN),
+        };
+        let mut command = [0u16; 2048];
+        let mut length = command.len() as u32;
+        // SAFETY: `command` is a writable buffer of `length` characters, and the strings outlive the call.
+        unsafe {
+            let out = Some(PWSTR(command.as_mut_ptr()));
+            AssocQueryStringW(flags, ASSOCSTR_COMMAND, &HSTRING::from(kind), w!("open"), out, &mut length).ok()?;
+        }
+        let command = String::from_utf16_lossy(&command[..(length as usize).saturating_sub(1)]);
+        Ok(command.replace("%1", target))
+    }
+
+    /// `launch` on `DESKTOP`, which only starting its program by its own command line can name.
+    /// Answers the process it started.
+    pub fn launch_unseen(target: &str) -> io::Result<u32> {
+        let command = open_command(target).map_err(not_opened)?;
+        desktop(true).map_err(io::Error::other)?;
+        let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(DESKTOP.as_ptr().cast_mut()), // only read
+            ..Default::default()
+        };
+        let mut started = PROCESS_INFORMATION::default();
+        // SAFETY: `command` is writable and ends in a zero, as CreateProcessW asks; it and the structs
+        // outlive the call, and both handles it answers are closed here.
+        unsafe {
+            let command = Some(PWSTR(command.as_mut_ptr()));
+            let flags = PROCESS_CREATION_FLAGS(0);
+            CreateProcessW(None, command, None, None, false, flags, None, None, &startup, &mut started)
+                .map_err(not_opened)?;
+            let _ = CloseHandle(started.hThread);
+            let _ = CloseHandle(started.hProcess);
+        }
+        Ok(started.dwProcessId)
+    }
+
     /// Open a file or link, without showing its window when `hidden`; answers the process it started,
-    /// if it started one. Nothing registered to open it (Studio not installed) is `NotFound`.
+    /// if it started one.
     pub fn launch(target: &str, hidden: bool) -> io::Result<Option<u32>> {
         let target = HSTRING::from(target);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("open"),
-            lpFile: windows::core::PCWSTR(target.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
             nShow: if hidden { SW_HIDE.0 } else { SW_SHOW.0 },
             ..Default::default()
         };
         // SAFETY: `info` is fully set up and its strings outlive the call.
-        unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
-            let missing = [ERROR_NO_ASSOCIATION, ERROR_FILE_NOT_FOUND].map(|code| code.to_hresult());
-            match missing.contains(&e.code()) {
-                true => io::Error::new(io::ErrorKind::NotFound, e),
-                false => io::Error::other(e),
-            }
-        })?;
+        unsafe { ShellExecuteExW(&mut info) }.map_err(not_opened)?;
         if info.hProcess.is_invalid() {
             return Ok(None);
         }
@@ -421,7 +526,7 @@ mod platform {
 
     /// Whether Studio's main window is hidden; None while it has none.
     pub fn hidden(pid: u32) -> Option<bool> {
-        main_window(pid).map(|window| !visible(window))
+        main_window(pid).map(|window| !visible(window) || unseen(pid))
     }
 
     /// Hide the process's visible windows. With `remember`, `show` brings the same ones back, and the
@@ -504,6 +609,43 @@ mod platform {
         let Some(window) = main_window(pid) else { return false };
         // SAFETY: a plain call; a window closed meanwhile only makes it fail.
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
+
+    /// Runs `check` while this process has a window called `title` on `DESKTOP`, as a Studio opened
+    /// `Unseen` has. Its thread handles messages meanwhile, as reading a title in one's own process asks.
+    #[cfg(test)]
+    pub(super) fn with_unseen_window(title: &str, check: impl FnOnce() + Send) {
+        use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        let (made, is_made) = std::sync::mpsc::channel();
+        let (checked, is_checked) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (style, title) = (WS_OVERLAPPEDWINDOW | WS_VISIBLE, HSTRING::from(title));
+                // SAFETY: a new thread, so it has no windows to keep it from changing desktops; the
+                // window is destroyed by the thread that made it.
+                unsafe {
+                    SetThreadDesktop(desktop(true).unwrap()).unwrap();
+                    let (extended, class) = (WINDOW_EX_STYLE(0), w!("Static"));
+                    let window =
+                        CreateWindowExW(extended, class, &title, style, 0, 0, 200, 100, None, None, None, None);
+                    made.send(()).unwrap();
+                    let mut message = MSG::default();
+                    while is_checked.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&message);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    DestroyWindow(window.unwrap()).unwrap();
+                }
+            });
+            is_made.recv().unwrap();
+            check();
+            drop(checked);
+        });
     }
 
     pub fn started(pid: u32) -> Option<SystemTime> {
@@ -804,10 +946,27 @@ fn is_recovery(name: &str, file: &str) -> bool {
     number.is_some_and(|number| number.parse::<u32>().is_ok())
 }
 
-/// Open `target`, a place file or a roblox-studio: link, in Studio. With `hidden`, Studio shows no
-/// window (and is muted, on Windows), and its splash and startup dialogs are hidden too. The
-/// answer is the process it started, when it is known.
-pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
+/// How a Studio opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    Shown,
+    /// With no window (and muted, on Windows); its splash and startup dialogs are hidden too.
+    Hidden,
+    /// Hidden where nothing can show it, so `unseen`, and muted (see the module doc). Off Windows,
+    /// as `Hidden`.
+    Unseen,
+}
+
+/// Open `target`, a place file or a roblox-studio: link, in Studio. The answer is the process it
+/// started, when it is known.
+pub fn open(target: &str, opening: Opening) -> io::Result<Option<u32>> {
+    #[cfg(windows)]
+    if opening == Opening::Unseen {
+        let pid = platform::launch_unseen(target)?;
+        platform::watch(pid);
+        return Ok(Some(pid));
+    }
+    let hidden = opening != Opening::Shown;
     let pid = platform::launch(target, hidden)?;
     if let Some(pid) = pid {
         follow(pid, hidden);
@@ -816,7 +975,8 @@ pub fn open(target: &str, hidden: bool) -> io::Result<Option<u32>> {
 }
 
 /// A Studio process standing for one `open` started, such as the real Studio its launcher started:
-/// opened `hidden`, its splash and startup dialogs are hidden too (and it is muted, on Windows).
+/// opened `hidden`, its splash and startup dialogs are hidden too (and it is muted, on Windows). One
+/// its launcher started `unseen` is so as well, and has none to hide.
 pub fn follow(pid: u32, hidden: bool) {
     #[cfg(windows)]
     if hidden {
@@ -864,9 +1024,25 @@ pub use platform::{foreground, hidden, request_close, root, watch};
 
 /// Hide or show this Studio's windows, with the playtest Studios it started, and mute or unmute
 /// them where that is supported. Showing also brings back a dialog that waits for an answer, or
-/// the windows of a Studio stuck starting.
+/// the windows of a Studio stuck starting. An `unseen` one stays as it is.
 pub fn set_hidden(pid: u32, hide: bool) {
-    if hide { platform::hide_family(pid) } else { platform::show(pid) }
+    match hide {
+        _ if unseen(pid) => {}
+        true => platform::hide_family(pid),
+        false => platform::show(pid),
+    }
+}
+
+/// Whether this Studio runs where nothing can show it, on Hangar's own desktop, as one opened
+/// `Opening::Unseen` does on Windows. It counts as `hidden`.
+pub fn unseen(pid: u32) -> bool {
+    #[cfg(windows)]
+    return platform::unseen(pid);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// Memory in bytes this Studio uses, with its playtest Studios; None where it cannot be read (off
@@ -884,6 +1060,19 @@ pub fn memory(pid: u32) -> Option<u64> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_studio_opened_unseen_is_found_but_never_shown() {
+        let pid = std::process::id();
+        platform::with_unseen_window("Lobby - Roblox Studio", || {
+            assert_eq!(hidden(pid), Some(true), "its window shows, but where nobody sees it");
+            assert!(unseen(pid));
+            assert_eq!(window_place(pid).as_deref(), Some("Lobby"));
+            set_hidden(pid, false);
+            assert_eq!(hidden(pid), Some(true), "nothing can show it");
+        });
+        assert!(!unseen(pid));
+    }
 
     #[test]
     fn a_refusal_is_read_from_the_studio_log_of_its_process() {

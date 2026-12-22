@@ -1343,9 +1343,7 @@ impl Hangar {
             );
         }
         all.extend(
-            Section::ALL
-                .into_iter()
-                .map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))),
+            Section::all().map(|s| hit(s.label().into(), "Settings", s.icon(), Target::Page(Page::Settings(s)))),
         );
         let query = query.to_lowercase();
         all.retain(|h| h.label.to_lowercase().contains(&query));

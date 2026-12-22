@@ -66,13 +66,15 @@ pub enum Section {
     Privacy,
     /// Rokit's global tools: Rojo, Lune, Wally and the like.
     Tools,
-    /// Agent guidance, rewritable: last before About, as few need it.
+    /// Agent guidance, rewritable: near the end, as few need it.
     Advanced,
+    /// Beta features, each off until the user turns it on.
+    Labs,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    const ALL: [Section; 9] = [
         Section::Appearance,
         Section::Agents,
         Section::Places,
@@ -80,8 +82,14 @@ impl Section {
         Section::Privacy,
         Section::Tools,
         Section::Advanced,
+        Section::Labs,
         Section::About,
     ];
+
+    /// The sections this system has: all Labs holds so far is Windows only.
+    pub fn all() -> impl Iterator<Item = Section> {
+        Section::ALL.into_iter().filter(|section| cfg!(windows) || *section != Section::Labs)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -92,6 +100,7 @@ impl Section {
             Section::Privacy => "Privacy",
             Section::Tools => "Tools",
             Section::Advanced => "Advanced",
+            Section::Labs => "Labs",
             Section::About => "About",
         }
     }
@@ -105,6 +114,7 @@ impl Section {
             Section::Privacy => "lock",
             Section::Tools => "wrench",
             Section::Advanced => "terminal",
+            Section::Labs => "flask",
             Section::About => "info",
         }
     }
@@ -1457,7 +1467,7 @@ impl Hangar {
                 .child(icon("arrow-left", 16., c().muted))
                 .child("Back to app"),
         );
-        for (index, section) in Section::ALL.into_iter().enumerate() {
+        for (index, section) in Section::all().enumerate() {
             sidebar = sidebar.child(self.nav(
                 format!("nav-section-{index}"),
                 NavLead::Icon(section.icon()),

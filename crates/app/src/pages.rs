@@ -1840,6 +1840,18 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
         }
         Section::Tools => page = page.child(h2("Rokit global tools").mt_0()).child(tools(view, cx)),
         Section::Advanced => page = page.child(crate::guidance_view::section(view, cx)),
+        Section::Labs => {
+            page = page.child(h2("Beta features").mt_0()).child(card([row!(
+                toggle,
+                "hidden-desktop",
+                hidden_desktop,
+                "Open hidden Studios on their own desktop",
+                Some(
+                    "They never flash up, take your focus or move your cursor. Showing one closes it and opens it \
+                     again, which ends its playtest. Studios already open stay as they are.",
+                ),
+            )]));
+        }
         Section::About => {
             let data = hangar_core::data_dir().map_or("Unknown".to_string(), |dir| dir.display().to_string());
             let [version, auto, beta, logs] = crate::update_view::settings_rows(view, cx);
