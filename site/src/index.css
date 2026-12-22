@@ -58,18 +58,6 @@
   }
 }
 
-/* Everything that moves inside a story transitions transform and opacity only. */
-.mv {
-  transition:
-    opacity 560ms var(--ease-arrive),
-    transform 560ms var(--ease-arrive);
-}
-.mv-quick {
-  transition:
-    opacity 160ms var(--ease-quick),
-    transform 160ms var(--ease-quick);
-}
-
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
