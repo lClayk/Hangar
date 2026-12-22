@@ -95,9 +95,6 @@ const PATCHES_KEPT: usize = 256;
 const PATCH_BYTES: usize = 64 * 1024 * 1024;
 /// How long the sync barrier waits for every Studio to apply the latest change.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a file just written has to reach the watcher before the barrier flushes it. The OS
-/// reports a write within milliseconds; this covers a write that finished right before the call.
-const SETTLE: Duration = Duration::from_millis(30);
 /// The first bridge version that applies Hangar sync.
 pub const SYNC_BRIDGE: u32 = 4;
 /// The first bridge version that sends Studio's edits back (two-way sync).
@@ -551,12 +548,11 @@ pub trait Host: Send + Sync + 'static {
 }
 
 impl WatchedTree {
-    /// Let a file written right before now reach the tree: the OS reports it within SETTLE, and
-    /// the watcher's flush returns once the tree took what it held. Never with the server's lock.
+    /// Let a file written right before now reach the tree (see `Watcher::settle`). Never with the
+    /// server's lock.
     fn settle(&self) {
-        std::thread::sleep(SETTLE);
         if let Some(watcher) = self.watcher.get() {
-            watcher.flush();
+            watcher.settle();
         }
     }
 }

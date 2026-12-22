@@ -36,6 +36,10 @@ const MOST: Duration = Duration::from_millis(500);
 /// fold events together) must not swallow a real edit to that file later.
 const IGNORE_FOR: Duration = Duration::from_secs(2);
 
+/// How long the OS may take to report a change, where it cannot be asked (see `Watcher::settle`).
+#[cfg(not(windows))]
+const REPORTED: Duration = Duration::from_millis(30);
+
 /// Why the OS's reports cannot be trusted to be complete.
 enum Lost {
     /// More changed than the OS could report; the watch goes on.
@@ -273,7 +277,23 @@ impl Watcher {
         self.ignored.lock().unwrap_or_else(|e| e.into_inner()).insert(normalize(path), Instant::now());
     }
 
-    /// Delivers pending changes now and returns once `on_change` has run for them.
+    /// Delivers every change made before this call, a file written right before it too, and returns
+    /// once `on_change` has run for them. Windows hands each change to the thread waiting for them
+    /// as it is made, which takes it before anything it is asked later. Asked just as it was busy,
+    /// it may answer first, so it is asked again once it had time to wait. Any other OS is given
+    /// time to report.
+    pub fn settle(&self) {
+        #[cfg(windows)]
+        for pause in [Duration::ZERO, Duration::from_millis(1)] {
+            std::thread::sleep(pause);
+            let _ = self.os.lock().unwrap_or_else(|e| e.into_inner()).watcher.watched_paths();
+        }
+        #[cfg(not(windows))]
+        std::thread::sleep(REPORTED);
+        self.flush();
+    }
+
+    /// Delivers the changes reported so far now and returns once `on_change` has run for them.
     pub fn flush(&self) {
         let (done, wait) = mpsc::channel();
         if self.tx.send(Message::Flush(done)).is_ok() {
