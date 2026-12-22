@@ -8,13 +8,14 @@ use std::sync::{Arc, LazyLock};
 use globset::{Glob, GlobMatcher};
 use markdown::mdast::Node as Md;
 use rbx_dom_weak::types::{Attributes, Enum, Tags, Variant};
-use rbx_dom_weak::{WeakDom, types::Ref};
+use rbx_dom_weak::{AHashMap, Instance, WeakDom, types::Ref};
 
 use crate::lua;
 use crate::project::{DEFAULT_PROJECTS, JsonModel, Meta, PlaceRules, Project, ProjectNode, Syncback, parse_json_value};
 use crate::props::Props;
+use crate::spread::spread;
 use crate::value;
-use crate::vfs::{Kind, Parsed, Subtree, Vfs, normalize};
+use crate::vfs::{Kind, Listing, Parsed, Subtree, Vfs, normalize, read, shared_text};
 
 /// One instance in the synced tree. Children are shared, so a file that did not change hands the
 /// same subtree to every build and the diff skips it by pointer. Ids are not stored: they follow
@@ -38,7 +39,7 @@ pub(crate) struct Node {
     /// These stay in the project file even when the rest comes from its `$path`.
     pub project_props: Vec<String>,
     /// The file (or directory) this instance comes from.
-    pub owner: Option<PathBuf>,
+    pub owner: Option<Arc<Path>>,
     /// The files that describe it, for the sourcemap.
     pub paths: Vec<PathBuf>,
     /// The meta file that applies to it (`Door.meta.json`, `init.meta.json`, or a file an Argon
@@ -188,8 +189,8 @@ impl Node {
     }
 
     /// Sets the owner of a freshly parsed subtree (its children are not shared yet).
-    fn set_owner(&mut self, owner: &Path) {
-        self.owner = Some(owner.to_path_buf());
+    fn set_owner(&mut self, owner: &Arc<Path>) {
+        self.owner = Some(owner.clone());
         self.children.iter_mut().for_each(|c| Arc::make_mut(c).set_owner(owner));
     }
 }
@@ -679,7 +680,7 @@ pub(crate) struct Builder<'a> {
     /// The root project's syncback rules.
     pub syncback: Arc<Syncback>,
     dialect: Dialect,
-    loading: Vec<PathBuf>,
+    loading: Arc<Vec<PathBuf>>,
     /// The class a project node gives the `$path` directory being read, so an init.meta.json
     /// that sets its properties without "className" can be told what to add.
     class_hint: Option<String>,
@@ -699,7 +700,7 @@ impl<'a> Builder<'a> {
             places: PlaceRules::default(),
             syncback: Arc::default(),
             dialect,
-            loading: Vec::new(),
+            loading: Arc::default(),
             class_hint: None,
             links: Vec::new(),
         }
@@ -721,7 +722,7 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.roots.push(file.to_path_buf());
-        let parsed = self.vfs.load(file, |bytes| Ok(Parsed::Project(Project::parse(text(bytes)?, file)?)))?;
+        let parsed = self.vfs.load(file, Middleware::Project, self.dialect)?;
         let Parsed::Project(project) = &*parsed else { return None };
         let dir = file.parent()?.to_path_buf();
         let ctx = match ctx.enter(project, &dir) {
@@ -739,9 +740,9 @@ impl<'a> Builder<'a> {
             self.places = project.places.clone();
             self.syncback = project.syncback.clone();
         }
-        self.loading.push(file.to_path_buf());
+        Arc::make_mut(&mut self.loading).push(file.to_path_buf());
         let node = self.project_node(&ctx, file, &dir, &project.name, &project.tree, None);
-        self.loading.pop();
+        Arc::make_mut(&mut self.loading).pop();
         // After its `$path`'s files, as Rojo's sourcemap lists them.
         node.map(|mut node| {
             node.paths.push(file.to_path_buf());
@@ -778,6 +779,9 @@ impl<'a> Builder<'a> {
                     let rules = PathRules { legacy: ctx.legacy, ignores: ctx.ignores.clone() };
                     self.path_rules.insert(full.clone(), rules);
                     if !ctx.ignored(&full) {
+                        if kind == Kind::Dir {
+                            self.read_ahead(ctx, &full);
+                        }
                         self.class_hint = spec
                             .class_name
                             .clone()
@@ -821,7 +825,7 @@ impl<'a> Builder<'a> {
         node.declared = true;
         if !from_path {
             // A missing `$path` stays the owner, so writes there can say it is missing.
-            node.owner = Some(missing.unwrap_or_else(|| file.to_path_buf()));
+            node.owner = Some(missing.unwrap_or_else(|| file.to_path_buf()).into());
         }
         let (keys, errors) = value::properties(&node.class, &spec.properties, &mut node.props);
         for (_, e) in errors {
@@ -875,9 +879,62 @@ impl<'a> Builder<'a> {
             return None;
         }
         self.links.push(here);
+        self.read_ahead(ctx, path);
         let node = self.dir(ctx, path);
         self.links.pop();
         node
+    }
+
+    /// Lists the directories under `dir` and reads and parses the files in them, several at once,
+    /// before the walk asks for each: one small file after another, opening a project is mostly
+    /// waiting. Only ahead: the walk decides what the tree reads, and reads itself what this left out
+    /// (what a nested project or a link holds, which reads ahead as it is reached).
+    fn read_ahead(&mut self, ctx: &Ctx, dir: &Path) {
+        if !self.vfs.reads_many() {
+            return;
+        }
+        enum Job {
+            Dir(PathBuf),
+            File(PathBuf, Middleware),
+        }
+        enum Found {
+            Dir(PathBuf, Arc<Listing>),
+            File(PathBuf, Middleware, Box<crate::vfs::Read>),
+        }
+        let (vfs, loading) = (&*self.vfs, &self.loading);
+        let found = spread(vec![Job::Dir(dir.to_path_buf())], |job, more| match job {
+            Job::File(path, how) => {
+                let read = read(&path, how, ctx.dialect);
+                Some(Found::File(path, how, Box::new(read)))
+            }
+            Job::Dir(dir) => {
+                let cached = vfs.listed(&dir).cloned();
+                let new = cached.is_none();
+                let list = cached.unwrap_or_else(|| Arc::new(Listing::read(&dir)));
+                let project =
+                    |(name, kind): &(String, Kind)| *kind == Kind::File && DEFAULT_PROJECTS.contains(&name.as_str());
+                if !list.iter().any(project) {
+                    for (name, kind) in list.iter() {
+                        let path = dir.join(name);
+                        if ctx.ignored(&path) || vfs.has(&path, loading) {
+                            continue;
+                        }
+                        match (kind, ctx.rule(&path).map(|rule| rule.middleware)) {
+                            (Kind::Dir, _) => more.push(Job::Dir(path)),
+                            (Kind::Link, _) | (_, None | Some(Middleware::Ignore)) => {}
+                            (Kind::File, Some(how)) => more.push(Job::File(path, how)),
+                        }
+                    }
+                }
+                new.then_some(Found::Dir(dir, list))
+            }
+        });
+        for found in found {
+            match found {
+                Found::Dir(dir, list) => self.vfs.list_ahead(dir, list),
+                Found::File(path, how, read) => self.vfs.read_ahead(path, how, read),
+            }
+        }
     }
 
     fn dir(&mut self, ctx: &Ctx, dir: &Path) -> Option<Node> {
@@ -917,7 +974,7 @@ impl<'a> Builder<'a> {
             })
             .unwrap_or_else(|| {
                 let mut node = Node::new(&name, "Folder");
-                node.owner = Some(dir.to_path_buf());
+                node.owner = Some(dir.into());
                 if let Some(meta) = self.meta_file(ctx, dir, &name, true) {
                     self.apply_meta(&mut node, &meta, hint.as_deref());
                 }
@@ -975,48 +1032,24 @@ impl<'a> Builder<'a> {
             Middleware::Project => return self.project(ctx, path),
             Middleware::Script(kind) => {
                 // Rojo turns CRLF line endings into LF in scripts (only there).
-                let text = self.text(path)?;
+                let text = self.text(path, middleware)?;
                 let source = if text.contains('\r') { text.replace("\r\n", "\n") } else { text.to_string() };
                 script(kind, ctx.legacy, source)
             }
             Middleware::Text => {
                 let mut node = Node::new("", "StringValue");
-                node.props.insert("Value".into(), Variant::String(self.text(path)?.to_string()));
+                node.props.insert("Value".into(), Variant::String(self.text(path, middleware)?.to_string()));
                 node
             }
             Middleware::RichText => {
                 let mut node = Node::new("", "StringValue");
-                node.props.insert("Value".into(), Variant::String(rich_text(&self.text(path)?)));
+                node.props.insert("Value".into(), Variant::String(rich_text(&self.text(path, middleware)?)));
                 node
             }
-            Middleware::Msgpack => self.parsed_bytes(path, msgpack_module)?,
-            Middleware::Json => self.parsed_leaving(path, |b| {
-                let value = parse_json_value(text(b)?)?;
-                Ok(value.map(|value| (data_module(lua::from_json(&value)), Vec::new())))
-            })?,
-            Middleware::Toml => self.parsed(path, |t| {
-                let table: toml::Table = t.parse().map_err(|e: toml::de::Error| e.to_string())?;
-                Ok(data_module(lua::from_toml(&toml::Value::Table(table))))
-            })?,
-            Middleware::Yaml => self.parsed(path, |t| {
-                let docs = yaml_rust2::YamlLoader::load_from_str(t).map_err(|e| e.to_string())?;
-                Ok(data_module(docs.first().map(lua::from_yaml).unwrap_or(lua::Data::Nil)))
-            })?,
-            Middleware::Csv => self.parsed(path, localization_table)?,
-            Middleware::JsonModel => {
-                let lenient = ctx.dialect == Dialect::Argon;
-                self.parsed_leaving(path, |b| {
-                    let Some(model) = JsonModel::parse(text(b)?, lenient)? else { return Ok(None) };
-                    let mut left = Vec::new();
-                    let node = json_model(&model, true, lenient.then_some(&mut left))?;
-                    Ok(Some((node, left)))
-                })?
-            }
-            Middleware::Rbxm => self.parsed_bytes(path, |b| from_dom(&crate::dom::read_binary(b)?))?,
-            Middleware::Rbxmx => self.parsed_bytes(path, |b| from_dom(&read_xml(b)?))?,
+            _ => self.parsed(path, middleware)?,
         };
         node.name = init.map_or(stem, |(name, _)| name).to_string();
-        node.owner = Some(path.to_path_buf());
+        node.owner.get_or_insert_with(|| path.into());
         node.paths = vec![path.to_path_buf()];
         if middleware.takes_meta()
             && let Some(meta) = self.meta_file(ctx, path, stem, false)
@@ -1043,38 +1076,17 @@ impl<'a> Builder<'a> {
         metas.find(|meta| self.vfs.kind(meta) == Some(Kind::File))
     }
 
-    fn text(&mut self, path: &Path) -> Option<Arc<str>> {
-        match &*self.vfs.load(path, |b| Ok(crate::vfs::shared_text(text(b)?)))? {
+    fn text(&mut self, path: &Path, how: Middleware) -> Option<Arc<str>> {
+        match &*self.vfs.load(path, how, self.dialect)? {
             Parsed::Text { text, .. } => Some(text.clone()),
             _ => None,
         }
     }
 
-    fn parsed(&mut self, path: &Path, parse: impl FnOnce(&str) -> Result<Node, String>) -> Option<Node> {
-        self.parsed_bytes(path, |b| parse(text(b)?))
-    }
-
-    /// The node the file `path` parses to, every node of it owned by the file, as cached.
-    fn parsed_bytes(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Node, String>) -> Option<Node> {
-        self.parsed_leaving(path, |b| Ok(Some((parse(b)?, Vec::new()))))
-    }
-
-    /// `parsed_bytes` for a file that can leave parts out and still load (see `Parsed::Node`): each
-    /// build that reads it lists them as its errors. A parse that finds nothing (see
-    /// `Parsed::Empty`) makes no instance.
-    fn parsed_leaving(
-        &mut self,
-        path: &Path,
-        parse: impl FnOnce(&[u8]) -> Result<Option<(Node, Vec<String>)>, String>,
-    ) -> Option<Node> {
-        let owned = |parsed: Option<(Node, Vec<String>)>| match parsed {
-            Some((mut node, left)) => {
-                node.set_owner(path);
-                Parsed::Node(node, left)
-            }
-            None => Parsed::Empty,
-        };
-        let parsed = self.vfs.load(path, |b| Ok(owned(parse(b)?)))?;
+    /// The node the file `path` parses to, as cached. Each build that reads a file that left parts
+    /// out and still loaded (see `Parsed::Node`) lists them as its errors.
+    fn parsed(&mut self, path: &Path, how: Middleware) -> Option<Node> {
+        let parsed = self.vfs.load(path, how, self.dialect)?;
         let Parsed::Node(node, left) = &*parsed else { return None };
         left.iter().for_each(|e| self.error(path, e.clone()));
         Some(node.clone())
@@ -1083,7 +1095,7 @@ impl<'a> Builder<'a> {
     /// Applies a meta file, Rojo's or Argon's. `hint` is the class a project node gives this directory:
     /// as in Rojo, its properties still resolve as a Folder's unless the file sets "className".
     fn apply_meta(&mut self, node: &mut Node, path: &Path, hint: Option<&str>) {
-        let Some(parsed) = self.vfs.load(path, |b| Ok(Parsed::Meta(Meta::parse(text(b)?)?))) else { return };
+        let Some(parsed) = self.vfs.load(path, Middleware::InstanceData, self.dialect) else { return };
         let Parsed::Meta(meta) = &*parsed else { return };
         node.paths.push(path.to_path_buf());
         node.meta = Some(path.to_path_buf());
@@ -1140,6 +1152,41 @@ fn inferred_class(name: &str, parent_class: Option<&str>) -> bool {
         Some("Workspace") => name == "Terrain",
         _ => false,
     }
+}
+
+/// What the file `path`, which holds `bytes`, parses to as `how`, every node of it owned by the
+/// file. Depends on nothing else, so files parse in any order, several at once.
+pub(crate) fn parse(how: Middleware, dialect: Dialect, path: &Path, bytes: &[u8]) -> Result<Parsed, String> {
+    let mut left = Vec::new();
+    let mut node = match how {
+        Middleware::Script(_) | Middleware::Text | Middleware::RichText => return Ok(shared_text(text(bytes)?)),
+        Middleware::InstanceData => return Ok(Parsed::Meta(Meta::parse(text(bytes)?)?)),
+        Middleware::Project => return Ok(Parsed::Project(Project::parse(text(bytes)?, path)?)),
+        Middleware::Ignore => return Ok(Parsed::Empty),
+        Middleware::Msgpack => msgpack_module(bytes)?,
+        Middleware::Json => match parse_json_value(text(bytes)?)? {
+            Some(value) => data_module(lua::from_json(&value)),
+            None => return Ok(Parsed::Empty),
+        },
+        Middleware::Toml => {
+            let table: toml::Table = text(bytes)?.parse().map_err(|e: toml::de::Error| e.to_string())?;
+            data_module(lua::from_toml(&toml::Value::Table(table)))
+        }
+        Middleware::Yaml => {
+            let docs = yaml_rust2::YamlLoader::load_from_str(text(bytes)?).map_err(|e| e.to_string())?;
+            data_module(docs.first().map(lua::from_yaml).unwrap_or(lua::Data::Nil))
+        }
+        Middleware::Csv => localization_table(text(bytes)?)?,
+        Middleware::JsonModel => {
+            let lenient = dialect == Dialect::Argon;
+            let Some(model) = JsonModel::parse(text(bytes)?, lenient)? else { return Ok(Parsed::Empty) };
+            json_model(&model, true, lenient.then_some(&mut left))?
+        }
+        Middleware::Rbxm => from_dom(crate::dom::read_binary(bytes)?)?,
+        Middleware::Rbxmx => from_dom(read_xml(bytes)?)?,
+    };
+    node.set_owner(&path.into());
+    Ok(Parsed::Node(node, left))
 }
 
 fn text(bytes: &[u8]) -> Result<&str, String> {
@@ -1339,39 +1386,38 @@ pub(crate) fn read_xml(bytes: &[u8]) -> Result<WeakDom, String> {
 
 /// The single top-level instance of an `.rbxm`/`.rbxmx` file. Refs inside the file are kept as
 /// indexes into it, so re-reading the same file gives the same tree.
-pub(crate) fn from_dom(dom: &WeakDom) -> Result<Node, String> {
-    let [root] = dom.root().children() else {
+pub(crate) fn from_dom(dom: WeakDom) -> Result<Node, String> {
+    let &[root] = dom.root().children() else {
         return Err(format!(
             "a model file must hold exactly one top-level instance, this one has {}",
             dom.root().children().len()
         ));
     };
-    let mut indexes = std::collections::HashMap::new();
-    for (i, instance) in dom.descendants_of(*root).enumerate() {
+    let mut indexes = AHashMap::default();
+    for (i, instance) in dom.descendants_of(root).enumerate() {
         indexes.insert(instance.referent(), i as u32);
     }
-    fn convert(dom: &WeakDom, referent: Ref, indexes: &std::collections::HashMap<Ref, u32>) -> Node {
-        let instance = dom.get_by_ref(referent).expect("children exist");
-        let mut node = Node::new(&instance.name, instance.class.as_str());
+    fn convert(from: &mut AHashMap<Ref, Instance>, referent: Ref, indexes: &AHashMap<Ref, u32>) -> Node {
+        let mut instance = from.remove(&referent).expect("children exist");
+        let mut node = Node::new("", instance.class.as_str());
+        node.name = std::mem::take(&mut instance.name);
         node.file_index = indexes.get(&referent).copied();
-        for (key, value) in &instance.properties {
-            match value {
-                // A ref to outside the file can't be kept; it is nil, as a nil ref is.
-                Variant::Ref(target) => match indexes.get(target) {
-                    Some(index) => {
-                        node.refs.insert(key.to_string(), *index);
-                    }
-                    None => {
-                        node.props.insert(key.to_string(), Variant::Ref(Ref::none()));
-                    }
-                },
-                value => {
-                    node.props.insert(key.to_string(), value.clone());
+        let refs = &mut node.refs;
+        let props = std::mem::take(&mut instance.properties).into_iter().filter_map(|(key, value)| match value {
+            Variant::Ref(target) => match indexes.get(&target) {
+                Some(index) => {
+                    refs.insert(key.to_string(), *index);
+                    None
                 }
-            }
-        }
-        node.children = instance.children().iter().map(|c| Arc::new(convert(dom, *c, indexes))).collect();
+                // A ref to outside the file can't be kept; it is nil, as a nil ref is.
+                None => Some((key, Variant::Ref(Ref::none()))),
+            },
+            value => Some((key, value)),
+        });
+        node.props = props.collect();
+        node.children = instance.children().iter().map(|c| Arc::new(convert(from, *c, indexes))).collect();
         node
     }
-    Ok(convert(dom, *root, &indexes))
+    let (_, mut instances) = dom.into_raw();
+    Ok(convert(&mut instances, root, &indexes))
 }

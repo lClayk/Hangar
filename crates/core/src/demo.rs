@@ -180,6 +180,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
                 at: mins(now, 4),
                 kind: EventKind::Changed {
                     files: vec!["server/Shop.luau".into(), "shared/Products.luau".into()],
+                    more: 0,
                     added: 22,
                     removed: 10,
                 },
@@ -223,7 +224,7 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
             Event { at: mins(now, 32), kind: EventKind::Started },
             Event {
                 at: mins(now, 6),
-                kind: EventKind::Changed { files: vec!["client/Hud.luau".into()], added: 41, removed: 18 },
+                kind: EventKind::Changed { files: vec!["client/Hud.luau".into()], more: 0, added: 41, removed: 18 },
             },
         ]
         .into(),
@@ -318,7 +319,7 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
             Event { at: mins(now, 9), kind: EventKind::Started },
             Event {
                 at: mins(now, 2),
-                kind: EventKind::Changed { files: vec!["server/Droppers.luau".into()], added: 12, removed: 7 },
+                kind: EventKind::Changed { files: vec!["server/Droppers.luau".into()], more: 0, added: 12, removed: 7 },
             },
         ]
         .into(),

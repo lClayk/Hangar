@@ -352,9 +352,7 @@ impl Hangar {
     pub fn new(snapshot: Snapshot, link: Arc<Link>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let mut account = snapshot.account;
-        for workspace in &mut account.workspaces {
-            workspace.reload_skills();
-        }
+        account.reload_skills();
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.read_disk();

@@ -359,6 +359,8 @@ struct State {
     open_scripts: bool,
     /// Whether hidden Studios open on Hangar's own desktop (see `set_hidden_desktop`).
     hidden_desktop: bool,
+    /// Whether every hidden Studio may rest (see `set_rest_all`).
+    rest_all: bool,
 }
 
 impl State {
@@ -388,6 +390,18 @@ impl State {
     /// The Edit-mode bridge in one of `owners` (see `target_of`).
     fn edit_bridge_of(&self, owners: &[u32]) -> Option<&Bridge> {
         self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)))
+    }
+
+    /// The process of a bridge's Studio when it may rest (see `Host::rest`): it is hidden and a
+    /// lane's, unless all may (see `set_rest_all`), and no other tool syncs there, whose plugin would
+    /// hear of a change without the bridge.
+    fn rests(&self, bridge: u64) -> Option<u32> {
+        let bridge = self.bridges.get(&bridge).filter(|b| b.hidden)?;
+        if !self.rest_all && bridge.target.as_ref().is_none_or(|t| t.lane.is_none()) {
+            return None;
+        }
+        let mode = bridge.target.as_ref().and_then(|t| self.targets.get(t)).map(|t| &t.mode);
+        bridge.pid.filter(|_| matches!(mode, None | Some(SyncMode::Hangar | SyncMode::None)))
     }
 
     /// The Rojo server for the Rojo in a bridge's Studio to connect to, while it answers. In a Studio
@@ -872,6 +886,13 @@ impl Host for AppHost {
         state.keeps_cursor(b.target.as_ref(), hidden)
     }
 
+    fn rest(&self, bridge: u64) -> Option<Box<dyn Send>> {
+        let pid = self.0.upgrade()?.lock().rests(bridge)?;
+        // Its bridge's report may be a minute old: one whose window came up meanwhile is in use.
+        studio_process::hidden(pid).filter(|hidden| *hidden)?;
+        Some(Box::new(studio_process::rest(pid)?))
+    }
+
     fn open_script(&self, file: &Path) -> bool {
         let Some(engine) = self.0.upgrade() else { return false };
         if !engine.lock().open_scripts {
@@ -1057,12 +1078,14 @@ impl Engine {
     /// Stop serving the bridges and stop every sync. For a restart (`quit` false) Studios stay as
     /// they are, in studios.json, for their sessions to come back to (see `close_unclaimed_lanes`).
     /// On quit none is left unseen: hidden Studios are unmuted first, so Windows does not start the
-    /// user's next Studio muted; the place Studios Hangar hid are shown; and the lane Studios it
-    /// opened close, each once what lives only there is saved (see `close_restored_lanes`).
+    /// user's next Studio muted; the place Studios Hangar hid are shown, or close where nothing can
+    /// show them; and the lane Studios it opened close, each once what lives only there is saved (see
+    /// `close_restored_lanes`).
     pub fn shutdown(&self, quit: bool) {
         // Before the bridges stop: saving what lives only in a lane's Studio asks its bridge.
         let closed = match quit {
             true => {
+                self.close_unseen_places();
                 {
                     let mut state = self.lock();
                     let state = &mut *state;
@@ -1084,6 +1107,9 @@ impl Engine {
         };
         self.server.shutdown();
         servers.into_iter().for_each(ToolServer::end);
+        // Whether or not another Hangar comes to them.
+        let pids: Vec<u32> = self.lock().bridges.values().filter_map(|b| b.pid).collect();
+        pids.into_iter().for_each(studio_process::wake);
         if !quit {
             return;
         }
@@ -1101,6 +1127,26 @@ impl Engine {
             studio_process::set_hidden(pid, false);
         }
         self.save_studios();
+    }
+
+    /// Close the places' own Studios that nothing can show (see `studio_process::unseen`), each once
+    /// what lives only there is saved: they would run on after Hangar quit with no way to reach them.
+    fn close_unseen_places(&self) {
+        let places: Vec<(TargetId, u32)> = {
+            let state = self.lock();
+            let places = state.targets.iter().filter(|(id, _)| id.lane.is_none());
+            places.filter_map(|(id, t)| Some((id.clone(), t.opened?.pid?))).collect()
+        };
+        for (id, _) in places.into_iter().filter(|(_, pid)| studio_process::unseen(*pid)) {
+            match self.close(&id, Unwritten::Copy) {
+                Ok(None) => {}
+                Ok(Some(said)) => {
+                    self.notice(format!("{}: closed its Studio. {said}", label(&id)));
+                    self.tell_saved(&id, &said);
+                }
+                Err(kept) => self.notice(kept.error),
+            }
+        }
     }
 
     /// Close the lane Studios in `restored`, each once what lives only there is saved (see
@@ -1217,6 +1263,13 @@ impl Engine {
     /// that opens; any open one stays as it is. Off by default, and Windows only.
     pub fn set_hidden_desktop(&self, on: bool) {
         self.lock().hidden_desktop = on;
+    }
+
+    /// Let every hidden Studio rest once nothing uses it, not only a lane's: a published place's may
+    /// be in Team Create, whose connection could suffer. Holds from each Studio's next poll. Off by
+    /// default, and Windows only.
+    pub fn set_rest_all(&self, on: bool) {
+        self.lock().rest_all = on;
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -2364,6 +2417,12 @@ impl Engine {
             },
             // Hidden, and no bridge ever reported from it: nothing was done there.
             Ending::Asked if bridge.is_none() && silent == Silent::Unused => None,
+            // Nobody would see it ask.
+            Ending::Asked if studio_process::unseen(pid) => {
+                let whole = |bridge| self.save_whole(&folder, bridge);
+                let copied = bridge.ok_or(STOPPED.to_string()).and_then(whole);
+                Some(format!("Saved {}.", copied.map_err(|error| kept_open(id, pid, &error))?))
+            }
             Ending::Asked => return self.ask_to_close(id, pid, &place),
         };
         let started = kill_studio(pid).map_err(|e| format!("Could not close Studio (process {pid}): {e}"))?;
@@ -2450,14 +2509,7 @@ impl Engine {
         folder: &Path,
         edits: Unwritten,
     ) -> Result<Option<String>, NotClosed> {
-        let copy = |bridge: u64| -> Result<String, String> {
-            let saved = unsaved::save_place(folder, &self.server.export(bridge)?, SystemTime::now())?;
-            Ok(format!(
-                "a copy of its whole place in {}: a model of each service's children, and the services' own \
-                 properties in properties.json",
-                saved.display()
-            ))
-        };
+        let copy = |bridge: u64| self.save_whole(folder, bridge);
         if let SyncMode::Custom { .. } = mode {
             return match bridge.filter(|_| edits == Unwritten::Copy) {
                 Some(bridge) => Ok(Some(format!("Saved {}.", copy(bridge)?))),
@@ -2535,6 +2587,16 @@ impl Engine {
             since = Some(stamp);
         }
         Err(KEPT_EDITING.into())
+    }
+
+    /// Save a copy of the whole place in the Studio of `bridge` in `folder`; answers what it saved where.
+    fn save_whole(&self, folder: &Path, bridge: u64) -> Result<String, String> {
+        let saved = unsaved::save_place(folder, &self.server.export(bridge)?, SystemTime::now())?;
+        Ok(format!(
+            "a copy of its whole place in {}: a model of each service's children, and the services' own properties in \
+             properties.json",
+            saved.display()
+        ))
     }
 
     /// The live Edit-mode bridge in Studio process `pid` of `id`, and why there is none (see
@@ -2930,7 +2992,11 @@ impl Engine {
             Barrier::Synced(_) => None,
             Barrier::Unverified(why) => Some(why),
         };
-        let save = || studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged });
+        let save = || {
+            // Roblox's Studio MCP has it save, not a command its bridge hears.
+            self.server.rouse(bridge, studio_mcp::LONGEST);
+            studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged })
+        };
         let saved = match place {
             studio_mcp::Place::File(_) => self.server.note_saved(bridge, save)?,
             studio_mcp::Place::Published { .. } => save()?,
@@ -3532,6 +3598,7 @@ fn saved_video(asked: &Path, folder: &Path, videos: &Path) -> Result<PathBuf, St
 fn kill_studio(pid: u32) -> std::io::Result<Option<SystemTime>> {
     let started = studio_process::started(pid);
     studio_process::settle_sign_in(pid);
+    studio_process::wake(pid); // so it ends at once
     procs::end_studios(pid, &studios_under(pid)).map(|()| started)
 }
 
@@ -3835,6 +3902,29 @@ mod tests {
         engine.stop(&id);
         assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
         assert!(Engine::new(data, |_| {}).syncing().is_empty());
+    }
+
+    #[test]
+    fn only_a_hidden_lane_studio_rests_unless_every_hidden_one_may() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let place = engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::Hangar).unwrap();
+        let lane = engine.add_lane("Lobby", "a1", dir.path(), None, SyncMode::Hangar).unwrap();
+        let rojo = engine.add_lane("Lobby", "b2", dir.path(), None, SyncMode::Rojo).unwrap();
+        let studios =
+            [(Some(lane.clone()), true), (Some(lane), false), (Some(rojo), true), (Some(place), true), (None, true)];
+        for (bridge, (target, hidden)) in (1..).zip(studios) {
+            let (seen, closing) = (Instant::now(), IdleClose::Waiting);
+            let pid = Some(bridge as u32);
+            let studio =
+                Bridge { context: Context::Edit, pid, target, seen, active: seen, hidden, synced: None, closing };
+            engine.lock().bridges.insert(bridge, studio);
+        }
+        let resting = || (1..=5).filter_map(|bridge| engine.lock().rests(bridge)).collect::<Vec<_>>();
+        assert_eq!(resting(), [1], "not a shown lane, a Rojo lane, a published place or a Studio of no place");
+        engine.set_rest_all(true);
+        assert_eq!(resting(), [1, 4, 5], "a shown one and one Rojo syncs still never do");
     }
 
     #[test]

@@ -57,6 +57,13 @@ const FROZEN_TTL: Duration = Duration::from_secs(120);
 /// below the two minutes after which Studio's HttpService is reported to give up on a request; one
 /// that gives up sooner costs a retry, never a command (see `Link::hold`).
 const BRIDGE_HOLD: Duration = Duration::from_secs(50);
+/// How long after the last thing asked of an Edit Studio it may rest (see `Host::rest`), and after
+/// Luau ran there, which may have left something running.
+#[cfg(not(test))]
+const REST_AFTER: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REST_AFTER: Duration = Duration::from_millis(100);
+const REST_AFTER_LUAU: Duration = Duration::from_secs(300);
 /// The hold for a bridge before WAKE_BRIDGE, which reports a change only with its next poll.
 const SHORT_HOLD: Duration = Duration::from_secs(5);
 /// How long Studio tools may run: as long as agent Luau by default (a call to it may name its own).
@@ -88,9 +95,6 @@ const PATCHES_KEPT: usize = 256;
 const PATCH_BYTES: usize = 64 * 1024 * 1024;
 /// How long the sync barrier waits for every Studio to apply the latest change.
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a file just written has to reach the watcher before the barrier flushes it. The OS
-/// reports a write within milliseconds; this covers a write that finished right before the call.
-const SETTLE: Duration = Duration::from_millis(30);
 /// The first bridge version that applies Hangar sync.
 pub const SYNC_BRIDGE: u32 = 4;
 /// The first bridge version that sends Studio's edits back (two-way sync).
@@ -521,6 +525,11 @@ pub trait Host: Send + Sync + 'static {
     fn bridge_keeps_cursor(&self, _bridge: u64) -> bool {
         false
     }
+    /// Have the Studio of an Edit-mode bridge, which has nothing to do, rest until what this answers
+    /// is dropped, just before the bridge hears anything. None where it goes on as it is.
+    fn rest(&self, _bridge: u64) -> Option<Box<dyn Send>> {
+        None
+    }
     /// Whether an Edit Studio that syncs a project setting `placeId` or `gameId` takes them as its own
     /// (game:SetPlaceId, SetUniverseId), as `rojo serve` gives them, so DataStores and other services
     /// answer there as in that experience. `hangar-sync serve`, whose user wrote them; never the app,
@@ -539,12 +548,11 @@ pub trait Host: Send + Sync + 'static {
 }
 
 impl WatchedTree {
-    /// Let a file written right before now reach the tree: the OS reports it within SETTLE, and
-    /// the watcher's flush returns once the tree took what it held. Never with the server's lock.
+    /// Let a file written right before now reach the tree (see `Watcher::settle`). Never with the
+    /// server's lock.
     fn settle(&self) {
-        std::thread::sleep(SETTLE);
         if let Some(watcher) = self.watcher.get() {
-            watcher.flush();
+            watcher.settle();
         }
     }
 }
@@ -700,6 +708,10 @@ struct Bridge {
     /// The host opened its Studio on Hangar's build of the files (see `Route::opened`), so it has
     /// every property they set, those no sync reaches too (see `kept_note`).
     built: bool,
+    /// Until when its Studio may still be at work on what it was last asked, so it does not rest,
+    /// and how long that is once the command it was last handed ends.
+    awake: Instant,
+    quiet: Duration,
     /// A new bridge of its Studio process and mode came (a reloaded plugin): that Studio is not
     /// frozen applying, so it gets no longer than an idle bridge (see `ttl`).
     outpaced: bool,
@@ -3467,8 +3479,13 @@ impl Server {
         let choosing = |server: &Self| server.lock().bridges.get(&id).map(|b| b.sync.choosing);
         let before = choosing(self);
         let (context, told, hydrated) = (poll.context, poll.keep_cursor, poll.hydrated.is_some());
+        let finished = report.as_ref().is_some_and(|report| !report.results.is_empty());
         let wakes = poll.status.bridge.is_some_and(|v| v >= WAKE_BRIDGE);
         self.report_bridge(id, poll, connection);
+        if finished {
+            let quiet = self.lock().bridges.get(&id).map_or(REST_AFTER, |b| b.quiet);
+            self.keep_awake(id, quiet);
+        }
         let tell = before.is_none() || hydrated || (choosing(self) == Some(true) && before == Some(false));
         let deadline = Instant::now() + if wakes { BRIDGE_HOLD } else { SHORT_HOLD };
         // Whether a playtest started now keeps the user's cursor, for Edit mode, or whether the one
@@ -3479,21 +3496,45 @@ impl Server {
             Context::Server if wakes || told.is_some() => Some(self.host.keep_cursor(connection)),
             _ => None,
         };
+        // Its Studio rests until this poll is answered, once it has had nothing to do for a while.
+        let (mut resting, mut asked) = (None, false);
         loop {
             let mut answer = self.sync_answer(id);
             // A bridge with the wrong idea of keepCursor hears at once: a playtest may start any time.
             let keep = keep();
             let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
-            let hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
+            let mut hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
+            if let Some(rests) = self.rests_in(id).filter(|_| !asked) {
+                if rests.is_zero() && !urgent {
+                    asked = true;
+                    resting = self.host.rest(id);
+                }
+                // Until then hold only as long; a nudge with nothing new holds on.
+                hold = if asked { hold } else { hold.min(rests) };
+            }
             let (command, woken) = match self.link.hold_while(id, report.take(), hold, closed) {
                 Held::Superseded => return json!({}),
                 Held::Command(command) => (Some(command), false),
                 Held::Woken => (None, true),
                 Held::Nudged => (None, false),
             };
-            // A nudge with nothing new for this bridge (another Studio's patch) holds on.
+            // It polled until now, and holds on when this is a nudge with nothing new for it (another
+            // Studio's patch): never one that went silent (see `expire`).
+            if let Some(b) = self.lock().bridges.get_mut(&id) {
+                b.seen = Instant::now();
+            }
             if command.is_some() || urgent || woken || Instant::now() >= deadline {
+                drop(resting.take());
+                if let Some(command) = &command {
+                    let quiet = if command.action == "luau" { REST_AFTER_LUAU } else { REST_AFTER };
+                    if let Some(b) = self.lock().bridges.get_mut(&id) {
+                        b.quiet = quiet;
+                    }
+                    self.keep_awake(id, quiet);
+                } else if urgent {
+                    self.keep_awake(id, REST_AFTER);
+                }
                 answer.insert("command".into(), json!(command.as_deref()));
                 if let Some(keep) = keep {
                     answer.insert("keepCursor".into(), json!(keep));
@@ -3518,6 +3559,31 @@ impl Server {
                 return Value::Object(answer);
             }
         }
+    }
+
+    /// Keep a bridge's Studio from resting for this long, and wake it when it rests: another program
+    /// than its bridge gives it something to do.
+    pub fn rouse(&self, bridge: u64, time: Duration) {
+        self.keep_awake(bridge, time);
+        self.wake(bridge);
+    }
+
+    /// Keep a bridge's Studio from resting for this long: it has, or just had, something to do.
+    fn keep_awake(&self, bridge: u64, quiet: Duration) {
+        if let Some(b) = self.lock().bridges.get_mut(&bridge) {
+            b.awake = b.awake.max(Instant::now() + quiet);
+        }
+    }
+
+    /// How long until the Studio of a bridge may rest (see `Host::rest`), with nothing asked of it
+    /// meanwhile. None while a playtest runs there, and for a playtest's own bridge.
+    fn rests_in(&self, bridge: u64) -> Option<Duration> {
+        // Looked at again in a while: this very poll may bring the result of what runs there.
+        let busy = self.link.busy(bridge);
+        let state = self.lock();
+        let b = state.bridges.get(&bridge)?;
+        let idle = b.context == Context::Edit && b.status.playtest.is_none() && !b.sync.hydrating;
+        idle.then(|| if busy { REST_AFTER } else { b.awake.saturating_duration_since(Instant::now()) })
     }
 
     /// Record a bridge's poll, with how Hangar sync went in its Studio.
@@ -3625,6 +3691,8 @@ impl Server {
                 place_refused,
                 selection,
                 built: poll.context == Context::Edit && route.opened,
+                awake: before.map_or(now + REST_AFTER, |b| b.awake),
+                quiet: before.map_or(REST_AFTER, |b| b.quiet),
                 outpaced: false,
             };
             let before = state.bridges.get(&id);
@@ -3802,6 +3870,10 @@ impl Server {
         let lines = {
             let mut guard = self.lock();
             let state = &mut *guard;
+            // What prints runs, so it is not put to rest yet.
+            for b in state.bridges.values_mut().filter(|b| studio.is_some() && b.pid == studio) {
+                b.awake = b.awake.max(Instant::now() + REST_AFTER);
+            }
             let Some(target) = state.targets.get_mut(&id) else { return };
             let mut added = Vec::with_capacity(batch.lines.len());
             for (line, plugin) in batch.lines.into_iter().zip(marks) {

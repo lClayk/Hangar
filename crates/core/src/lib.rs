@@ -16,6 +16,7 @@ pub mod discover;
 pub mod guidance;
 pub mod instructions;
 pub mod rojo;
+mod saver;
 mod settings;
 pub mod skills;
 mod snapshot;
@@ -24,6 +25,7 @@ mod store;
 pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
+pub use saver::Saver;
 pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings,
     StudioTools, Switcher, SyncTool, Theme, Unanswered, custom_background, data_dir,
@@ -80,6 +82,16 @@ impl Account {
         self.next_id = id.checked_add(1).unwrap_or(1);
         id
     }
+
+    /// Reads every game's skills again; the user's own, which each game lists, once for all.
+    pub fn reload_skills(&mut self) {
+        let own = skills::load(None);
+        for workspace in &mut self.workspaces {
+            workspace.skills = workspace.folder.as_deref().map(skills::load_game).unwrap_or_default();
+            workspace.skills.extend_from_slice(&own);
+        }
+    }
+
     /// Brings what an older account.json held into today's shape: a place's single ID becomes its
     /// live one, or its test one in a game with only a test experience.
     pub fn migrate(&mut self) {
@@ -1350,6 +1362,15 @@ pub enum Status {
     Ended,
 }
 
+/// The most file names one `EventKind::Changed` holds. A folder with thousands of untracked files
+/// would otherwise repeat them all in every event, in the agent's file and in the memory of the
+/// host and the window.
+pub const CHANGED_NAMES: usize = 200;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// One entry of an agent's activity, and one line of its jsonl file.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -1369,8 +1390,12 @@ pub enum EventKind {
         store: String,
         env: Env,
     },
+    /// What the session changed in its folder: up to `CHANGED_NAMES` file names, how many `more`
+    /// there are, and the lines added and removed in all of them.
     Changed {
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        more: usize,
         added: u32,
         removed: u32,
     },

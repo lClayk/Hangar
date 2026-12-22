@@ -21,6 +21,7 @@
 //! engine.listen()?;                                    // serve the bridges on BRIDGE_PORT (34881)
 //! engine.set_mute_hidden(true);                         // on by default
 //! engine.set_hidden_desktop(on);                       // hidden Studios open on their own desktop (Windows)
+//! engine.set_rest_all(on);                             // every hidden Studio rests, not only lanes' (Windows)
 //!
 //! // Targets
 //! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file
@@ -30,7 +31,7 @@
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
 //! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio (close_studio)
 //! engine.remove_place("Lobby")?;
-//! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
+//! lanes::diff_stats(working_copy)?;                    // DiffStats { files, more, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
 //! place_file(folder, &mode)?;                          // an rbxl built in process, for publishing
 //!

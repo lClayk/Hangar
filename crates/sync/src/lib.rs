@@ -36,6 +36,7 @@ mod lua;
 mod project;
 mod props;
 mod snapshot;
+mod spread;
 mod syncback;
 mod value;
 mod vfs;
@@ -815,7 +816,7 @@ impl Tree {
 
 fn collect_reference_ids(node: &Node, ids: &mut HashMap<String, Vec<PathBuf>>) {
     if let Some(id) = node.reference_id() {
-        ids.entry(id.to_string()).or_default().push(node.owner.clone().unwrap_or_default());
+        ids.entry(id.to_string()).or_default().push(node.owner.as_deref().map(Path::to_path_buf).unwrap_or_default());
     }
     node.children.iter().for_each(|c| collect_reference_ids(c, ids));
 }

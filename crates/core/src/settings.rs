@@ -291,6 +291,9 @@ pub struct Settings {
     /// Labs, off by default: a Studio opened hidden runs on a Windows desktop of Hangar's own, so it
     /// never flashes up or takes the focus, and showing it opens it again (Windows only).
     pub hidden_desktop: bool,
+    /// Labs, off by default: every hidden Studio rests once nothing uses it, not only a lane's
+    /// (Windows only).
+    pub rest_all_studios: bool,
     /// Agents may record a video with `fullscreen`: Studio's viewport grows to the user's screen
     /// while it records. Off by default (Windows only).
     pub fullscreen_recordings: bool,

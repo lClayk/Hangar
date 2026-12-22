@@ -28,6 +28,8 @@ const RETRY: Duration = Duration::from_millis(500);
 const ANSWER: Duration = Duration::from_secs(15);
 /// A save to Roblox uploads the place.
 const SAVE: Duration = Duration::from_secs(90);
+/// The longest `save` takes.
+pub const LONGEST: Duration = Duration::from_secs(CONNECT.as_secs() + ANSWER.as_secs() + SAVE.as_secs());
 
 const ENABLE: &str = "turn on Roblox's Studio MCP: in Studio, open Assistant, click its ... menu > Manage MCP \
     Servers, and turn on Enable Studio as MCP server. Then save again.";

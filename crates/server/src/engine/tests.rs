@@ -1,7 +1,7 @@
 use hangar_control::LuauContext;
 
 use super::*;
-use crate::bridge::{Extra, Hydrated, ReportedLine};
+use crate::bridge::{CommandResult, Extra, Hydrated, ReportedLine};
 
 /// Routes polls by place: a place file's name, or a published place's ID. A Studio on a place file
 /// counts as opened by the host, as the app's own Studios are.
@@ -21,6 +21,9 @@ struct TestHost {
     bridges_changed: std::sync::atomic::AtomicUsize,
     /// See `Host::sets_place_ids`.
     sets_place_ids: std::sync::atomic::AtomicBool,
+    /// Whether its Studios can rest, and how many do now (see `Host::rest`).
+    rests: std::sync::atomic::AtomicBool,
+    resting: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TestHost {
@@ -28,6 +31,15 @@ impl TestHost {
         let places = self.places.lock().unwrap();
         let found = places.iter().find(|(id, name, _)| *id == place_id && (*id != 0 || name.as_deref() == place_name));
         found.map(|(_, _, target)| target.clone())
+    }
+}
+
+/// A Studio at rest, until dropped.
+struct Rests(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Rests {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -59,6 +71,12 @@ impl Host for Arc<TestHost> {
     }
     fn bridges_changed(&self) {
         self.bridges_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn rest(&self, _: u64) -> Option<Box<dyn Send>> {
+        self.rests.load(std::sync::atomic::Ordering::SeqCst).then(|| {
+            self.resting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(Rests(Arc::clone(&self.resting))) as Box<dyn Send>
+        })
     }
     fn sets_place_ids(&self) -> bool {
         self.sets_place_ids.load(std::sync::atomic::Ordering::SeqCst)
@@ -550,10 +568,9 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     );
     assert_eq!(server.sync_answer(2)["sync"]["updated"][0]["source"], "print('studio')");
     // The watcher sees the server's own write, which changes nothing more.
-    std::thread::sleep(SETTLE * 3);
-    // Flushed without the server's lock: delivering a change takes it.
+    // Settled without the server's lock: delivering a change takes it.
     let sync = server.lock().targets[&lane].hangar.clone().unwrap();
-    sync.watcher.get().unwrap().flush();
+    sync.settle();
     assert_eq!(server.status(&lane).unwrap().sync.revision, 1);
     assert!(server.logs(&lane).iter().any(|l| l.text == "Studio edit: wrote src/main.server.luau"));
     let journal = std::fs::read_dir(dir.path().join("data/journal")).unwrap().next().unwrap().unwrap().path();
@@ -1628,6 +1645,67 @@ fn a_bridge_hears_a_keep_cursor_change_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
+/// An idle Studio draws at full speed for nobody, so it rests between the things it is asked.
+#[test]
+fn a_studio_with_nothing_to_do_rests_until_it_hears_something() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost::default());
+    host.rests.store(true, Ordering::SeqCst);
+    let server = Server::new(dir.path().join("data"), Arc::clone(&host));
+    let resting = || host.resting.load(Ordering::SeqCst);
+    let hold = |playtest: Option<&str>, result: Option<CommandResult>| {
+        let playtest = playtest.map(str::to_string);
+        let status = Reported { bridge: Some(WAKE_BRIDGE), playtest, ..Reported::default() };
+        let (server, poll) = (Arc::clone(&server), Poll { status, result, ..poll(0, Some(FILE), Context::Edit) });
+        std::thread::spawn(move || server.poll_bridge(1, poll, None))
+    };
+    let until = |done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    hold(None, None).join().unwrap();
+    assert_eq!(resting(), 0, "it only just connected");
+
+    let held = hold(None, None);
+    until(&|| resting() == 1);
+    server.link.nudge(1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(resting(), 1, "nothing new for it");
+    let asked = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.link.run(1, "inspect", json!({}), Duration::from_secs(5)))
+    };
+    let told = held.join().unwrap();
+    assert_eq!(told["command"]["action"], "inspect");
+    assert_eq!(resting(), 0, "awake before it hears the command");
+    let result = CommandResult { id: told["command"]["id"].as_u64().unwrap(), ok: true, value: json!({}) };
+    let held = hold(None, Some(result));
+    assert!(asked.join().unwrap().is_ok());
+    until(&|| resting() == 1); // still in the poll that brought the result
+    server.wake(1);
+    held.join().unwrap();
+
+    let held = hold(Some("play"), None);
+    std::thread::sleep(REST_AFTER * 3);
+    assert_eq!(resting(), 0, "a playtest runs");
+    server.wake(1);
+    held.join().unwrap();
+
+    let held = hold(None, None);
+    until(&|| resting() == 1);
+    server.rouse(1, Duration::from_secs(60));
+    held.join().unwrap();
+    let held = hold(None, None);
+    std::thread::sleep(REST_AFTER * 3);
+    assert_eq!(resting(), 0, "another program has it work");
+    server.wake(1);
+    held.join().unwrap();
+}
+
 /// A bridge that says when its report changed is held long and ends its held poll itself; a
 /// playtest's server reads keepCursor from its answers.
 #[test]
@@ -1692,7 +1770,7 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     assert_eq!((command.action.as_str(), &command.args["tool"]), ("tool", &json!("write")));
     // Another call for the same Studio is queued meanwhile, past its sync barrier.
     let next = write("y");
-    std::thread::sleep(SETTLE * 5);
+    std::thread::sleep(Duration::from_millis(150));
     server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
     server.report_bridge(1, writer(Some(1), LOAD_OPS_BRIDGE), None);
     let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });

@@ -200,7 +200,7 @@ impl<'a> DomBuilder<'a> {
             properties.remove(&"Tags".into());
         }
         for (key, value) in &node.props {
-            properties.insert(key.as_str().into(), value.clone());
+            properties.insert(*key, value.clone());
         }
         // Studio does not apply the saved pivot of a Model loaded without NeedsPivotMigration
         // (rojo-rbx/rojo#628), and rbx_binary writes it only where some instance of the class has
@@ -582,7 +582,7 @@ pub(crate) fn compared(node: &Node) -> Vec<String> {
                 && (!model || (crate::value::saved(class, key) && !studio_set(key)))
                 && canonical(value).is_some()
         })
-        .map(|(key, _)| key.clone())
+        .map(|(key, _)| key.to_string())
         .collect();
     if pivot(node).is_some() {
         keys.push("WorldPivot".into());
@@ -1003,14 +1003,14 @@ mod tests {
         let lost = named("Lost", "ObjectValue", "Rojo_Target_Value", "nowhere");
         // A model file's own reference, by index in the file.
         let mut cart = Node::new("Cart", "Model");
-        (cart.owner, cart.file_index) = (Some(PathBuf::from("src/Cart.rbxm")), Some(0));
+        (cart.owner, cart.file_index) = (Some(Path::new("src/Cart.rbxm").into()), Some(0));
         cart.refs.insert("PrimaryPart".into(), 1);
         let mut seat = Node::new("Seat", "Part");
         (seat.owner, seat.file_index) = (cart.owner.clone(), Some(1));
         cart.children.push(Arc::new(seat));
         // A model file holds every reference, so one it leaves nil is the files' too.
         let mut wagon = Node::new("Wagon", "Model");
-        (wagon.owner, wagon.file_index) = (Some(PathBuf::from("src/Wagon.rbxm")), Some(0));
+        (wagon.owner, wagon.file_index) = (Some(Path::new("src/Wagon.rbxm").into()), Some(0));
         wagon.props.insert("PrimaryPart".into(), Variant::Ref(Ref::none()));
         let tree = |link: &Node| {
             let mut workspace = Node::new("Workspace", "Workspace");
@@ -1102,7 +1102,7 @@ mod tests {
         part.props.insert("CollisionGroupId".into(), Variant::Int32(3));
         part.props.insert("Velocity".into(), Variant::Vector3(Vector3::new(0.0, -2.0, 0.0)));
         part.props.insert("Position".into(), Variant::Vector3(Vector3::new(0.0, 5.0, 0.0)));
-        part.owner = Some(PathBuf::from("src/Door.rbxm"));
+        part.owner = Some(Path::new("src/Door.rbxm").into());
         assert_eq!(compared(&part), ["Anchored", "Size", "@"]);
         let mut label = Node::new("Title", "TextLabel");
         label.owner = part.owner.clone();

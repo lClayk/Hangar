@@ -9,6 +9,11 @@
 //! that or move the cursor, and it keeps drawing as any Studio behind other windows does. Windows
 //! never lets a window change desktops, so such a Studio is `unseen` for as long as it runs, and
 //! showing it takes opening it again (see `Engine::open_studio`).
+//!
+//! Studio draws as fast as it can, about 240 frames a second, whether or not anyone sees it, which
+//! takes most of a processor core for each hidden Studio, and none of its settings change that. So
+//! Windows holds a hidden one with nothing to do to a sliver of a core (`rest`) until it is next
+//! asked something.
 
 use std::io;
 
@@ -27,21 +32,25 @@ mod platform {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION, ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL, HANDLE,
-        HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_ASSOCIATION,
+        ERROR_PATH_NOT_FOUND, FILETIME, GENERIC_ALL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
     };
     use windows::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-        JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectAssociateCompletionPortInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL,
+        JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectAssociateCompletionPortInformation, JobObjectCpuRateControlInformation,
+        JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, OpenDesktopW,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessW, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_CREATION_FLAGS,
-        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTUPINFOW,
+        CreateProcessW, GetCurrentProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
+        PROCESS_CREATION_FLAGS, PROCESS_DUP_HANDLE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTUPINFOW,
     };
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -74,6 +83,12 @@ mod platform {
     /// Each Studio's main window as last found, by process, so every bridge poll asking whether it
     /// is hidden checks that one window instead of walking every window on the desktop.
     static MAIN: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
+    /// The job that holds each Studio back while it rests (see `rest`), by process.
+    static RESTS: Mutex<Option<HashMap<u32, isize>>> = Mutex::new(None);
+
+    /// A resting Studio's share of one processor core, in hundredths of a percent. It still draws
+    /// about 10 frames a second, so it hears a command within tens of milliseconds of being let go.
+    const REST_SHARE: u32 = 500;
 
     struct Family {
         job: isize,
@@ -237,7 +252,101 @@ mod platform {
             }
             families.insert(pid, Family { job: job.0 as isize, members, hidden: true, heard: Vec::new(), adopted });
         }
+        // One that rested when Hangar crashed is still held back.
+        wake(pid);
         crate::studio_sound::sync();
+    }
+
+    /// Hold a hidden Studio Hangar `watch`es to a sliver of a core until `wake`; whether it is. Not one
+    /// whose playtest runs in Studios of their own, which would be held back with it.
+    pub fn rest(pid: u32) -> bool {
+        // Held throughout, so one shown meanwhile is let go after this.
+        let families = families();
+        if !families.iter().flatten().any(|(root, f)| *root == pid && f.hidden && f.members.is_empty()) {
+            return false;
+        }
+        let mut jobs = RESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let jobs = jobs.get_or_insert_default();
+        let job = jobs.get(&pid).copied().or_else(|| rest_job(pid, true));
+        let Some(job) = job else { return false };
+        jobs.insert(pid, job);
+        hold_back(job, true)
+    }
+
+    /// Let a Studio that rests run freely again, one a Hangar that crashed left resting too.
+    pub fn wake(pid: u32) {
+        let mut jobs = RESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let jobs = jobs.get_or_insert_default();
+        if let Some(job) = jobs.get(&pid).copied().or_else(|| rest_job(pid, false)) {
+            jobs.insert(pid, job);
+            hold_back(job, false);
+        }
+    }
+
+    /// The job `rest` holds a Studio back through; with `make`, made and joined when there is none.
+    /// It is apart from its family's, and has a name and a handle in the Studio itself, so it can be
+    /// found while the Studio runs: only a job's handle lifts its limit, and a Hangar that crashed
+    /// takes its own along.
+    fn rest_job(pid: u32, make: bool) -> Option<isize> {
+        let since = started(pid)?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        let name = HSTRING::from(format!("Local\\HangarRest-{pid}-{since}"));
+        const JOB_OBJECT_ALL_ACCESS: u32 = 0x1F_003F;
+        // SAFETY: plain Win32 calls; each handle is closed here unless it is the job answered.
+        unsafe {
+            if let Ok(job) = OpenJobObjectW(JOB_OBJECT_ALL_ACCESS, false, &name) {
+                return Some(job.0 as isize);
+            }
+            if !make {
+                return None;
+            }
+            let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let studio = OpenProcess(access, false, pid).ok()?;
+            let job = CreateJobObjectW(None, &name).ok().filter(|job| {
+                let basic = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                    ..Default::default()
+                };
+                let limits =
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION { BasicLimitInformation: basic, ..Default::default() };
+                let (class, size) = (JobObjectExtendedLimitInformation, size_of_val(&limits) as u32);
+                let (here, same) = (GetCurrentProcess(), DUPLICATE_SAME_ACCESS);
+                let mut joined = BOOL(0);
+                let made = SetInformationJobObject(*job, class, &limits as *const _ as _, size).is_ok()
+                    && DuplicateHandle(here, *job, studio, std::ptr::null_mut(), 0, false, same).is_ok()
+                    && AssignProcessToJobObject(*job, studio).is_ok()
+                    && IsProcessInJob(studio, Some(*job), &mut joined).is_ok()
+                    && joined.as_bool();
+                if !made {
+                    let _ = CloseHandle(*job);
+                }
+                made
+            });
+            let _ = CloseHandle(studio);
+            job.map(|job| job.0 as isize)
+        }
+    }
+
+    /// Limit what runs in a job to REST_SHARE of a core, or lift that; whether it is limited now.
+    fn hold_back(job: isize, on: bool) -> bool {
+        // Windows counts the share of the whole machine.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let flags = match on {
+            true => JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            false => JOB_OBJECT_CPU_RATE_CONTROL(0),
+        };
+        let rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: (REST_SHARE / cores).max(1) };
+        let limit = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION { ControlFlags: flags, Anonymous: rate };
+        // SAFETY: the handle stays open while its Studio runs, and the struct outlives the call.
+        let set = unsafe {
+            let info = &limit as *const _ as *const std::ffi::c_void;
+            SetInformationJobObject(
+                HANDLE(job as *mut _),
+                JobObjectCpuRateControlInformation,
+                info,
+                size_of_val(&limit) as u32,
+            )
+        };
+        on && set.is_ok()
     }
 
     /// The running Studios a process started, at any depth.
@@ -309,12 +418,12 @@ mod platform {
                         family.members.retain(|member| *member != pid);
                         family.heard.retain(|member| *member != pid);
                     }
-                    forget_windows(pid);
+                    forget_process(pid);
                 }
                 // The family ends with its Studio, whose process number may be reused, even when a
                 // process it started (such as an updater relaunching Studio) lives on.
                 EXIT_PROCESS | ABNORMAL_EXIT_PROCESS | ACTIVE_PROCESS_ZERO => {
-                    forget_windows(root);
+                    forget_process(root);
                     if let Some(family) = families().as_mut().and_then(|families| families.remove(&root)) {
                         for job in family.adopted.iter().map(|(_, job)| *job).chain([family.job]) {
                             // SAFETY: each job handle came from CreateJobObjectW and is closed once.
@@ -327,8 +436,13 @@ mod platform {
         }
     }
 
-    /// Drop the windows `hide` remembered for a process that exited, and its main window.
-    fn forget_windows(pid: u32) {
+    /// Drop what was kept of a process that exited: the windows `hide` remembered, its main window,
+    /// and the job it rested in.
+    fn forget_process(pid: u32) {
+        if let Some(job) = RESTS.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|jobs| jobs.remove(&pid)) {
+            // SAFETY: the handle came from `rest_job` and is closed once.
+            let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
+        }
         HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|hidden| hidden.remove(&pid));
         MAIN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|main| main.remove(&pid));
     }
@@ -579,8 +693,9 @@ mod platform {
     /// started, and any dialog of theirs that waits for an answer, and bring it to the front. A
     /// Studio with no main window yet shows the windows it started with instead.
     pub fn show(pid: u32) {
-        // First, so a playtest that starts meanwhile is not hidden.
+        // First, so a playtest that starts meanwhile is not hidden, nor the Studio put to rest.
         set_family_hidden(pid, false);
+        wake(pid);
         let mut front = None;
         for member in members(pid).into_iter().chain([pid]) {
             starting().processes.retain(|(starting, _)| *starting != member);
@@ -607,6 +722,7 @@ mod platform {
     /// Ask Studio's main window to close, as its close button does; whether it had one to ask.
     pub fn request_close(pid: u32) -> bool {
         let Some(window) = main_window(pid) else { return false };
+        wake(pid);
         // SAFETY: a plain call; a window closed meanwhile only makes it fail.
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
     }
@@ -646,6 +762,29 @@ mod platform {
             check();
             drop(checked);
         });
+    }
+
+    /// Whether a Studio's rest job limits it now, found by its name as a new Hangar does.
+    #[cfg(test)]
+    pub(super) fn held_back(pid: u32) -> bool {
+        use windows::Win32::System::JobObjects::QueryInformationJobObject;
+        let job = HANDLE(rest_job(pid, false).unwrap() as *mut _);
+        let mut limit = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        let (info, size) = (&mut limit as *mut _ as *mut std::ffi::c_void, size_of_val(&limit) as u32);
+        // SAFETY: `limit` is writable and sized as passed; the handle is closed after.
+        unsafe {
+            QueryInformationJobObject(Some(job), JobObjectCpuRateControlInformation, info, size, None).unwrap();
+            let _ = CloseHandle(job);
+        }
+        limit.ControlFlags.contains(JOB_OBJECT_CPU_RATE_CONTROL_ENABLE)
+    }
+
+    /// Lose this process's own handle to a Studio's rest job, as Hangar does when it crashes.
+    #[cfg(test)]
+    pub(super) fn crash(pid: u32) {
+        let job = RESTS.lock().unwrap().as_mut().unwrap().remove(&pid).unwrap();
+        // SAFETY: the handle came from `rest_job` and is closed once.
+        unsafe { CloseHandle(HANDLE(job as *mut _)) }.unwrap();
     }
 
     pub fn started(pid: u32) -> Option<SystemTime> {
@@ -884,11 +1023,8 @@ const SIGN_IN_YOUNG: std::time::Duration = std::time::Duration::from_secs(5);
 pub fn settle_sign_in(pid: u32) {
     let Some(started) = started(pid) else { return };
     let until = std::time::Instant::now() + SIGN_IN_WAIT;
-    let mine = format!("UIThreadNotifier for process '{pid}'");
     loop {
-        let log =
-            studio_logs(started, started + LOG_DELAY).filter_map(|log| read_log(&log)).find(|log| log.contains(&mine));
-        let state = log.as_deref().and_then(sign_in);
+        let state = sign_in_of(pid, started);
         let young = started.elapsed().is_ok_and(|age| age < SIGN_IN_YOUNG);
         match state {
             Some(SignIn::Ended(at)) => {
@@ -908,6 +1044,29 @@ pub fn settle_sign_in(pid: u32) {
 /// Off Windows, where Studio's logs are not read, nothing to wait for.
 #[cfg(not(windows))]
 pub fn settle_sign_in(_pid: u32) {}
+
+/// Wait until Studio process `pid`, just opened, begins to sign in, or ends. Two Studios signing in at
+/// once each have Roblox replace the credential they share (see `settle_sign_in`): the one left with
+/// the older is refused, and signs out. Signing in takes a second and the next Studio needs several to
+/// get there, so it may open as this one begins.
+#[cfg(windows)]
+fn await_sign_in(pid: u32) {
+    while let Some(started) = started(pid) {
+        let late = started.elapsed().is_ok_and(|age| age >= SIGN_IN_WAIT);
+        if late || sign_in_of(pid, started).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Where the latest sign-in of Studio process `pid`, which started at `started`, stands, by its log.
+#[cfg(windows)]
+fn sign_in_of(pid: u32, started: std::time::SystemTime) -> Option<SignIn> {
+    let mine = format!("UIThreadNotifier for process '{pid}'");
+    let mut logs = studio_logs(started, started + LOG_DELAY).filter_map(|log| read_log(&log));
+    sign_in(&logs.find(|log| log.contains(&mine))?)
+}
 
 /// Where a Studio's latest sign-in stands: under way, or ended at that second since 1970.
 #[cfg(windows)]
@@ -958,8 +1117,19 @@ pub enum Opening {
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. The answer is the process it
-/// started, when it is known.
+/// started, when it is known. One opened just after another waits for that one's sign-in to begin.
 pub fn open(target: &str, opening: Opening) -> io::Result<Option<u32>> {
+    static LAST: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    #[cfg(windows)]
+    if let Some(pid) = last.take() {
+        await_sign_in(pid);
+    }
+    *last = start(target, opening)?;
+    Ok(*last)
+}
+
+fn start(target: &str, opening: Opening) -> io::Result<Option<u32>> {
     #[cfg(windows)]
     if opening == Opening::Unseen {
         let pid = platform::launch_unseen(target)?;
@@ -1045,6 +1215,36 @@ pub fn unseen(pid: u32) -> bool {
     }
 }
 
+/// A hidden Studio at rest (see `rest`), until this is dropped.
+pub struct Resting(u32);
+
+impl Drop for Resting {
+    fn drop(&mut self) {
+        wake(self.0);
+    }
+}
+
+/// Have a hidden Studio with nothing to do rest: it draws on, at a sliver of the processor (see the
+/// module doc). None where it is not hidden or runs a playtest, and off Windows, where nothing
+/// holds a process back.
+pub fn rest(pid: u32) -> Option<Resting> {
+    #[cfg(windows)]
+    return platform::rest(pid).then(|| Resting(pid));
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Let a Studio that rests run freely, as before it ends or shows; any other is as it was.
+pub fn wake(pid: u32) {
+    #[cfg(windows)]
+    platform::wake(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 /// Memory in bytes this Studio uses, with its playtest Studios; None where it cannot be read (off
 /// Windows). Read on demand only, never polled.
 pub fn memory(pid: u32) -> Option<u64> {
@@ -1072,6 +1272,29 @@ mod tests {
             assert_eq!(hidden(pid), Some(true), "nothing can show it");
         });
         assert!(!unseen(pid));
+    }
+
+    #[test]
+    fn a_resting_studio_is_held_back_until_woken_even_by_a_later_hangar() {
+        use std::os::windows::process::CommandExt;
+        // Stands in for a hidden Studio.
+        let mut ping = std::process::Command::new("ping");
+        ping.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000);
+        let mut studio = ping.spawn().unwrap();
+        let pid = studio.id();
+        assert!(rest(pid).is_none(), "one Hangar does not hold");
+        watch(pid);
+        let resting = rest(pid).unwrap();
+        assert!(platform::held_back(pid));
+        drop(resting);
+        assert!(!platform::held_back(pid));
+        std::mem::forget(rest(pid).unwrap());
+        platform::crash(pid);
+        assert!(platform::held_back(pid), "nothing let it go");
+        wake(pid);
+        assert!(!platform::held_back(pid), "found again by the next Hangar");
+        studio.kill().unwrap();
+        studio.wait().unwrap();
     }
 
     #[test]

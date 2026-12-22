@@ -10,7 +10,8 @@
 //! - Skills are not here: they live in each game's repo (`skills.rs`).
 //!
 //! Every model change saves right away: call `save` after changing keys or workspaces, `save_agent`
-//! after changing an agent, `append_event` after pushing an event. Each is a few small writes.
+//! after changing an agent, `append_event` after pushing an event. The running host calls them on
+//! its `Saver`, which writes on a thread of its own.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -21,7 +22,10 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, AgentId, Event, WorkspaceId, demo, skills};
+use crate::{Account, Agent, AgentId, CHANGED_NAMES, Event, EventKind, WorkspaceId, demo, skills};
+
+/// How many agent files are read at once. More gain nothing (see `spread` in hangar-sync).
+const READERS: usize = 8;
 
 /// A data folder holding a saved account.
 pub struct Store {
@@ -105,18 +109,12 @@ impl Store {
         let mut account: Account = serde_json::from_slice(without_bom(&bytes))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         account.migrate();
-        for workspace in &mut account.workspaces {
-            workspace.reload_skills();
-        }
+        account.reload_skills();
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
         // user queued before agents named their own work never ran: their files go (one that
         // cannot be removed now is left out the same way, never a reason not to load).
-        for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.extension() != Some(std::ffi::OsStr::new("jsonl")) {
-                continue;
-            }
-            match read_session(&path) {
+        for (path, saved) in self.read_sessions() {
+            match saved {
                 Some(Saved::Agent(workspace, agent)) => {
                     if let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace) {
                         workspace.agents.push(*agent);
@@ -132,6 +130,34 @@ impl Store {
             workspace.agents.sort_by_key(|agent| agent.id);
         }
         Ok(Some(account))
+    }
+
+    /// Every agent file and what it holds, None for one that cannot be read. Several are read at
+    /// once: a virus scanner looks into each file first, which after Windows starts takes 20 ms.
+    fn read_sessions(&self) -> Vec<(PathBuf, Option<Saved>)> {
+        // Listed whole first, as some are written back below.
+        let files = fs::read_dir(self.sessions()).into_iter().flatten().flatten().map(|entry| entry.path());
+        let files: Vec<PathBuf> = files.filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")).collect();
+        let threads = files.len().min(READERS);
+        let (files, sessions) = (Mutex::new(files.into_iter()), Mutex::new(Vec::new()));
+        let read = || loop {
+            let Some(path) = files.lock().unwrap_or_else(PoisonError::into_inner).next() else { return };
+            let saved = read_session(&path).map(|(saved, long)| {
+                // Written back once, so the next start does not read all of it again. A file that
+                // cannot be written now stays as it was and is cut again then.
+                if let (Saved::Agent(workspace, agent), true) = (&saved, long) {
+                    let _ = self.save_agent(*workspace, agent);
+                }
+                saved
+            });
+            sessions.lock().unwrap_or_else(PoisonError::into_inner).push((path, saved));
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(read);
+            }
+        });
+        sessions.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The saved account; on the first launch an empty one, saved, or with `HANGAR_DEMO` set the
@@ -180,7 +206,11 @@ impl Store {
     /// Writes account.json, unless it already holds `account` as this store last wrote it (agents
     /// are not in it, so their changes leave it as it is).
     pub fn save(&self, account: &Account) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(account)?;
+        self.write_account(serde_json::to_vec_pretty(account)?)
+    }
+
+    /// `save` of an account already encoded.
+    pub(crate) fn write_account(&self, bytes: Vec<u8>) -> io::Result<()> {
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         if *saved == bytes {
             return Ok(());
@@ -192,30 +222,30 @@ impl Store {
 
     /// Rewrites an agent's file: its header, then all its events.
     pub fn save_agent(&self, workspace: WorkspaceId, agent: &Agent) -> io::Result<()> {
-        let mut text = serde_json::to_vec(&Header { workspace, agent })?;
-        text.push(b'\n');
-        for event in agent.events.iter() {
-            serde_json::to_writer(&mut text, event)?;
-            text.push(b'\n');
-        }
-        write_atomic(&self.session(agent.id), &text)
+        self.write_agent(agent.id, &encode_agent(workspace, agent)?)
     }
 
-    /// Appends one event to an agent's file, which `save_agent` wrote first. A last line a crash
-    /// cut short is ended first, so it does not swallow this one.
+    pub(crate) fn write_agent(&self, agent: AgentId, file: &[u8]) -> io::Result<()> {
+        write_atomic(&self.session(agent), file)
+    }
+
+    /// Appends one event to an agent's file, which `save_agent` wrote first.
     pub fn append_event(&self, agent: AgentId, event: &Event) -> io::Result<()> {
+        self.append(agent, &encode_event(event)?)
+    }
+
+    /// Appends whole lines to an agent's file. A last line a crash cut short is ended first, so it
+    /// does not swallow the first of them.
+    pub(crate) fn append(&self, agent: AgentId, lines: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new().read(true).append(true).open(self.session(agent))?;
-        let mut line = Vec::new();
         let mut last = *b"\n";
         if file.seek(SeekFrom::End(-1)).is_ok() {
             file.read_exact(&mut last)?;
         }
         if last[0] != b'\n' {
-            line.push(b'\n');
+            file.write_all(b"\n")?;
         }
-        serde_json::to_writer(&mut line, event)?;
-        line.push(b'\n');
-        file.write_all(&line)
+        file.write_all(lines)
     }
 
     /// Deletes an agent's file.
@@ -227,6 +257,24 @@ impl Store {
     }
 }
 
+/// An agent's whole file: its header, then its events.
+pub(crate) fn encode_agent(workspace: WorkspaceId, agent: &Agent) -> serde_json::Result<Vec<u8>> {
+    let mut file = serde_json::to_vec(&Header { workspace, agent })?;
+    file.push(b'\n');
+    for event in agent.events.iter() {
+        serde_json::to_writer(&mut file, event)?;
+        file.push(b'\n');
+    }
+    Ok(file)
+}
+
+/// One event's line in its agent's file.
+pub(crate) fn encode_event(event: &Event) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// What an agent file holds.
 enum Saved {
     Agent(WorkspaceId, Box<Agent>),
@@ -234,23 +282,36 @@ enum Saved {
     Queued,
 }
 
-/// An agent file: the header, then events. A line that does not parse (a write cut short, or an
-/// event kind no longer kept, such as the old `queued`) is skipped.
-fn read_session(path: &Path) -> Option<Saved> {
+/// An agent file: the header, then events; and whether it holds events longer than are kept now (see
+/// `shorten`). A line that does not parse (a write cut short, or an event kind no longer kept, such
+/// as the old `queued`) is skipped.
+fn read_session(path: &Path) -> Option<(Saved, bool)> {
     // A crash can split a UTF-8 character. Skip that record, not all later events. A real I/O
     // error, however, must not load a partial history which the next save would write back.
     let mut lines = BufReader::new(fs::File::open(path).ok()?).split(b'\n');
     let header: serde_json::Value = serde_json::from_slice(&lines.next()?.ok()?).ok()?;
     if header["phase"] == "queued" {
-        return Some(Saved::Queued);
+        return Some((Saved::Queued, false));
     }
     let SavedHeader { workspace, mut agent } = serde_json::from_value(header).ok()?;
+    let mut long = false;
     for line in lines {
-        if let Ok(event) = serde_json::from_slice(&line.ok()?) {
+        if let Ok(mut event) = serde_json::from_slice(&line.ok()?) {
+            long |= shorten(&mut event);
             agent.events.push(event);
         }
     }
-    Some(Saved::Agent(workspace, Box::new(agent)))
+    Some((Saved::Agent(workspace, Box::new(agent)), long))
+}
+
+/// Cuts an event saved before `CHANGED_NAMES` to that many file names, and says whether it did.
+fn shorten(event: &mut Event) -> bool {
+    let EventKind::Changed { files, more, .. } = &mut event.kind else { return false };
+    let extra = files.len().saturating_sub(CHANGED_NAMES);
+    files.truncate(CHANGED_NAMES);
+    files.shrink_to_fit();
+    *more += extra;
+    extra > 0
 }
 
 /// A data file that could not be read, moved aside instead of being overwritten.
@@ -341,7 +402,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, Ask, Decision, Env, EventKind, Outcome, Rule, Status};
+    use crate::{Action, Ask, Decision, Env, Outcome, Rule, Status};
 
     #[test]
     fn the_account_round_trips() {
@@ -394,7 +455,7 @@ mod tests {
         assert_eq!(names.filter(|name| name.ends_with(".tmp")).collect::<Vec<_>>(), ["control-x.tmp"]);
     }
 
-    /// Retried, a read-only file would hold every save (and the hub's lock) for a second.
+    /// Retried, a read-only file would hold every save for a second.
     #[cfg(windows)]
     #[test]
     fn a_read_only_file_refuses_a_save_at_once() {
@@ -406,7 +467,8 @@ mod tests {
         fs::set_permissions(&path, permissions).unwrap();
         let started = std::time::Instant::now();
         assert!(write_atomic(&path, b"{\"keys\": []}").is_err());
-        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        // Well under the second retries take, with room for a slow disk.
+        assert!(started.elapsed() < Duration::from_millis(700), "{:?}", started.elapsed());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the temp file goes");
     }
 
@@ -448,6 +510,28 @@ mod tests {
 
         store.remove_agent(id).unwrap();
         assert_eq!(store.load().unwrap().unwrap().workspaces[0].agents.len(), order.len() - 1);
+    }
+
+    #[test]
+    fn a_long_list_of_changed_files_is_cut_once_and_keeps_its_count() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path().into());
+        let mut account = store.seed(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)).unwrap();
+        let (workspace, agent) = (account.workspaces[0].id, &mut account.workspaces[0].agents[0]);
+        let files: Vec<String> = (0..11_750).map(|i| format!("assets/file{i}.png")).collect();
+        let at = SystemTime::UNIX_EPOCH;
+        agent.events.push(Event { at, kind: EventKind::Changed { files, more: 0, added: 3, removed: 1 } });
+        store.save_agent(workspace, agent).unwrap();
+        let (id, long) = (agent.id, fs::metadata(store.session(agent.id)).unwrap().len());
+        for _ in 0..2 {
+            let loaded = store.load().unwrap().unwrap();
+            let agent = loaded.workspaces[0].agents.iter().find(|a| a.id == id).unwrap();
+            let EventKind::Changed { files, more, added: 3, removed: 1 } = &agent.events.last().unwrap().kind else {
+                panic!()
+            };
+            assert_eq!((files.len(), *more, files[0].as_str()), (CHANGED_NAMES, 11_550, "assets/file0.png"));
+            assert!(fs::metadata(store.session(id)).unwrap().len() < long / 20, "written back shorter");
+        }
     }
 
     #[test]

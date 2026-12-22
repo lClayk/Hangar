@@ -11,7 +11,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
@@ -26,7 +26,7 @@ use hangar_control::{
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
-    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
+    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Saver, Settings, SkillScope, Snapshot, Store,
     Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId,
     discover, pick_key, pick_key_for, skills,
 };
@@ -68,13 +68,15 @@ const WORK_IN_IT: &str = "Once it connects, use lane open with its number from s
 
 pub struct Hub {
     state: Mutex<State>,
+    /// A lane in `State::closing` closed.
+    lane_closed: Condvar,
     /// The last thing that went wrong, shown in a banner until dismissed. Its own lock, so a save
     /// that fails under the state lock can still report it.
     notice: Mutex<Option<String>>,
     /// The error the last window action (a sync, resolve, import, or a Studio shown or hidden) set
     /// as the notice, so the next one clears that and leaves any other notice up.
     failed: Mutex<Option<String>>,
-    store: Store,
+    store: Saver,
     engine: Arc<Engine>,
     /// The data folder the engine and the bridge install keep their files in.
     data: PathBuf,
@@ -154,6 +156,8 @@ struct State {
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
+    /// The lanes `close_lanes` closes now, whose Studios go once what lives only there is saved.
+    closing: HashSet<TargetId>,
 }
 
 /// A file preview left open by a session that ended, with who in it opened the window.
@@ -233,16 +237,20 @@ struct Session {
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
     default_env: Option<Env>,
-    /// The background diff refresh Studio calls ask for (`refresh_diff_soon`).
+    /// The background diff refresh calls ask for (`refresh_diff_soon`).
     diffing: Diffing,
-    /// When the last background diff refresh started (see `DIFF_GAP`).
-    diff_started: Option<Instant>,
+    /// When the next background diff refresh may start (see `DIFF_GAP`).
+    diff_due: Option<Instant>,
     /// When the diff last recorded was started, so an older one finishing later never replaces it.
     diffed: Option<Instant>,
 }
 
+/// The most a lane that is opened again waits for its Studio to close (see `Hub::await_close`).
+const LANE_CLOSE: Duration = Duration::from_secs(60);
+
 /// The least time between two background diff refreshes of a session (`Hub::refresh_diff_soon`):
-/// each runs git twice, and a busy agent makes several Studio calls a second.
+/// each runs git twice, and a busy agent makes several Studio calls a second. In a folder where one
+/// takes long, ten times as long as it took.
 const DIFF_GAP: Duration = Duration::from_secs(5);
 
 /// Whether a background diff refresh runs for a session, and whether another was asked for
@@ -568,11 +576,18 @@ impl Hub {
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
             engine.set_hidden_desktop(settings.hidden_desktop);
+            engine.set_rest_all(settings.rest_all_studios);
             engine.set_open_scripts(settings.open_scripts);
             let saved = me.clone();
             engine.on_saved(move |target, said| {
                 if let Some(hub) = saved.upgrade() {
                     hub.lane_saved(target, said);
+                }
+            });
+            let saving = me.clone();
+            let store = Saver::new(store, move |agent, error| {
+                if let Some(hub) = saving.upgrade() {
+                    hub.not_saved(agent, &error);
                 }
             });
             let state = State {
@@ -584,9 +599,11 @@ impl Hub {
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
+                closing: HashSet::new(),
             };
             Hub {
                 state: Mutex::new(state),
+                lane_closed: Condvar::new(),
                 notice: Mutex::new(None),
                 failed: Mutex::new(None),
                 store,
@@ -673,6 +690,22 @@ impl Hub {
         {
             self.save_failed(format!("Could not save {}: {error}", state.account.workspaces[w].agents[a].title));
         }
+    }
+
+    /// The saver could not write an agent's file, or account.json.
+    fn not_saved(&self, agent: Option<AgentId>, error: &std::io::Error) {
+        let title = |id| {
+            let state = self.lock();
+            let mut agents = state.account.workspaces.iter().flat_map(|w| &w.agents);
+            agents.find(|a| a.id == id).map(|a| a.title.clone())
+        };
+        self.save_failed(match agent.map(title) {
+            None => format!("Could not save your keys and games: {error}"),
+            Some(Some(title)) => format!("Could not save {title}: {error}"),
+            // It is out of the list, so its file was to go.
+            Some(None) => format!("Could not remove an agent's file: {error}"),
+        });
+        (self.changed)();
     }
 
     /// Shows a failed save in the banner, and logs it unless it is the one shown already, so a
@@ -1235,9 +1268,7 @@ impl Hub {
                 }
                 Applied::Removed(agents) => {
                     for agent in agents {
-                        if let Err(error) = self.store.remove_agent(*agent) {
-                            self.set_notice(format!("Could not remove an agent's file: {error}"));
-                        }
+                        self.store.remove_agent(*agent);
                     }
                     self.save(&state);
                 }
@@ -1521,6 +1552,7 @@ impl Hub {
         self.engine.set_keep_cursor(settings.keep_cursor);
         self.engine.set_mute_hidden(!settings.hidden_sound);
         self.engine.set_hidden_desktop(settings.hidden_desktop);
+        self.engine.set_rest_all(settings.rest_all_studios);
         self.engine.set_open_scripts(settings.open_scripts);
         let (lanes, places) = {
             let mut state = self.lock();
@@ -1871,8 +1903,12 @@ impl Hub {
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
             for lane in unused {
-                if hub.lock().sessions.values().any(|s| s.works_in(&lane)) {
-                    continue;
+                {
+                    let mut state = hub.lock();
+                    if state.sessions.values().any(|s| s.works_in(&lane)) {
+                        continue;
+                    }
+                    state.closing.insert(lane.clone());
                 }
                 match &lane.lane {
                     Some(name) => match hub.engine.remove_lane(&lane.place, name) {
@@ -1884,8 +1920,17 @@ impl Hub {
                     // A place's own Studio stays open; only its agents' cursor choice goes.
                     None => _ = hub.engine.set_agent_keep_cursor(&lane, None),
                 }
+                hub.lock().closing.remove(&lane);
+                hub.lane_closed.notify_all();
             }
         });
+    }
+
+    /// Waits for a close of `lane` that began before the session took it, so it opens a Studio of its
+    /// own rather than find one that goes a moment later.
+    fn await_close(&self, lane: &TargetId) {
+        let closing = |state: &mut State| state.closing.contains(lane);
+        drop(self.lane_closed.wait_timeout_while(self.lock(), LANE_CLOSE, closing));
     }
 
     /// At launch, off this thread: gives the engine every place, so what a place keeps (its journal,
@@ -1926,6 +1971,7 @@ impl Hub {
     /// to come back to (see `start_places`).
     pub fn shutdown(&self, quit: bool) {
         self.engine.shutdown(quit);
+        self.store.flush();
     }
 
     /// The live sessions using Hangar at `now`, by their current entry's title: a call of theirs
@@ -2255,9 +2301,7 @@ impl Hub {
             let entry = &mut state.account.workspaces[w].agents[a];
             if !entry.started && entry.idle() {
                 state.account.workspaces[w].agents.remove(a);
-                if let Err(error) = self.store.remove_agent(agent) {
-                    self.set_notice(format!("Could not remove an agent's file: {error}"));
-                }
+                self.store.remove_agent(agent);
             } else {
                 entry.leave(now);
                 self.save_agent(state, workspace, agent);
@@ -2546,7 +2590,8 @@ impl Hub {
         s.diffed = Some(started);
         let Some((w, a)) = find(&state.account, workspace, agent) else { return };
         let events = &mut state.account.workspaces[w].agents[a].events;
-        let changed = EventKind::Changed { files: diff.files, added: diff.added, removed: diff.removed };
+        let lanes::DiffStats { files, more, added, removed } = diff;
+        let changed = EventKind::Changed { files, more, added, removed };
         let last = events.iter().rev().find(|e| matches!(e.kind, EventKind::Changed { .. }));
         let same = last.is_some_and(|e| e.kind == changed);
         let nothing = matches!(&changed, EventKind::Changed { files, .. } if files.is_empty());
@@ -2567,9 +2612,9 @@ impl Hub {
         (self.changed)();
     }
 
-    /// `refresh_diff` on a thread of its own, so Studio calls never wait on git (two runs of it,
-    /// 100 ms or more each). One runs per session at a time, `DIFF_GAP` after the one before; asked
-    /// again meanwhile, it runs once more.
+    /// `refresh_diff` on a thread of its own, so calls never wait on git (two runs of it, 100 ms or
+    /// more each, and seconds in a folder with thousands of new files). One runs per session at a
+    /// time, `DIFF_GAP` or more after the one before; asked again meanwhile, it runs once more.
     fn refresh_diff_soon(&self, session: SessionId) {
         {
             let mut state = self.lock();
@@ -2587,7 +2632,7 @@ impl Hub {
                     let Some(hub) = hub.upgrade() else { return };
                     let state = hub.lock();
                     let Some(s) = state.sessions.get(&session) else { return };
-                    s.diff_started.map_or(Duration::ZERO, |at| DIFF_GAP.saturating_sub(at.elapsed()))
+                    s.diff_due.map_or(Duration::ZERO, |due| due.saturating_duration_since(Instant::now()))
                 };
                 std::thread::sleep(wait);
                 let Some(hub) = hub.upgrade() else { return };
@@ -2595,11 +2640,14 @@ impl Hub {
                     // What was asked while it waited, this run covers.
                     let mut state = hub.lock();
                     let Some(s) = state.sessions.get_mut(&session) else { return };
-                    (s.diffing, s.diff_started) = (Diffing::Running, Some(Instant::now()));
+                    s.diffing = Diffing::Running;
                 }
+                let started = Instant::now();
                 hub.refresh_diff(session);
+                let gap = DIFF_GAP.max(started.elapsed() * 10);
                 let mut state = hub.lock();
                 let Some(s) = state.sessions.get_mut(&session) else { return };
+                s.diff_due = Some(started + gap);
                 if s.diffing != Diffing::Again {
                     s.diffing = Diffing::Idle;
                     return;
@@ -2984,7 +3032,7 @@ impl Handler for Hub {
                 lanes: own.map(|lane| (None, lane)).into_iter().chain(lanes).collect(),
                 previews,
                 diffing: Diffing::Idle,
-                diff_started: None,
+                diff_due: None,
                 diffed: None,
             };
             registered.places = self.place_infos(&state, &session_state);
@@ -3077,7 +3125,11 @@ impl Handler for Hub {
     }
 
     fn task(&self, session: SessionId, call: SetTask) -> Result<String, ControlError> {
-        self.refresh_diff(session);
+        // A task that ends has all it changed.
+        match call.outcome {
+            Some(_) => self.refresh_diff(session),
+            None => self.refresh_diff_soon(session),
+        }
         let title = call.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         if title.as_ref().is_some_and(|title| title.chars().count() > MAX_TITLE) {
             return Err(ControlError::bad(format!("A title is at most {MAX_TITLE} characters.")));
@@ -3158,7 +3210,7 @@ impl Handler for Hub {
     }
 
     fn request(&self, session: SessionId, mut call: ActionRequest) -> Result<ActionReply, ControlError> {
-        self.refresh_diff(session);
+        self.refresh_diff_soon(session);
         let mut state = self.lock();
         let (workspace, agent) = self.working(&mut state, session)?;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
@@ -3458,7 +3510,11 @@ impl Handler for Hub {
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
-        self.refresh_diff(session);
+        // A lane that closes has all that changed there.
+        match call {
+            LaneCall::Close { .. } => self.refresh_diff(session),
+            _ => self.refresh_diff_soon(session),
+        }
         self.moved(&mut self.lock(), session)?;
         let owner = caller();
         let (place, hidden, keep_cursor, separate) = match call {
@@ -3578,6 +3634,7 @@ impl Handler for Hub {
             )
         };
         let (before, was, workspace, agent, held) = previous;
+        self.await_close(&lane.target);
         let opened = (|| -> Result<(StudioState, Option<String>), String> {
             // The place's own Studio is the user's: it stays as they left it, shown or hidden, and
             // open. One the user has not open opens shown, as the window's Open in Studio does.
@@ -4006,7 +4063,7 @@ impl Hub {
                 lanes: BTreeMap::new(),
                 previews: BTreeMap::new(),
                 diffing: Diffing::Idle,
-                diff_started: None,
+                diff_due: None,
                 diffed: None,
             };
             state.sessions.insert(session, s);
@@ -6314,7 +6371,7 @@ mod tests {
 
     #[test]
     fn a_session_lists_once_it_starts_a_task_and_settles_when_it_moves_on_or_leaves() {
-        let (_dir, hub) = hub();
+        let (dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
         let game = folder(&hub, 0);
         let session = register(&hub, &game).unwrap().session;
@@ -6380,7 +6437,11 @@ mod tests {
         // The process exits: the unfinished task ends, the finished one stays done, both settle.
         hub.end(session, EndSession).unwrap();
         assert_eq!((entry(first), entry(second)), ((true, false), (true, false)));
-        let saved = hub.store.load().unwrap().unwrap();
+        let on_disk = || {
+            hub.store.flush();
+            Store::new(dir.path().join("data")).load().unwrap().unwrap()
+        };
+        let saved = on_disk();
         let phase = |id: AgentId| saved.workspaces[0].agents.iter().find(|a| a.id == id).map(|a| a.phase);
         assert_eq!((phase(first), phase(second)), (Some(Phase::Done), Some(Phase::Ended)));
         let EventKind::Approval(approval) =
@@ -6394,10 +6455,7 @@ mod tests {
         let idle = register(&hub, &game).unwrap().session;
         hub.end(idle, EndSession).unwrap();
         assert!(hub.lock().account.workspaces[0].agents.iter().all(|a| a.id.0 != idle.0));
-        assert!(
-            phase(AgentId(idle.0)).is_none()
-                && hub.store.load().unwrap().unwrap().workspaces[0].agents.iter().all(|a| a.id.0 != idle.0)
-        );
+        assert!(phase(AgentId(idle.0)).is_none() && on_disk().workspaces[0].agents.iter().all(|a| a.id.0 != idle.0));
     }
 
     #[test]
@@ -6782,6 +6840,8 @@ mod tests {
             (workspace, place)
         };
         let idle = register(&hub, &game).unwrap().session;
+        // As quitting does: a diff refresh of its own thread may keep the hub past the drop.
+        hub.store.flush();
         drop(hub);
         let store = Store::new(dir.path().join("data"));
         let (account, _) = Hub::load(&store).unwrap();

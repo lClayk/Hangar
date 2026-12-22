@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use rbx_dom_weak::Ustr;
 use rbx_dom_weak::types::Variant;
 
 use crate::snapshot::{Node, attribute_text};
@@ -48,7 +49,7 @@ fn make_id(parent: &str, name: &str, class: &str, n: u32) -> Id {
 const APART: [&str; 2] = ["Source", "MaterialColors"];
 
 fn same_except_apart(a: &Node, b: &Node) -> bool {
-    let kept = |(k, _): &(&String, &Variant)| !APART.contains(&k.as_str());
+    let kept = |(k, _): &(&Ustr, &Variant)| !APART.contains(&k.as_str());
     a.props.iter().filter(kept).eq(b.props.iter().filter(kept))
 }
 
@@ -65,12 +66,12 @@ fn by_properties(class: &str) -> bool {
 /// (`Lighting.Technology`) is an error: the place file takes it, an open Studio cannot. The bridge
 /// fails a patch with a key Studio still refuses (a MeshPart's `MeshId`).
 fn shared_keys(old: &Node, new: &Node, errors: &mut Vec<String>) -> Vec<String> {
-    let differs = |(key, value): &(&String, &Variant)| {
+    let differs = |(key, value): &(&Ustr, &Variant)| {
         !NEVER_REPLACE.contains(&key.as_str())
             && !matches!(value, Variant::Ref(_))
             && old.props.get(key) != Some(*value)
     };
-    let changed = new.props.iter().filter(differs).map(|(key, _)| key.clone());
+    let changed = new.props.iter().filter(differs).map(|(key, _)| key.to_string());
     let (keys, unwritable): (Vec<String>, Vec<String>) = changed.partition(|key| value::scriptable(&new.class, key));
     for key in unwritable {
         errors.push(format!(
@@ -107,7 +108,7 @@ fn needs_replace(old: &Node, new: &Node) -> bool {
     fn of<'n>(node: &'n Node, key: &str) -> Option<&'n Variant> {
         node.props.get(key).or_else(|| writeback::default(&node.class, key))
     }
-    let keys: BTreeSet<&String> = old.props.keys().chain(new.props.keys()).collect();
+    let keys: BTreeSet<&Ustr> = old.props.keys().chain(new.props.keys()).collect();
     keys.into_iter().any(|key| {
         !NEVER_REPLACE.contains(&key.as_str())
             && value::saved_unwritable(&new.class, key)
@@ -156,7 +157,7 @@ fn shared_attributes(old: &Node, new: &Node, errors: &mut Vec<String>) -> Option
     let mut stand_in = Node::new(&new.name, "Folder");
     for key in ON_STAND_IN {
         if let Some(value) = new.props.get(key) {
-            stand_in.props.insert(key.to_string(), value.clone());
+            stand_in.props.insert(key.into(), value.clone());
         }
     }
     dom::model(&stand_in, None, false).map_err(|e| errors.push(format!("{}: {e}", new.name))).ok()

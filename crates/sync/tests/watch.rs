@@ -26,6 +26,40 @@ fn changes_arrive_in_batches_without_ignored_writes() {
     assert!(!seen.contains(&ours), "{seen:?}");
 }
 
+/// Each Studio tool call settles first, so it must be both certain and quick.
+#[test]
+fn settling_delivers_every_change_made_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::path::absolute(dir.path()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let watcher = Watcher::new(vec![root.clone()], move |paths| {
+        let _ = tx.send(paths);
+    })
+    .unwrap();
+    // Another file rewritten all the while keeps the watcher's threads busy.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noise = std::thread::spawn({
+        let (noisy, stop) = (root.join("tool.log"), stop.clone());
+        move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(&noisy, "tick").unwrap();
+            }
+        }
+    });
+    let mut late = Vec::new();
+    for n in 0..if cfg!(windows) { 500 } else { 20 } {
+        let file = root.join(format!("Edit{}.luau", n % 7));
+        std::fs::write(&file, format!("return {n}")).unwrap();
+        watcher.settle();
+        if !rx.try_iter().flatten().any(|path: std::path::PathBuf| path == file) {
+            late.push(n);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    noise.join().unwrap();
+    assert!(late.is_empty(), "{late:?}");
+}
+
 #[test]
 fn a_file_rewritten_nonstop_does_not_hold_back_other_changes() {
     let dir = tempfile::tempdir().unwrap();

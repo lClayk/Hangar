@@ -4,11 +4,14 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+use rustc_hash::FxHashMap;
 
 use crate::project::{Meta, Project};
-use crate::snapshot::Node;
+use crate::snapshot::{Dialect, Middleware, Node, parse};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
@@ -17,6 +20,57 @@ pub(crate) enum Kind {
     /// A directory a symlink or junction in its folder's listing leads to, which may hold that
     /// folder (see `Builder::linked`).
     Link,
+}
+
+/// A directory's entries, sorted by name. Names that are not UTF-8 are skipped.
+#[derive(Default)]
+pub(crate) struct Listing {
+    entries: Vec<(String, Kind)>,
+    /// The names in lowercase, made when a name that is not one of them is first asked for.
+    lower: OnceLock<HashSet<String>>,
+}
+
+impl std::ops::Deref for Listing {
+    type Target = [(String, Kind)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl Listing {
+    pub fn read(dir: &Path) -> Listing {
+        let mut entries: Vec<(String, Kind)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let kind = match entry.file_type().ok()? {
+                    kind if kind.is_dir() => Kind::Dir,
+                    kind if kind.is_symlink() && entry.path().is_dir() => Kind::Link,
+                    _ => Kind::File,
+                };
+                Some((name, kind))
+            })
+            .collect();
+        entries.sort();
+        Listing { entries, lower: OnceLock::new() }
+    }
+
+    /// Whether the disk may still find `name`, which no entry is called: in another case, as on
+    /// Windows and macOS. Anything else is not there, without asking the disk.
+    fn may_find(&self, name: &str) -> bool {
+        let lower = || self.entries.iter().map(|(name, _)| name.to_lowercase()).collect();
+        !name.is_ascii() || self.lower.get_or_init(lower).contains(&name.to_ascii_lowercase())
+    }
+}
+
+/// A file as read from the disk: what it parsed to, or why it did not.
+pub(crate) type Read = io::Result<Result<Parsed, String>>;
+
+pub(crate) fn read(path: &Path, how: Middleware, dialect: Dialect) -> Read {
+    std::fs::read(path).map(|bytes| parse(how, dialect, path, &bytes))
 }
 
 /// A file's parsed content.
@@ -48,7 +102,7 @@ struct FileEntry {
 pub(crate) struct Subtree {
     /// The project files being loaded when it was built (see `Builder::loading`): their rules
     /// made it, so only a build at the same place takes it.
-    pub stack: Vec<PathBuf>,
+    pub stack: Arc<Vec<PathBuf>>,
     pub node: Arc<Node>,
     pub errors: Vec<(PathBuf, String)>,
     /// Made from a file, which a meta file beside it (`Door.meta.json`) also describes.
@@ -69,16 +123,25 @@ pub(crate) enum Reach {
 
 #[derive(Default)]
 pub(crate) struct Vfs {
-    kinds: HashMap<PathBuf, Option<Kind>>,
-    dirs: HashMap<PathBuf, Arc<Vec<(String, Kind)>>>,
-    files: HashMap<PathBuf, FileEntry>,
+    kinds: FxHashMap<PathBuf, Option<Kind>>,
+    dirs: FxHashMap<PathBuf, Arc<Listing>>,
+    files: FxHashMap<PathBuf, FileEntry>,
     /// Usually empty. Reporting a save should not visit every successfully parsed file.
     errors: HashMap<PathBuf, String>,
     /// Directories and files whose subtree reads no project file, by path.
-    subtrees: HashMap<PathBuf, Subtree>,
+    subtrees: FxHashMap<PathBuf, Subtree>,
     /// The subtrees the current build took: their files stay cached though it never loaded them.
     reused: Vec<PathBuf>,
+    /// Files read ahead of the current build asking for them (see `Builder::read_ahead`), with how.
+    ahead: FxHashMap<PathBuf, (Middleware, Box<Read>)>,
+    /// How many paths the last invalidation was of.
+    changed: usize,
+    /// The current build may read many files.
+    many: bool,
 }
+
+/// From this many changed files on, they are read ahead.
+const MANY: usize = 8;
 
 /// A normalized path's bytes: comparing them at separators matches `starts_with`, and hashing
 /// bytes is far cheaper than hashing a Path's components.
@@ -204,10 +267,14 @@ impl Vfs {
     pub fn kind(&mut self, path: &Path) -> Option<Kind> {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
             && let Some(list) = self.dirs.get(parent)
-            && let Ok(at) = list.binary_search_by(|(n, _)| n.as_str().cmp(name))
         {
-            let kind = &list[at].1;
-            return Some(*kind);
+            match list.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+                Ok(at) => return Some(list[at].1),
+                // Most scripts have no meta file, and asking the disk about each took as long as
+                // reading them.
+                Err(_) if !list.may_find(name) => return None,
+                Err(_) => {}
+            }
         }
         *self.kinds.entry(path.to_path_buf()).or_insert_with(|| {
             let meta = std::fs::metadata(path).ok()?;
@@ -215,41 +282,47 @@ impl Vfs {
         })
     }
 
-    /// A directory's entries, sorted by name. Names that are not UTF-8 are skipped.
-    pub fn list(&mut self, dir: &Path) -> Arc<Vec<(String, Kind)>> {
-        self.dirs
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| {
-                let mut entries: Vec<(String, Kind)> = std::fs::read_dir(dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name().into_string().ok()?;
-                        let kind = match entry.file_type().ok()? {
-                            kind if kind.is_dir() => Kind::Dir,
-                            kind if kind.is_symlink() && entry.path().is_dir() => Kind::Link,
-                            _ => Kind::File,
-                        };
-                        Some((name, kind))
-                    })
-                    .collect();
-                entries.sort();
-                Arc::new(entries)
-            })
-            .clone()
+    /// A directory's entries.
+    pub fn list(&mut self, dir: &Path) -> Arc<Listing> {
+        self.dirs.entry(dir.to_path_buf()).or_insert_with(|| Arc::new(Listing::read(dir))).clone()
     }
 
-    /// The file's parsed content: cached, or read and parsed now. `None` when it does not exist, or
-    /// has never parsed.
-    pub fn load(&mut self, path: &Path, parse: impl FnOnce(&[u8]) -> Result<Parsed, String>) -> Option<Arc<Parsed>> {
+    /// Whether the current build may read enough files for reading them ahead to pay.
+    pub fn reads_many(&self) -> bool {
+        self.many
+    }
+
+    /// A directory's entries, when they are cached.
+    pub fn listed(&self, dir: &Path) -> Option<&Arc<Listing>> {
+        self.dirs.get(dir)
+    }
+
+    /// Whether the current build takes the directory or file `path` as it is cached, without reading it.
+    pub fn has(&self, path: &Path, stack: &[PathBuf]) -> bool {
+        self.subtrees.get(path).is_some_and(|s| *s.stack == stack) || self.files.get(path).is_some_and(|e| e.fresh)
+    }
+
+    /// Takes a directory's entries read ahead.
+    pub fn list_ahead(&mut self, dir: PathBuf, list: Arc<Listing>) {
+        self.dirs.insert(dir, list);
+    }
+
+    /// Takes a file read ahead as `how`, for `load`.
+    pub fn read_ahead(&mut self, path: PathBuf, how: Middleware, read: Box<Read>) {
+        self.ahead.insert(path, (how, read));
+    }
+
+    /// The content of the file, parsed as `how`: cached, or read and parsed now. `None` when it does
+    /// not exist, or has never parsed.
+    pub fn load(&mut self, path: &Path, how: Middleware, dialect: Dialect) -> Option<Arc<Parsed>> {
         if let Some(entry) = self.files.get_mut(path).filter(|e| e.fresh) {
             entry.used = true;
             return entry.parsed.clone();
         }
-        let result = match std::fs::read(path) {
-            Ok(bytes) => parse(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let ahead = self.ahead.remove(path).filter(|(as_, _)| *as_ == how);
+        let result = match ahead.map_or_else(|| read(path, how, dialect), |(_, read)| *read) {
+            Ok(parsed) => parsed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.files.remove(path);
                 self.errors.remove(path);
                 return None;
@@ -278,6 +351,7 @@ impl Vfs {
     /// the usual change, touches only their entries; anything else takes one pass over the cache
     /// for the whole batch: a checkout touching hundreds of files must not scan it once per file.
     pub fn invalidate(&mut self, paths: &[PathBuf]) -> Reach {
+        self.changed = paths.len();
         let project = paths.iter().any(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(crate::is_project_file));
         if !project && !paths.is_empty() && paths.iter().all(|p| self.files.contains_key(p) && p.is_file()) {
             let mut beside: HashSet<&Path> = HashSet::new();
@@ -339,11 +413,14 @@ impl Vfs {
             self.files.values_mut().for_each(|e| e.used = false);
         }
         self.reused.clear();
+        self.ahead.clear();
+        self.many = reach != Reach::Files || self.changed >= MANY;
     }
 
     /// Ends a build: drops the files it did not load (keeping those under a subtree it took), and
     /// the texts no tree holds any more. After a build of `Reach::Files` no file stopped being read.
     pub fn prune(&mut self, reach: Reach) {
+        self.ahead.clear();
         if reach != Reach::Files {
             let reused = Within::new(self.reused.iter().map(PathBuf::as_path));
             self.files.retain(|p, e| e.used || reused.holds(p));
@@ -355,7 +432,7 @@ impl Vfs {
     /// The subtree of the directory or file `path` from an earlier build, when nothing it read
     /// changed since and it was built with the same project files loading.
     pub fn subtree(&mut self, path: &Path, stack: &[PathBuf]) -> Option<&Subtree> {
-        let subtree = self.subtrees.get(path).filter(|s| s.stack == stack)?;
+        let subtree = self.subtrees.get(path).filter(|s| *s.stack == stack)?;
         self.reused.push(path.to_path_buf());
         // A file's node also read the meta file beside it.
         self.reused.extend(subtree.node.meta.clone());
@@ -384,6 +461,22 @@ mod tests {
         let other = intern(&mut texts, 7, "return 2");
         assert_eq!(&*other, "return 2");
         assert!(Arc::ptr_eq(&original, &intern(&mut texts, 7, "return 1")));
+    }
+
+    #[test]
+    fn a_name_no_listing_holds_is_not_asked_of_the_disk_unless_in_another_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Door.luau"), "").unwrap();
+        let mut vfs = Vfs::default();
+        assert_eq!(vfs.list(dir.path()).len(), 1);
+        std::fs::write(dir.path().join("Door.meta.json"), "").unwrap();
+        assert_eq!(vfs.kind(&dir.path().join("Door.meta.json")), None, "as listed");
+        assert_eq!(vfs.kind(&dir.path().join("Door.luau")), Some(Kind::File));
+        let other = dir.path().join("door.LUAU");
+        assert_eq!(vfs.kind(&other).is_some(), other.exists(), "as the disk finds it");
+        assert_eq!(vfs.invalidate(&[dir.path().join("Door.meta.json")]), Reach::More);
+        vfs.list(dir.path());
+        assert_eq!(vfs.kind(&dir.path().join("Door.meta.json")), Some(Kind::File));
     }
 
     #[test]
