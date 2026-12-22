@@ -21,6 +21,9 @@ struct TestHost {
     bridges_changed: std::sync::atomic::AtomicUsize,
     /// See `Host::sets_place_ids`.
     sets_place_ids: std::sync::atomic::AtomicBool,
+    /// Whether its Studios can rest, and how many do now (see `Host::rest`).
+    rests: std::sync::atomic::AtomicBool,
+    resting: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TestHost {
@@ -28,6 +31,15 @@ impl TestHost {
         let places = self.places.lock().unwrap();
         let found = places.iter().find(|(id, name, _)| *id == place_id && (*id != 0 || name.as_deref() == place_name));
         found.map(|(_, _, target)| target.clone())
+    }
+}
+
+/// A Studio at rest, until dropped.
+struct Rests(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Rests {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -59,6 +71,12 @@ impl Host for Arc<TestHost> {
     }
     fn bridges_changed(&self) {
         self.bridges_changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn rest(&self, _: u64) -> Option<Box<dyn Send>> {
+        self.rests.load(std::sync::atomic::Ordering::SeqCst).then(|| {
+            self.resting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(Rests(Arc::clone(&self.resting))) as Box<dyn Send>
+        })
     }
     fn sets_place_ids(&self) -> bool {
         self.sets_place_ids.load(std::sync::atomic::Ordering::SeqCst)
@@ -1626,6 +1644,56 @@ fn a_bridge_hears_a_keep_cursor_change_at_once() {
     server.recheck_keep_cursor();
     assert_eq!(held.join().unwrap()["keepCursor"], false, "a recheck ends the held poll");
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// An idle Studio draws at full speed for nobody, so it rests between the things it is asked.
+#[test]
+fn a_studio_with_nothing_to_do_rests_until_it_hears_something() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost::default());
+    host.rests.store(true, Ordering::SeqCst);
+    let server = Server::new(dir.path().join("data"), Arc::clone(&host));
+    let resting = || host.resting.load(Ordering::SeqCst);
+    let hold = |playtest: Option<&str>| {
+        let playtest = playtest.map(str::to_string);
+        let status = Reported { bridge: Some(WAKE_BRIDGE), playtest, ..Reported::default() };
+        let (server, poll) = (Arc::clone(&server), Poll { status, ..poll(0, Some(FILE), Context::Edit) });
+        std::thread::spawn(move || server.poll_bridge(1, poll, None))
+    };
+    let until = |done: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    hold(None).join().unwrap();
+    assert_eq!(resting(), 0, "it only just connected");
+
+    let held = hold(None);
+    until(&|| resting() == 1);
+    server.link.nudge(1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(resting(), 1, "nothing new for it");
+    let asked = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.link.run(1, "inspect", json!({}), Duration::from_secs(1)))
+    };
+    assert_eq!(held.join().unwrap()["command"]["action"], "inspect");
+    assert_eq!(resting(), 0, "awake before it hears the command");
+    let held = hold(None);
+    std::thread::sleep(REST_AFTER * 3);
+    assert_eq!(resting(), 0, "its command still runs");
+    assert!(asked.join().unwrap().is_err());
+    server.wake(1);
+    held.join().unwrap();
+
+    let held = hold(Some("play"));
+    std::thread::sleep(REST_AFTER * 3);
+    assert_eq!(resting(), 0, "a playtest runs");
+    server.wake(1);
+    held.join().unwrap();
 }
 
 /// A bridge that says when its report changed is held long and ends its held poll itself; a
