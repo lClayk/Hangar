@@ -1023,11 +1023,8 @@ const SIGN_IN_YOUNG: std::time::Duration = std::time::Duration::from_secs(5);
 pub fn settle_sign_in(pid: u32) {
     let Some(started) = started(pid) else { return };
     let until = std::time::Instant::now() + SIGN_IN_WAIT;
-    let mine = format!("UIThreadNotifier for process '{pid}'");
     loop {
-        let log =
-            studio_logs(started, started + LOG_DELAY).filter_map(|log| read_log(&log)).find(|log| log.contains(&mine));
-        let state = log.as_deref().and_then(sign_in);
+        let state = sign_in_of(pid, started);
         let young = started.elapsed().is_ok_and(|age| age < SIGN_IN_YOUNG);
         match state {
             Some(SignIn::Ended(at)) => {
@@ -1047,6 +1044,29 @@ pub fn settle_sign_in(pid: u32) {
 /// Off Windows, where Studio's logs are not read, nothing to wait for.
 #[cfg(not(windows))]
 pub fn settle_sign_in(_pid: u32) {}
+
+/// Wait until Studio process `pid`, just opened, begins to sign in, or ends. Two Studios signing in at
+/// once each have Roblox replace the credential they share (see `settle_sign_in`): the one left with
+/// the older is refused, and signs out. Signing in takes a second and the next Studio needs several to
+/// get there, so it may open as this one begins.
+#[cfg(windows)]
+fn await_sign_in(pid: u32) {
+    while let Some(started) = started(pid) {
+        let late = started.elapsed().is_ok_and(|age| age >= SIGN_IN_WAIT);
+        if late || sign_in_of(pid, started).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Where the latest sign-in of Studio process `pid`, which started at `started`, stands, by its log.
+#[cfg(windows)]
+fn sign_in_of(pid: u32, started: std::time::SystemTime) -> Option<SignIn> {
+    let mine = format!("UIThreadNotifier for process '{pid}'");
+    let mut logs = studio_logs(started, started + LOG_DELAY).filter_map(|log| read_log(&log));
+    sign_in(&logs.find(|log| log.contains(&mine))?)
+}
 
 /// Where a Studio's latest sign-in stands: under way, or ended at that second since 1970.
 #[cfg(windows)]
@@ -1097,8 +1117,19 @@ pub enum Opening {
 }
 
 /// Open `target`, a place file or a roblox-studio: link, in Studio. The answer is the process it
-/// started, when it is known.
+/// started, when it is known. One opened just after another waits for that one's sign-in to begin.
 pub fn open(target: &str, opening: Opening) -> io::Result<Option<u32>> {
+    static LAST: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    #[cfg(windows)]
+    if let Some(pid) = last.take() {
+        await_sign_in(pid);
+    }
+    *last = start(target, opening)?;
+    Ok(*last)
+}
+
+fn start(target: &str, opening: Opening) -> io::Result<Option<u32>> {
     #[cfg(windows)]
     if opening == Opening::Unseen {
         let pid = platform::launch_unseen(target)?;
