@@ -568,10 +568,9 @@ fn studio_edits_are_written_and_reach_the_other_studios_without_echoing_back() {
     );
     assert_eq!(server.sync_answer(2)["sync"]["updated"][0]["source"], "print('studio')");
     // The watcher sees the server's own write, which changes nothing more.
-    std::thread::sleep(SETTLE * 3);
-    // Flushed without the server's lock: delivering a change takes it.
+    // Settled without the server's lock: delivering a change takes it.
     let sync = server.lock().targets[&lane].hangar.clone().unwrap();
-    sync.watcher.get().unwrap().flush();
+    sync.settle();
     assert_eq!(server.status(&lane).unwrap().sync.revision, 1);
     assert!(server.logs(&lane).iter().any(|l| l.text == "Studio edit: wrote src/main.server.luau"));
     let journal = std::fs::read_dir(dir.path().join("data/journal")).unwrap().next().unwrap().unwrap().path();
@@ -1760,7 +1759,7 @@ fn a_studio_tool_names_the_files_behind_its_instances_and_what_its_edits_wrote()
     assert_eq!((command.action.as_str(), &command.args["tool"]), ("tool", &json!("write")));
     // Another call for the same Studio is queued meanwhile, past its sync barrier.
     let next = write("y");
-    std::thread::sleep(SETTLE * 5);
+    std::thread::sleep(Duration::from_millis(150));
     server.studio_changes(1, source_change(&main, "print(2)", Some(0)));
     server.report_bridge(1, writer(Some(1), LOAD_OPS_BRIDGE), None);
     let answer = json!({ "path": "ServerScriptService/Main", "hangarId": main });
