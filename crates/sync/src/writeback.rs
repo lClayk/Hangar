@@ -836,7 +836,7 @@ impl<'a> Plan<'a> {
     fn locate(&self, id: &str) -> Result<(&'a Node, Where), Refusal> {
         let tree = self.tree;
         let node = tree.node(id).ok_or("Hangar no longer has this instance")?;
-        let owner = node.owner.clone().ok_or("it comes from no file")?;
+        let owner = node.owner.as_deref().ok_or("it comes from no file")?.to_path_buf();
         if tree.is_compiled(&owner) {
             return Err(Refusal::Declared(COMPILED.into()));
         }
@@ -860,7 +860,7 @@ impl<'a> Plan<'a> {
         } else if is_model_file(&name) {
             let mut root = id.to_string();
             while let Some(parent) = tree.parent_id(&root)
-                && tree.node(parent).is_some_and(|p| p.owner.as_ref() == Some(&owner))
+                && tree.node(parent).is_some_and(|p| p.owner.as_deref() == Some(owner.as_path()))
             {
                 root = parent.to_string();
             }
@@ -980,7 +980,7 @@ impl<'a> Plan<'a> {
             Where::Model { file, root } => drop(self.model(&file, &root).sources.insert(id.into(), source.into())),
             Where::Project => return Err(self.declared()),
             Where::File(_) | Where::Dir(_) => {
-                let file = node.owner.clone().expect("located");
+                let file = node.owner.as_deref().expect("located").to_path_buf();
                 if !is_lua(&file) {
                     return Err(Refusal::StudioOnly(format!(
                         "its source is made from {}, which is not a script file",
@@ -1165,7 +1165,7 @@ impl<'a> Plan<'a> {
     /// one line. The root of a project another one mounts with `$path` is refused, as its node
     /// there sets it.
     fn project_node(&mut self, id: &str, node: &Node, changes: Vec<(String, Option<Variant>)>) -> Result<(), Refusal> {
-        let file = node.owner.clone().expect("located");
+        let file = node.owner.as_deref().expect("located").to_path_buf();
         let keys = self.project_keys(id, &file).ok_or_else(|| self.declared())?;
         let shown = self.shown(&file);
         let bytes = self.planned_bytes(&file).ok_or_else(|| format!("{shown} no longer exists"))?;
@@ -1499,7 +1499,7 @@ impl<'a> Plan<'a> {
                     return Err(Refusal::Declared(why));
                 }
                 let binary = !file_name(&file).ends_with(".model.json");
-                let mut node = from_dom(&dom)?;
+                let mut node = from_dom(dom)?;
                 clean(&mut node, binary);
                 // Refs between the new instances stay: they get file indexes no instance has yet.
                 if binary {
@@ -1587,7 +1587,7 @@ impl<'a> Plan<'a> {
             let index = match target {
                 None => Some(None),
                 Some(target) => {
-                    let inside = self.tree.node(target).filter(|t| t.owner.as_ref() == Some(file));
+                    let inside = self.tree.node(target).filter(|t| t.owner.as_deref() == Some(file.as_path()));
                     inside.and_then(|t| t.file_index).map(Some)
                 }
             };
@@ -1856,7 +1856,7 @@ impl<'a> Plan<'a> {
         let mut properties = Map::new();
         for (key, value) in props {
             match json_value(class, &key, &value) {
-                Some(json) => drop(properties.insert(key, json)),
+                Some(json) => drop(properties.insert(key.to_string(), json)),
                 None => self.skip(at.to_string(), format!("{key} cannot be written to a .meta.json")),
             }
         }
@@ -2047,10 +2047,10 @@ fn own_content(root: &mut Node, file: &Path) {
         true => crate::snapshot::read_xml(&bytes),
         false => dom::read_binary(&bytes),
     };
-    let own = std::fs::read(file).ok().and_then(|bytes| read(bytes).ok()).and_then(|dom| from_dom(&dom).ok());
+    let own = std::fs::read(file).ok().and_then(|bytes| read(bytes).ok()).and_then(|dom| from_dom(dom).ok());
     for key in std::mem::take(&mut root.project_props) {
         match own.as_ref().and_then(|own| own.props.get(&key)) {
-            Some(value) => drop(root.props.insert(key, value.clone())),
+            Some(value) => drop(root.props.insert(key.into(), value.clone())),
             None => drop(root.props.remove(&key)),
         }
     }
@@ -2064,7 +2064,7 @@ fn apply(node: &mut Node, id: &str, edit: &ModelEdit) {
             _ => value.clone(),
         };
         match value {
-            Some(value) => drop(node.props.insert(key.clone(), value)),
+            Some(value) => drop(node.props.insert(key.into(), value)),
             None => drop(node.props.remove(key)),
         }
     }
@@ -2687,7 +2687,7 @@ fn kept<'v>(class: &str, props: impl Iterator<Item = (&'v str, &'v Variant)>, bi
         if default(class, key).map_or(empty, |d| same(d, &value)) {
             continue;
         }
-        out.insert(key.to_string(), value);
+        out.insert(key.into(), value);
     }
     out
 }
@@ -2710,7 +2710,7 @@ fn max_index(node: &Node) -> Option<u32> {
 /// Give instances from a Studio model the file indexes of a model file, from `first` on, so the
 /// refs between them hold there.
 fn reindex(node: &mut Node, file: &Path, first: u32) {
-    node.owner = Some(file.to_path_buf());
+    node.owner = Some(file.into());
     node.file_index = node.file_index.map(|index| index + first);
     for index in node.refs.values_mut() {
         *index += first;
@@ -2850,8 +2850,8 @@ fn node_json(node: &Node, root: bool, lost: &mut Vec<(String, String)>) -> Value
             continue;
         }
         match json_value(&node.class, key, value) {
-            Some(json) => drop(properties.insert(key.clone(), json)),
-            None => lost.push((node.name.clone(), key.clone())),
+            Some(json) => drop(properties.insert(key.to_string(), json)),
+            None => lost.push((node.name.clone(), key.to_string())),
         }
     }
     // Refs between instances of a Studio model; JSON holds them only as Rojo_Target attributes.
@@ -2898,8 +2898,10 @@ fn dom_json(dom: &WeakDom, r: Ref, root: bool, inside: &HashSet<Ref>) -> Option<
             .collect::<Option<Map<_, _>>>()?;
         out.insert("attributes".into(), Value::Object(attributes));
     }
-    let properties =
-        props.into_iter().map(|(k, v)| Some((k.clone(), json_value(class, &k, &v)?))).collect::<Option<Map<_, _>>>()?;
+    let properties = props
+        .into_iter()
+        .map(|(k, v)| Some((k.to_string(), json_value(class, &k, &v)?)))
+        .collect::<Option<Map<_, _>>>()?;
     if !properties.is_empty() {
         out.insert("properties".into(), Value::Object(properties));
     }

@@ -236,7 +236,7 @@ fn keep(class: &str, key: &str, how: Unsaved, value: Variant, props: &mut Props)
         }
         (_, value) => return Err(format!("{class}.{key} cannot take a {:?}", value.ty())),
     };
-    props.insert(saved.to_string(), kept);
+    props.insert(saved.into(), kept);
     Ok(saved.to_string())
 }
 
@@ -268,12 +268,12 @@ pub(crate) fn properties(
                 // Kept as what it became, unless the file sets that too: then the new key wins.
                 Some((names, value)) => {
                     for name in names.iter().filter(|name| !values.contains_key(**name)) {
-                        props.insert(name.to_string(), value.clone());
+                        props.insert((*name).into(), value.clone());
                     }
                     Ok(names.first().map_or_else(|| key.clone(), |name| name.to_string()))
                 }
                 None => {
-                    props.insert(key.clone(), value);
+                    props.insert(key.into(), value);
                     Ok(key.clone())
                 }
             },

@@ -316,7 +316,7 @@ fn bare(dom: &WeakDom, r: Ref) -> Node {
         match value {
             Variant::Ref(target) if target.is_some() => drop(node.refs.insert(key.to_string(), 0)),
             Variant::Ref(_) => {}
-            value => drop(node.props.insert(key.to_string(), value.clone())),
+            value => drop(node.props.insert(*key, value.clone())),
         }
     }
     node

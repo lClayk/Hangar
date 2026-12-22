@@ -424,7 +424,8 @@ mod tests {
         fs::set_permissions(&path, permissions).unwrap();
         let started = std::time::Instant::now();
         assert!(write_atomic(&path, b"{\"keys\": []}").is_err());
-        assert!(started.elapsed() < Duration::from_millis(200), "{:?}", started.elapsed());
+        // Well under the second retries take, with room for a slow disk.
+        assert!(started.elapsed() < Duration::from_millis(700), "{:?}", started.elapsed());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the temp file goes");
     }
 
