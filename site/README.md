@@ -9,14 +9,23 @@ bun run build     # type check, then build to dist/
 bun run preview   # serve dist/
 ```
 
-- The product tour at `/hangar/` uses `#agents`, `#places`, `#sync` and `#rules` to link directly to each example.
 - `src/config.ts` holds the repo and release links.
-- `src/components/Logo.tsx` pairs the Gate glyph with the wordmark. `public/favicon.svg` and `public/apple-touch-icon.png` come from `crates/app/assets/brand/generate.py`. The hero and the agent demo share the Gate illustration in `public/hangar.svg`.
-- `public/shots/` holds the product screenshots, each with a `-sm` crop for phones. Capture them from a demo profile (`HANGAR_DEMO=1` and `HANGAR_DATA_DIR` on a scratch folder) with the Obsidian theme, never from a real account.
-- `src/components/HeroStage.tsx` is an interactive example with fictional sessions. Approval decisions live in React state only. The other stages play short stories with `useStory` in `src/motion.ts`.
+- `src/components/Logo.tsx` pairs the Gate glyph with the wordmark. `public/favicon.svg` and `public/apple-touch-icon.png` come from `crates/app/assets/brand/generate.py`.
+- `src/home/` is the page. `Home.tsx` holds its order and copy. `#agents`, `#sync`, `#playtests`, `#live`, `#app`, `#tools`, `#rules` and `#download` link to its sections.
+- The hangar at the top is a line drawing (`Hero.tsx`, `line.tsx`). Scrolling flies into it: `Hall.tsx` keeps the stage in place, `flight.ts` moves the camera through the three.js hall (`world.ts`) and the four boards (`Stations.tsx`), and `route.ts` says where each board starts and ends. Small windows, reduced motion and browsers without WebGL get the same boards as plain sections, without three.js.
+- Demo sessions, files and approvals are made up and live in React state only.
+
+## Studio pictures
+
+`src/home/shots/` holds photographs of real Studio windows, packed as whole pictures plus sheets of the parts that change. `scenes/studio/` makes them, on Windows:
+
+1. `python build.py <folder>` writes the demo places and `Build.luau` as `.rbxmx` files. Insert them into ServerStorage of an empty baseplate.
+2. Run `require(game.ServerStorage.Build:Clone()).shoot(what, from)` while `python shoot.py <process id> <title> <folder> <seconds> [width height]` photographs that window. Use one folder per shoot: `stills` from 0, `shop` from 2 and `door` from 20 at 1200 x 812, then `obby` from 40, `fail` from 60 and `win` from 100 at 1400 x 688. `play/060.png` is the first picture of `fail` taken in a playtest's client, for Studio's play controls.
+3. `python frame.py <photos> <Studio's content/fonts> <shots>` cuts the window narrower, takes out the file path, account picture and update button, and packs the result.
+
+Trees come from Roblox's Synty Nature Pack (`ServerStorage.Synty`). Check every picture for names, IDs and paths before committing it.
 
 ## Motion
 
-- A story plays once each time its picture comes on screen, resets only when it is fully off screen, pauses in a hidden tab, and never loops. Nothing runs while the page sits idle.
-- Animate `transform` and `opacity` only. Highlights and color changes are crossfaded layers.
-- With reduced motion every story shows its poster step, the frame that tells it on its own.
+- Nothing runs while the page sits idle. The hall draws only while scrolling or settling.
+- With reduced motion there is no flight, and tasks show their result at once.
