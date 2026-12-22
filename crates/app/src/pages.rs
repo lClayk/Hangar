@@ -1858,8 +1858,8 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                     rest_all_studios,
                     "Rest every hidden Studio",
                     Some(
-                        "Hidden lane Studios use almost no processor after 30 seconds without use. This rests your \
-                         other hidden Studios too. One in Team Create may lose its connection.",
+                        "Hidden lane Studios already use almost no processor once idle. This rests your other hidden \
+                         Studios too. One in Team Create may lose its connection.",
                     ),
                 ),
             ]));
