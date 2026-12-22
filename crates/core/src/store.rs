@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Account, Agent, AgentId, CHANGED_NAMES, Event, EventKind, WorkspaceId, demo, skills};
 
+/// How many agent files are read at once. More gain nothing (see `spread` in hangar-sync).
+const READERS: usize = 8;
+
 /// A data folder holding a saved account.
 pub struct Store {
     dir: PathBuf,
@@ -110,18 +113,9 @@ impl Store {
         // An agent whose workspace is gone, or whose header is unreadable, is left out. Tasks the
         // user queued before agents named their own work never ran: their files go (one that
         // cannot be removed now is left out the same way, never a reason not to load).
-        for entry in fs::read_dir(self.sessions()).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.extension() != Some(std::ffi::OsStr::new("jsonl")) {
-                continue;
-            }
-            match read_session(&path) {
-                Some(Saved::Agent(workspace, agent, long)) => {
-                    // Written back once, so the next start does not read all of it again. A file
-                    // that cannot be written now stays as it was and is cut again then.
-                    if long {
-                        let _ = self.save_agent(workspace, &agent);
-                    }
+        for (path, saved) in self.read_sessions() {
+            match saved {
+                Some(Saved::Agent(workspace, agent)) => {
                     if let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace) {
                         workspace.agents.push(*agent);
                     }
@@ -136,6 +130,34 @@ impl Store {
             workspace.agents.sort_by_key(|agent| agent.id);
         }
         Ok(Some(account))
+    }
+
+    /// Every agent file and what it holds, None for one that cannot be read. Several are read at
+    /// once: a virus scanner looks into each file first, which after Windows starts takes 20 ms.
+    fn read_sessions(&self) -> Vec<(PathBuf, Option<Saved>)> {
+        // Listed whole first, as some are written back below.
+        let files = fs::read_dir(self.sessions()).into_iter().flatten().flatten().map(|entry| entry.path());
+        let files: Vec<PathBuf> = files.filter(|path| path.extension().is_some_and(|ext| ext == "jsonl")).collect();
+        let threads = files.len().min(READERS);
+        let (files, sessions) = (Mutex::new(files.into_iter()), Mutex::new(Vec::new()));
+        let read = || loop {
+            let Some(path) = files.lock().unwrap_or_else(PoisonError::into_inner).next() else { return };
+            let saved = read_session(&path).map(|(saved, long)| {
+                // Written back once, so the next start does not read all of it again. A file that
+                // cannot be written now stays as it was and is cut again then.
+                if let (Saved::Agent(workspace, agent), true) = (&saved, long) {
+                    let _ = self.save_agent(*workspace, agent);
+                }
+                saved
+            });
+            sessions.lock().unwrap_or_else(PoisonError::into_inner).push((path, saved));
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(read);
+            }
+        });
+        sessions.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The saved account; on the first launch an empty one, saved, or with `HANGAR_DEMO` set the
@@ -255,21 +277,21 @@ pub(crate) fn encode_event(event: &Event) -> serde_json::Result<Vec<u8>> {
 
 /// What an agent file holds.
 enum Saved {
-    /// With whether its file holds events longer than are kept now (see `shorten`).
-    Agent(WorkspaceId, Box<Agent>, bool),
+    Agent(WorkspaceId, Box<Agent>),
     /// A task the user queued that no agent took, from before agents named their own work.
     Queued,
 }
 
-/// An agent file: the header, then events. A line that does not parse (a write cut short, or an
-/// event kind no longer kept, such as the old `queued`) is skipped.
-fn read_session(path: &Path) -> Option<Saved> {
+/// An agent file: the header, then events; and whether it holds events longer than are kept now (see
+/// `shorten`). A line that does not parse (a write cut short, or an event kind no longer kept, such
+/// as the old `queued`) is skipped.
+fn read_session(path: &Path) -> Option<(Saved, bool)> {
     // A crash can split a UTF-8 character. Skip that record, not all later events. A real I/O
     // error, however, must not load a partial history which the next save would write back.
     let mut lines = BufReader::new(fs::File::open(path).ok()?).split(b'\n');
     let header: serde_json::Value = serde_json::from_slice(&lines.next()?.ok()?).ok()?;
     if header["phase"] == "queued" {
-        return Some(Saved::Queued);
+        return Some((Saved::Queued, false));
     }
     let SavedHeader { workspace, mut agent } = serde_json::from_value(header).ok()?;
     let mut long = false;
@@ -279,7 +301,7 @@ fn read_session(path: &Path) -> Option<Saved> {
             agent.events.push(event);
         }
     }
-    Some(Saved::Agent(workspace, Box::new(agent), long))
+    Some((Saved::Agent(workspace, Box::new(agent)), long))
 }
 
 /// Cuts an event saved before `CHANGED_NAMES` to that many file names, and says whether it did.
