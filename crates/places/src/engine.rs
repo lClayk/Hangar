@@ -359,6 +359,8 @@ struct State {
     open_scripts: bool,
     /// Whether hidden Studios open on Hangar's own desktop (see `set_hidden_desktop`).
     hidden_desktop: bool,
+    /// Whether every hidden Studio may rest (see `set_rest_all`).
+    rest_all: bool,
 }
 
 impl State {
@@ -390,10 +392,14 @@ impl State {
         self.bridges.values().find(|b| b.context == Context::Edit && b.pid.is_some_and(|p| owners.contains(&p)))
     }
 
-    /// The process of a bridge's Studio when it may rest (see `Host::rest`): it is hidden, and no
-    /// other tool syncs there, whose plugin would hear of a change without the bridge.
+    /// The process of a bridge's Studio when it may rest (see `Host::rest`): it is hidden and a
+    /// lane's, unless all may (see `set_rest_all`), and no other tool syncs there, whose plugin would
+    /// hear of a change without the bridge.
     fn rests(&self, bridge: u64) -> Option<u32> {
         let bridge = self.bridges.get(&bridge).filter(|b| b.hidden)?;
+        if !self.rest_all && bridge.target.as_ref().is_none_or(|t| t.lane.is_none()) {
+            return None;
+        }
         let mode = bridge.target.as_ref().and_then(|t| self.targets.get(t)).map(|t| &t.mode);
         bridge.pid.filter(|_| matches!(mode, None | Some(SyncMode::Hangar | SyncMode::None)))
     }
@@ -1257,6 +1263,13 @@ impl Engine {
     /// that opens; any open one stays as it is. Off by default, and Windows only.
     pub fn set_hidden_desktop(&self, on: bool) {
         self.lock().hidden_desktop = on;
+    }
+
+    /// Let every hidden Studio rest once nothing uses it, not only a lane's: a published place's may
+    /// be in Team Create, whose connection could suffer. Holds from each Studio's next poll. Off by
+    /// default, and Windows only.
+    pub fn set_rest_all(&self, on: bool) {
+        self.lock().rest_all = on;
     }
 
     /// Mute hidden Studios, or stop muting them. On by default.
@@ -3889,6 +3902,29 @@ mod tests {
         engine.stop(&id);
         assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
         assert!(Engine::new(data, |_| {}).syncing().is_empty());
+    }
+
+    #[test]
+    fn only_a_hidden_lane_studio_rests_unless_every_hidden_one_may() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let place = engine.add_place("Lobby", dir.path(), None, Some((123456, 654321)), SyncMode::Hangar).unwrap();
+        let lane = engine.add_lane("Lobby", "a1", dir.path(), None, SyncMode::Hangar).unwrap();
+        let rojo = engine.add_lane("Lobby", "b2", dir.path(), None, SyncMode::Rojo).unwrap();
+        let studios =
+            [(Some(lane.clone()), true), (Some(lane), false), (Some(rojo), true), (Some(place), true), (None, true)];
+        for (bridge, (target, hidden)) in (1..).zip(studios) {
+            let (seen, closing) = (Instant::now(), IdleClose::Waiting);
+            let pid = Some(bridge as u32);
+            let studio =
+                Bridge { context: Context::Edit, pid, target, seen, active: seen, hidden, synced: None, closing };
+            engine.lock().bridges.insert(bridge, studio);
+        }
+        let resting = || (1..=5).filter_map(|bridge| engine.lock().rests(bridge)).collect::<Vec<_>>();
+        assert_eq!(resting(), [1], "not a shown lane, a Rojo lane, a published place or a Studio of no place");
+        engine.set_rest_all(true);
+        assert_eq!(resting(), [1, 4, 5], "a shown one and one Rojo syncs still never do");
     }
 
     #[test]

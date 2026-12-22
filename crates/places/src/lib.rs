@@ -21,6 +21,7 @@
 //! engine.listen()?;                                    // serve the bridges on BRIDGE_PORT (34881)
 //! engine.set_mute_hidden(true);                         // on by default
 //! engine.set_hidden_desktop(on);                       // hidden Studios open on their own desktop (Windows)
+//! engine.set_rest_all(on);                             // every hidden Studio rests, not only lanes' (Windows)
 //!
 //! // Targets
 //! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file

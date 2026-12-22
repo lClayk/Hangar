@@ -576,6 +576,7 @@ impl Hub {
             engine.set_keep_cursor(settings.keep_cursor);
             engine.set_mute_hidden(!settings.hidden_sound);
             engine.set_hidden_desktop(settings.hidden_desktop);
+            engine.set_rest_all(settings.rest_all_studios);
             engine.set_open_scripts(settings.open_scripts);
             let saved = me.clone();
             engine.on_saved(move |target, said| {
@@ -1551,6 +1552,7 @@ impl Hub {
         self.engine.set_keep_cursor(settings.keep_cursor);
         self.engine.set_mute_hidden(!settings.hidden_sound);
         self.engine.set_hidden_desktop(settings.hidden_desktop);
+        self.engine.set_rest_all(settings.rest_all_studios);
         self.engine.set_open_scripts(settings.open_scripts);
         let (lanes, places) = {
             let mut state = self.lock();

@@ -91,7 +91,7 @@ A lane's Studio is built from the files alone, so anything kept only in the publ
 
 Playtests in a hidden Studio never grab your cursor. Keep your cursor in Settings > Agents sets whether agents may ask for the same in a shown Studio. On Windows, hidden Studios are muted until shown; Mute hidden Studios in Settings > Agents turns that off.
 
-Studio draws at full speed whether or not anyone sees it, which costs most of a processor core for each one. So on Windows a hidden Studio rests once nothing was asked of it for 30 seconds, or 5 minutes after Luau ran there: it then takes about a twentieth of a core. The next tool call, file change or Show wakes it first. It never rests while a playtest or a command runs, nor where Rojo, Argon or a custom command syncs, whose plugins hear of changes without Hangar.
+Studio draws at full speed whether or not anyone sees it, which costs most of a processor core for each one. So on Windows a lane's hidden Studio rests once nothing was asked of it for 30 seconds, or 5 minutes after Luau ran there: it then takes about a twentieth of a core. The next tool call, file change or Show wakes it first. It never rests while a playtest or a command runs, nor where Rojo, Argon or a custom command syncs, whose plugins hear of changes without Hangar. Other tools and plugins working in a resting Studio run slowly, as Hangar can't see them. Rest every hidden Studio in Settings > Labs lets your other hidden Studios rest too; it is off because one in Team Create may lose its connection.
 
 ## Keys and rules
 
