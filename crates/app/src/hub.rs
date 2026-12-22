@@ -239,8 +239,8 @@ struct Session {
     default_env: Option<Env>,
     /// The background diff refresh calls ask for (`refresh_diff_soon`).
     diffing: Diffing,
-    /// When the last background diff refresh started (see `DIFF_GAP`).
-    diff_started: Option<Instant>,
+    /// When the next background diff refresh may start (see `DIFF_GAP`).
+    diff_due: Option<Instant>,
     /// When the diff last recorded was started, so an older one finishing later never replaces it.
     diffed: Option<Instant>,
 }
@@ -2625,13 +2625,12 @@ impl Hub {
         }
         let hub = self.me.clone();
         std::thread::spawn(move || {
-            let mut took = Duration::ZERO;
             loop {
                 let wait = {
                     let Some(hub) = hub.upgrade() else { return };
                     let state = hub.lock();
                     let Some(s) = state.sessions.get(&session) else { return };
-                    s.diff_started.map_or(Duration::ZERO, |at| DIFF_GAP.max(took * 10).saturating_sub(at.elapsed()))
+                    s.diff_due.map_or(Duration::ZERO, |due| due.saturating_duration_since(Instant::now()))
                 };
                 std::thread::sleep(wait);
                 let Some(hub) = hub.upgrade() else { return };
@@ -2639,13 +2638,14 @@ impl Hub {
                     // What was asked while it waited, this run covers.
                     let mut state = hub.lock();
                     let Some(s) = state.sessions.get_mut(&session) else { return };
-                    (s.diffing, s.diff_started) = (Diffing::Running, Some(Instant::now()));
+                    s.diffing = Diffing::Running;
                 }
                 let started = Instant::now();
                 hub.refresh_diff(session);
-                took = started.elapsed();
+                let gap = DIFF_GAP.max(started.elapsed() * 10);
                 let mut state = hub.lock();
                 let Some(s) = state.sessions.get_mut(&session) else { return };
+                s.diff_due = Some(started + gap);
                 if s.diffing != Diffing::Again {
                     s.diffing = Diffing::Idle;
                     return;
@@ -3030,7 +3030,7 @@ impl Handler for Hub {
                 lanes: own.map(|lane| (None, lane)).into_iter().chain(lanes).collect(),
                 previews,
                 diffing: Diffing::Idle,
-                diff_started: None,
+                diff_due: None,
                 diffed: None,
             };
             registered.places = self.place_infos(&state, &session_state);
@@ -4061,7 +4061,7 @@ impl Hub {
                 lanes: BTreeMap::new(),
                 previews: BTreeMap::new(),
                 diffing: Diffing::Idle,
-                diff_started: None,
+                diff_due: None,
                 diffed: None,
             };
             state.sessions.insert(session, s);

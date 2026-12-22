@@ -1694,6 +1694,16 @@ fn a_studio_with_nothing_to_do_rests_until_it_hears_something() {
     assert_eq!(resting(), 0, "a playtest runs");
     server.wake(1);
     held.join().unwrap();
+
+    let held = hold(None, None);
+    until(&|| resting() == 1);
+    server.rouse(1, Duration::from_secs(60));
+    held.join().unwrap();
+    let held = hold(None, None);
+    std::thread::sleep(REST_AFTER * 3);
+    assert_eq!(resting(), 0, "another program has it work");
+    server.wake(1);
+    held.join().unwrap();
 }
 
 /// A bridge that says when its report changed is held long and ends its held poll itself; a

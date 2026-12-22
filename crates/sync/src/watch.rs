@@ -37,7 +37,6 @@ const MOST: Duration = Duration::from_millis(500);
 const IGNORE_FOR: Duration = Duration::from_secs(2);
 
 /// How long the OS may take to report a change, where it cannot be asked (see `Watcher::settle`).
-#[cfg(not(windows))]
 const REPORTED: Duration = Duration::from_millis(30);
 
 /// Why the OS's reports cannot be trusted to be complete.
@@ -278,18 +277,20 @@ impl Watcher {
     }
 
     /// Delivers every change made before this call, a file written right before it too, and returns
-    /// once `on_change` has run for them. Windows hands each change to the thread waiting for them
-    /// as it is made, which takes it before anything it is asked later. Asked just as it was busy,
-    /// it may answer first, so it is asked again once it had time to wait. Any other OS is given
-    /// time to report.
+    /// once `on_change` has run for them. For its own drives Windows hands each change to the thread
+    /// waiting for them as it is made, which takes it before anything it is asked later. Asked just
+    /// as it was busy, it may answer first, so it is asked again once it had time to wait, and once
+    /// more for a computer so busy that it had none. Another OS, and a server's or a virtual
+    /// machine's drive, is given time to report.
     pub fn settle(&self) {
-        #[cfg(windows)]
-        for pause in [Duration::ZERO, Duration::from_millis(1)] {
-            std::thread::sleep(pause);
-            let _ = self.os.lock().unwrap_or_else(|e| e.into_inner()).watcher.watched_paths();
+        if self.os.lock().unwrap_or_else(|e| e.into_inner()).roots.iter().all(|root| reports_at_once(root)) {
+            for pause in [0, 1, 1] {
+                std::thread::sleep(Duration::from_millis(pause));
+                let _ = self.os.lock().unwrap_or_else(|e| e.into_inner()).watcher.watched_paths();
+            }
+        } else {
+            std::thread::sleep(REPORTED);
         }
-        #[cfg(not(windows))]
-        std::thread::sleep(REPORTED);
         self.flush();
     }
 
@@ -300,6 +301,27 @@ impl Watcher {
             let _ = wait.recv();
         }
     }
+}
+
+/// Whether `root` is on a drive of this computer, whose changes Windows reports as they are made.
+#[cfg(windows)]
+fn reports_at_once(root: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    let Some(Component::Prefix(prefix)) = root.components().next() else { return false };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return false };
+    let drive = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: a plain query of a path that ends in a zero and outlives the call.
+    unsafe { GetDriveTypeW(drive.as_ptr()) != DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn reports_at_once(_: &Path) -> bool {
+    false
 }
 
 /// What writeback left at each path it just wrote: a hash of the bytes, or None for nothing there.

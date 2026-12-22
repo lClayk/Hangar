@@ -708,8 +708,10 @@ struct Bridge {
     /// The host opened its Studio on Hangar's build of the files (see `Route::opened`), so it has
     /// every property they set, those no sync reaches too (see `kept_note`).
     built: bool,
-    /// Until when its Studio may still be at work on what it was last asked, so it does not rest.
+    /// Until when its Studio may still be at work on what it was last asked, so it does not rest,
+    /// and how long that is once the command it was last handed ends.
     awake: Instant,
+    quiet: Duration,
     /// A new bridge of its Studio process and mode came (a reloaded plugin): that Studio is not
     /// frozen applying, so it gets no longer than an idle bridge (see `ttl`).
     outpaced: bool,
@@ -3481,7 +3483,8 @@ impl Server {
         let wakes = poll.status.bridge.is_some_and(|v| v >= WAKE_BRIDGE);
         self.report_bridge(id, poll, connection);
         if finished {
-            self.keep_awake(id, REST_AFTER);
+            let quiet = self.lock().bridges.get(&id).map_or(REST_AFTER, |b| b.quiet);
+            self.keep_awake(id, quiet);
         }
         let tell = before.is_none() || hydrated || (choosing(self) == Some(true) && before == Some(false));
         let deadline = Instant::now() + if wakes { BRIDGE_HOLD } else { SHORT_HOLD };
@@ -3502,10 +3505,7 @@ impl Server {
             let outdated = told.zip(keep).is_some_and(|(told, keep)| told != keep);
             let urgent = tell || outdated || !answer.is_empty();
             let mut hold = if urgent { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
-            if !asked {
-                // While a command or a playtest runs there, look again in a while: the command may be
-                // one whose result this very poll brings.
-                let rests = self.rests_in(id).unwrap_or(REST_AFTER);
+            if let Some(rests) = self.rests_in(id).filter(|_| !asked) {
                 if rests.is_zero() && !urgent {
                     asked = true;
                     resting = self.host.rest(id);
@@ -3519,12 +3519,21 @@ impl Server {
                 Held::Woken => (None, true),
                 Held::Nudged => (None, false),
             };
-            // A nudge with nothing new for this bridge (another Studio's patch) holds on.
+            // It polled until now, and holds on when this is a nudge with nothing new for it (another
+            // Studio's patch): never one that went silent (see `expire`).
+            if let Some(b) = self.lock().bridges.get_mut(&id) {
+                b.seen = Instant::now();
+            }
             if command.is_some() || urgent || woken || Instant::now() >= deadline {
                 drop(resting.take());
-                if command.is_some() || urgent {
-                    let luau = command.as_ref().is_some_and(|command| command.action == "luau");
-                    self.keep_awake(id, if luau { REST_AFTER_LUAU } else { REST_AFTER });
+                if let Some(command) = &command {
+                    let quiet = if command.action == "luau" { REST_AFTER_LUAU } else { REST_AFTER };
+                    if let Some(b) = self.lock().bridges.get_mut(&id) {
+                        b.quiet = quiet;
+                    }
+                    self.keep_awake(id, quiet);
+                } else if urgent {
+                    self.keep_awake(id, REST_AFTER);
                 }
                 answer.insert("command".into(), json!(command.as_deref()));
                 if let Some(keep) = keep {
@@ -3552,6 +3561,13 @@ impl Server {
         }
     }
 
+    /// Keep a bridge's Studio from resting for this long, and wake it when it rests: another program
+    /// than its bridge gives it something to do.
+    pub fn rouse(&self, bridge: u64, time: Duration) {
+        self.keep_awake(bridge, time);
+        self.wake(bridge);
+    }
+
     /// Keep a bridge's Studio from resting for this long: it has, or just had, something to do.
     fn keep_awake(&self, bridge: u64, quiet: Duration) {
         if let Some(b) = self.lock().bridges.get_mut(&bridge) {
@@ -3560,15 +3576,14 @@ impl Server {
     }
 
     /// How long until the Studio of a bridge may rest (see `Host::rest`), with nothing asked of it
-    /// meanwhile. None while a command or a playtest runs there, and for a playtest's own bridge.
+    /// meanwhile. None while a playtest runs there, and for a playtest's own bridge.
     fn rests_in(&self, bridge: u64) -> Option<Duration> {
-        if self.link.busy(bridge) {
-            return None;
-        }
+        // Looked at again in a while: this very poll may bring the result of what runs there.
+        let busy = self.link.busy(bridge);
         let state = self.lock();
         let b = state.bridges.get(&bridge)?;
         let idle = b.context == Context::Edit && b.status.playtest.is_none() && !b.sync.hydrating;
-        idle.then(|| b.awake.saturating_duration_since(Instant::now()))
+        idle.then(|| if busy { REST_AFTER } else { b.awake.saturating_duration_since(Instant::now()) })
     }
 
     /// Record a bridge's poll, with how Hangar sync went in its Studio.
@@ -3677,6 +3692,7 @@ impl Server {
                 selection,
                 built: poll.context == Context::Edit && route.opened,
                 awake: before.map_or(now + REST_AFTER, |b| b.awake),
+                quiet: before.map_or(REST_AFTER, |b| b.quiet),
                 outpaced: false,
             };
             let before = state.bridges.get(&id);

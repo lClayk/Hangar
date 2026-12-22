@@ -882,6 +882,8 @@ impl Host for AppHost {
 
     fn rest(&self, bridge: u64) -> Option<Box<dyn Send>> {
         let pid = self.0.upgrade()?.lock().rests(bridge)?;
+        // Its bridge's report may be a minute old: one whose window came up meanwhile is in use.
+        studio_process::hidden(pid).filter(|hidden| *hidden)?;
         Some(Box::new(studio_process::rest(pid)?))
     }
 
@@ -2977,7 +2979,11 @@ impl Engine {
             Barrier::Synced(_) => None,
             Barrier::Unverified(why) => Some(why),
         };
-        let save = || studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged });
+        let save = || {
+            // Roblox's Studio MCP has it save, not a command its bridge hears.
+            self.server.rouse(bridge, studio_mcp::LONGEST);
+            studio_mcp::save(&place, &label, notes, &studio_mcp::Studios { this, bridged: &bridged })
+        };
         let saved = match place {
             studio_mcp::Place::File(_) => self.server.note_saved(bridge, save)?,
             studio_mcp::Place::Published { .. } => save()?,
