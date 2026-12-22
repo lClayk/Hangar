@@ -10,7 +10,8 @@
 //! - Skills are not here: they live in each game's repo (`skills.rs`).
 //!
 //! Every model change saves right away: call `save` after changing keys or workspaces, `save_agent`
-//! after changing an agent, `append_event` after pushing an event. Each is a few small writes.
+//! after changing an agent, `append_event` after pushing an event. The running host calls them on
+//! its `Saver`, which writes on a thread of its own.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -185,7 +186,11 @@ impl Store {
     /// Writes account.json, unless it already holds `account` as this store last wrote it (agents
     /// are not in it, so their changes leave it as it is).
     pub fn save(&self, account: &Account) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(account)?;
+        self.write_account(serde_json::to_vec_pretty(account)?)
+    }
+
+    /// `save` of an account already encoded.
+    pub(crate) fn write_account(&self, bytes: Vec<u8>) -> io::Result<()> {
         let mut saved = self.saved.lock().unwrap_or_else(PoisonError::into_inner);
         if *saved == bytes {
             return Ok(());
@@ -197,30 +202,30 @@ impl Store {
 
     /// Rewrites an agent's file: its header, then all its events.
     pub fn save_agent(&self, workspace: WorkspaceId, agent: &Agent) -> io::Result<()> {
-        let mut text = serde_json::to_vec(&Header { workspace, agent })?;
-        text.push(b'\n');
-        for event in agent.events.iter() {
-            serde_json::to_writer(&mut text, event)?;
-            text.push(b'\n');
-        }
-        write_atomic(&self.session(agent.id), &text)
+        self.write_agent(agent.id, &encode_agent(workspace, agent)?)
     }
 
-    /// Appends one event to an agent's file, which `save_agent` wrote first. A last line a crash
-    /// cut short is ended first, so it does not swallow this one.
+    pub(crate) fn write_agent(&self, agent: AgentId, file: &[u8]) -> io::Result<()> {
+        write_atomic(&self.session(agent), file)
+    }
+
+    /// Appends one event to an agent's file, which `save_agent` wrote first.
     pub fn append_event(&self, agent: AgentId, event: &Event) -> io::Result<()> {
+        self.append(agent, &encode_event(event)?)
+    }
+
+    /// Appends whole lines to an agent's file. A last line a crash cut short is ended first, so it
+    /// does not swallow the first of them.
+    pub(crate) fn append(&self, agent: AgentId, lines: &[u8]) -> io::Result<()> {
         let mut file = OpenOptions::new().read(true).append(true).open(self.session(agent))?;
-        let mut line = Vec::new();
         let mut last = *b"\n";
         if file.seek(SeekFrom::End(-1)).is_ok() {
             file.read_exact(&mut last)?;
         }
         if last[0] != b'\n' {
-            line.push(b'\n');
+            file.write_all(b"\n")?;
         }
-        serde_json::to_writer(&mut line, event)?;
-        line.push(b'\n');
-        file.write_all(&line)
+        file.write_all(lines)
     }
 
     /// Deletes an agent's file.
@@ -230,6 +235,24 @@ impl Store {
             _ => Ok(()),
         }
     }
+}
+
+/// An agent's whole file: its header, then its events.
+pub(crate) fn encode_agent(workspace: WorkspaceId, agent: &Agent) -> serde_json::Result<Vec<u8>> {
+    let mut file = serde_json::to_vec(&Header { workspace, agent })?;
+    file.push(b'\n');
+    for event in agent.events.iter() {
+        serde_json::to_writer(&mut file, event)?;
+        file.push(b'\n');
+    }
+    Ok(file)
+}
+
+/// One event's line in its agent's file.
+pub(crate) fn encode_event(event: &Event) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// What an agent file holds.
@@ -412,7 +435,7 @@ mod tests {
         assert_eq!(names.filter(|name| name.ends_with(".tmp")).collect::<Vec<_>>(), ["control-x.tmp"]);
     }
 
-    /// Retried, a read-only file would hold every save (and the hub's lock) for a second.
+    /// Retried, a read-only file would hold every save for a second.
     #[cfg(windows)]
     #[test]
     fn a_read_only_file_refuses_a_save_at_once() {

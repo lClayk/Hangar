@@ -16,6 +16,7 @@ pub mod discover;
 pub mod guidance;
 pub mod instructions;
 pub mod rojo;
+mod saver;
 mod settings;
 pub mod skills;
 mod snapshot;
@@ -24,6 +25,7 @@ mod store;
 pub use changes::{ChangeOp, StudioChange};
 pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
+pub use saver::Saver;
 pub use settings::{
     Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings,
     StudioTools, Switcher, SyncTool, Theme, Unanswered, custom_background, data_dir,

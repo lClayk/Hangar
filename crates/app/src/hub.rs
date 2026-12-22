@@ -26,7 +26,7 @@ use hangar_control::{
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
     EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
-    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Settings, SkillScope, Snapshot, Store,
+    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Saver, Settings, SkillScope, Snapshot, Store,
     Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId,
     discover, pick_key, pick_key_for, skills,
 };
@@ -74,7 +74,7 @@ pub struct Hub {
     /// The error the last window action (a sync, resolve, import, or a Studio shown or hidden) set
     /// as the notice, so the next one clears that and leaves any other notice up.
     failed: Mutex<Option<String>>,
-    store: Store,
+    store: Saver,
     engine: Arc<Engine>,
     /// The data folder the engine and the bridge install keep their files in.
     data: PathBuf,
@@ -576,6 +576,12 @@ impl Hub {
                     hub.lane_saved(target, said);
                 }
             });
+            let saving = me.clone();
+            let store = Saver::new(store, move |agent, error| {
+                if let Some(hub) = saving.upgrade() {
+                    hub.not_saved(agent, &error);
+                }
+            });
             let state = State {
                 account,
                 settings,
@@ -674,6 +680,22 @@ impl Hub {
         {
             self.save_failed(format!("Could not save {}: {error}", state.account.workspaces[w].agents[a].title));
         }
+    }
+
+    /// The saver could not write an agent's file, or account.json.
+    fn not_saved(&self, agent: Option<AgentId>, error: &std::io::Error) {
+        let title = |id| {
+            let state = self.lock();
+            let mut agents = state.account.workspaces.iter().flat_map(|w| &w.agents);
+            agents.find(|a| a.id == id).map(|a| a.title.clone())
+        };
+        self.save_failed(match agent.map(title) {
+            None => format!("Could not save your keys and games: {error}"),
+            Some(Some(title)) => format!("Could not save {title}: {error}"),
+            // It is out of the list, so its file was to go.
+            Some(None) => format!("Could not remove an agent's file: {error}"),
+        });
+        (self.changed)();
     }
 
     /// Shows a failed save in the banner, and logs it unless it is the one shown already, so a
@@ -1236,9 +1258,7 @@ impl Hub {
                 }
                 Applied::Removed(agents) => {
                     for agent in agents {
-                        if let Err(error) = self.store.remove_agent(*agent) {
-                            self.set_notice(format!("Could not remove an agent's file: {error}"));
-                        }
+                        self.store.remove_agent(*agent);
                     }
                     self.save(&state);
                 }
@@ -1927,6 +1947,7 @@ impl Hub {
     /// to come back to (see `start_places`).
     pub fn shutdown(&self, quit: bool) {
         self.engine.shutdown(quit);
+        self.store.flush();
     }
 
     /// The live sessions using Hangar at `now`, by their current entry's title: a call of theirs
@@ -2256,9 +2277,7 @@ impl Hub {
             let entry = &mut state.account.workspaces[w].agents[a];
             if !entry.started && entry.idle() {
                 state.account.workspaces[w].agents.remove(a);
-                if let Err(error) = self.store.remove_agent(agent) {
-                    self.set_notice(format!("Could not remove an agent's file: {error}"));
-                }
+                self.store.remove_agent(agent);
             } else {
                 entry.leave(now);
                 self.save_agent(state, workspace, agent);
@@ -6319,7 +6338,7 @@ mod tests {
 
     #[test]
     fn a_session_lists_once_it_starts_a_task_and_settles_when_it_moves_on_or_leaves() {
-        let (_dir, hub) = hub();
+        let (dir, hub) = hub();
         let workspace = hub.lock().account.workspaces[0].id;
         let game = folder(&hub, 0);
         let session = register(&hub, &game).unwrap().session;
@@ -6385,7 +6404,11 @@ mod tests {
         // The process exits: the unfinished task ends, the finished one stays done, both settle.
         hub.end(session, EndSession).unwrap();
         assert_eq!((entry(first), entry(second)), ((true, false), (true, false)));
-        let saved = hub.store.load().unwrap().unwrap();
+        let on_disk = || {
+            hub.store.flush();
+            Store::new(dir.path().join("data")).load().unwrap().unwrap()
+        };
+        let saved = on_disk();
         let phase = |id: AgentId| saved.workspaces[0].agents.iter().find(|a| a.id == id).map(|a| a.phase);
         assert_eq!((phase(first), phase(second)), (Some(Phase::Done), Some(Phase::Ended)));
         let EventKind::Approval(approval) =
@@ -6399,10 +6422,7 @@ mod tests {
         let idle = register(&hub, &game).unwrap().session;
         hub.end(idle, EndSession).unwrap();
         assert!(hub.lock().account.workspaces[0].agents.iter().all(|a| a.id.0 != idle.0));
-        assert!(
-            phase(AgentId(idle.0)).is_none()
-                && hub.store.load().unwrap().unwrap().workspaces[0].agents.iter().all(|a| a.id.0 != idle.0)
-        );
+        assert!(phase(AgentId(idle.0)).is_none() && on_disk().workspaces[0].agents.iter().all(|a| a.id.0 != idle.0));
     }
 
     #[test]
