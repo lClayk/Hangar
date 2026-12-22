@@ -11,7 +11,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
@@ -68,6 +68,8 @@ const WORK_IN_IT: &str = "Once it connects, use lane open with its number from s
 
 pub struct Hub {
     state: Mutex<State>,
+    /// A lane in `State::closing` closed.
+    lane_closed: Condvar,
     /// The last thing that went wrong, shown in a banner until dismissed. Its own lock, so a save
     /// that fails under the state lock can still report it.
     notice: Mutex<Option<String>>,
@@ -154,6 +156,8 @@ struct State {
     approvals: HashMap<ApprovalId, Asked>,
     next_approval: u64,
     bridge: BridgeStatus,
+    /// The lanes `close_lanes` closes now, whose Studios go once what lives only there is saved.
+    closing: HashSet<TargetId>,
 }
 
 /// A file preview left open by a session that ended, with who in it opened the window.
@@ -240,6 +244,9 @@ struct Session {
     /// When the diff last recorded was started, so an older one finishing later never replaces it.
     diffed: Option<Instant>,
 }
+
+/// The most a lane that is opened again waits for its Studio to close (see `Hub::await_close`).
+const LANE_CLOSE: Duration = Duration::from_secs(60);
 
 /// The least time between two background diff refreshes of a session (`Hub::refresh_diff_soon`):
 /// each runs git twice, and a busy agent makes several Studio calls a second. In a folder where one
@@ -591,9 +598,11 @@ impl Hub {
                 approvals: HashMap::new(),
                 next_approval: 0,
                 bridge,
+                closing: HashSet::new(),
             };
             Hub {
                 state: Mutex::new(state),
+                lane_closed: Condvar::new(),
                 notice: Mutex::new(None),
                 failed: Mutex::new(None),
                 store,
@@ -1892,8 +1901,12 @@ impl Hub {
         std::thread::spawn(move || {
             let Some(hub) = hub else { return };
             for lane in unused {
-                if hub.lock().sessions.values().any(|s| s.works_in(&lane)) {
-                    continue;
+                {
+                    let mut state = hub.lock();
+                    if state.sessions.values().any(|s| s.works_in(&lane)) {
+                        continue;
+                    }
+                    state.closing.insert(lane.clone());
                 }
                 match &lane.lane {
                     Some(name) => match hub.engine.remove_lane(&lane.place, name) {
@@ -1905,8 +1918,17 @@ impl Hub {
                     // A place's own Studio stays open; only its agents' cursor choice goes.
                     None => _ = hub.engine.set_agent_keep_cursor(&lane, None),
                 }
+                hub.lock().closing.remove(&lane);
+                hub.lane_closed.notify_all();
             }
         });
+    }
+
+    /// Waits for a close of `lane` that began before the session took it, so it opens a Studio of its
+    /// own rather than find one that goes a moment later.
+    fn await_close(&self, lane: &TargetId) {
+        let closing = |state: &mut State| state.closing.contains(lane);
+        drop(self.lane_closed.wait_timeout_while(self.lock(), LANE_CLOSE, closing));
     }
 
     /// At launch, off this thread: gives the engine every place, so what a place keeps (its journal,
@@ -3610,6 +3632,7 @@ impl Handler for Hub {
             )
         };
         let (before, was, workspace, agent, held) = previous;
+        self.await_close(&lane.target);
         let opened = (|| -> Result<(StudioState, Option<String>), String> {
             // The place's own Studio is the user's: it stays as they left it, shown or hidden, and
             // open. One the user has not open opens shown, as the window's Open in Studio does.
