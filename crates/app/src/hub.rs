@@ -233,7 +233,7 @@ struct Session {
     /// The experience a cloud call that names none reaches, fixed when the session registered
     /// (`Workspace::default_env`), so a game changed in Hangar never sends such a call elsewhere.
     default_env: Option<Env>,
-    /// The background diff refresh Studio calls ask for (`refresh_diff_soon`).
+    /// The background diff refresh calls ask for (`refresh_diff_soon`).
     diffing: Diffing,
     /// When the last background diff refresh started (see `DIFF_GAP`).
     diff_started: Option<Instant>,
@@ -2588,9 +2588,9 @@ impl Hub {
         (self.changed)();
     }
 
-    /// `refresh_diff` on a thread of its own, so Studio calls never wait on git (two runs of it,
-    /// 100 ms or more each). One runs per session at a time, `DIFF_GAP` or more after the one before; asked
-    /// again meanwhile, it runs once more.
+    /// `refresh_diff` on a thread of its own, so calls never wait on git (two runs of it, 100 ms or
+    /// more each, and seconds in a folder with thousands of new files). One runs per session at a
+    /// time, `DIFF_GAP` or more after the one before; asked again meanwhile, it runs once more.
     fn refresh_diff_soon(&self, session: SessionId) {
         {
             let mut state = self.lock();
@@ -3101,7 +3101,11 @@ impl Handler for Hub {
     }
 
     fn task(&self, session: SessionId, call: SetTask) -> Result<String, ControlError> {
-        self.refresh_diff(session);
+        // A task that ends has all it changed.
+        match call.outcome {
+            Some(_) => self.refresh_diff(session),
+            None => self.refresh_diff_soon(session),
+        }
         let title = call.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         if title.as_ref().is_some_and(|title| title.chars().count() > MAX_TITLE) {
             return Err(ControlError::bad(format!("A title is at most {MAX_TITLE} characters.")));
@@ -3182,7 +3186,7 @@ impl Handler for Hub {
     }
 
     fn request(&self, session: SessionId, mut call: ActionRequest) -> Result<ActionReply, ControlError> {
-        self.refresh_diff(session);
+        self.refresh_diff_soon(session);
         let mut state = self.lock();
         let (workspace, agent) = self.working(&mut state, session)?;
         let (w, a) = find(&state.account, workspace, agent).ok_or_else(|| ControlError::bad("The agent is gone"))?;
@@ -3482,7 +3486,11 @@ impl Handler for Hub {
     }
 
     fn lane(&self, session: SessionId, call: LaneCall) -> Result<Option<Lane>, ControlError> {
-        self.refresh_diff(session);
+        // A lane that closes has all that changed there.
+        match call {
+            LaneCall::Close { .. } => self.refresh_diff(session),
+            _ => self.refresh_diff_soon(session),
+        }
         self.moved(&mut self.lock(), session)?;
         let owner = caller();
         let (place, hidden, keep_cursor, separate) = match call {
