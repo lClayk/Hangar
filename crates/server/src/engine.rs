@@ -2895,10 +2895,14 @@ impl Server {
         if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_some()) {
             return Err(format!("{} is not empty; import into an empty folder", folder.display()));
         }
+        hangar_sync::import(folder, name, &self.export(bridge)?)
+    }
+
+    /// The containers of the place open in the Studio of `bridge`, with every child Studio can
+    /// serialize and each service's own properties, all but Terrain.
+    pub fn export(&self, bridge: u64) -> Result<Vec<ImportRoot>, String> {
         self.require(bridge, PLAYTEST_BRIDGE, "Import place")?;
-        let export = self.run_for_upload(bridge, "export", json!({}))?;
-        let roots = export_roots(&export)?;
-        hangar_sync::import(folder, name, &roots)
+        export_roots(&self.run_for_upload(bridge, "export", json!({}))?)
     }
 
     /// Ask the Rojo in the target's Studio for something (see `actions` in HangarRojo.luau).

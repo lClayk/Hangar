@@ -288,6 +288,9 @@ pub struct Settings {
     pub keep_cursor: KeepCursor,
     /// Hidden Studios make sound. Off by default: Hangar mutes them (Windows only).
     pub hidden_sound: bool,
+    /// Labs, off by default: a Studio opened hidden runs on a Windows desktop of Hangar's own, so it
+    /// never flashes up or takes the focus, and showing it opens it again (Windows only).
+    pub hidden_desktop: bool,
     /// Agents may record a video with `fullscreen`: Studio's viewport grows to the user's screen
     /// while it records. Off by default (Windows only).
     pub fullscreen_recordings: bool,

@@ -93,6 +93,7 @@ pub enum Screen {
     SettingsPrivacy,
     SettingsTools,
     SettingsAdvanced,
+    SettingsLabs,
     SettingsAbout,
 }
 
@@ -119,6 +120,7 @@ impl From<Page> for Screen {
                 Section::Privacy => Screen::SettingsPrivacy,
                 Section::Tools => Screen::SettingsTools,
                 Section::Advanced => Screen::SettingsAdvanced,
+                Section::Labs => Screen::SettingsLabs,
                 Section::About => Screen::SettingsAbout,
             },
         }

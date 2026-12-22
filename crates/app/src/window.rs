@@ -63,6 +63,7 @@ icons![
     "shield",
     "terminal",
     "wrench",
+    "flask",
     "minus",
     "x",
     "refresh",

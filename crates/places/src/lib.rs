@@ -20,6 +20,7 @@
 //! let engine = Engine::new(hangar_places::data_dir().unwrap(), |event| { /* Event::Changed / Log / Output / Notice */ });
 //! engine.listen()?;                                    // serve the bridges on BRIDGE_PORT (34881)
 //! engine.set_mute_hidden(true);                         // on by default
+//! engine.set_hidden_desktop(on);                       // hidden Studios open on their own desktop (Windows)
 //!
 //! // Targets
 //! engine.add_place("Lobby", folder, None, Some((place_id, universe_id)), mode)?;  // or None: build a place file
@@ -55,11 +56,12 @@
 //! engine.storyboard(folder, &Render { video: Some(VideoAsk::Saved(file)), .. })?; // a saved video's span
 //!
 //! // Studio (blocking)
-//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync
+//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync;
+//!                                                      // one on its own desktop opens again to show
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
 //! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
 //! engine.set_hidden(&id, hidden)?;
-//! engine.close_studio(&id, discard)?;                  // only a Studio Hangar opened; a lane's saves
+//! engine.close_studio(&id, Unwritten::Refuse)?;        // only a Studio Hangar opened; a lane's saves
 //!                                                      // what lives only there first (bridge 21), as
 //!                                                      // does a place's own on a file Hangar built;
 //!                                                      // any other is asked to close (see `Ending`)
@@ -125,7 +127,7 @@ mod video_read;
 #[cfg(windows)]
 mod video_sound;
 
-pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState};
+pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState, Unwritten};
 pub use hangar_core::data_dir;
 pub use hangar_server::{
     BRIDGE_PORT, Context, Divergence, Event, Keep, OutputPage, Playtest, StudioWrite, TargetId, place_file,
