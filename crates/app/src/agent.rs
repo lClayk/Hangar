@@ -89,7 +89,7 @@ fn summary(agent: &Agent, now: SystemTime) -> Option<Div> {
     let started = agent.events.iter().find(|e| matches!(e.kind, EventKind::Started))?.at;
     let end = if agent.live() { now } else { agent.events.last().map_or(now, |e| e.at) };
     let changed = agent.events.iter().rev().find_map(|e| match &e.kind {
-        EventKind::Changed { files, added, removed } => Some((files.len(), *added, *removed)),
+        EventKind::Changed { files, more, added, removed } => Some((files.len() + more, *added, *removed)),
         _ => None,
     });
     let playtests = agent.events.iter().filter(|e| matches!(e.kind, EventKind::Playtest { .. })).count();
@@ -448,7 +448,7 @@ fn entry(
             event_row("shield", c().orange, card.my(px(4.)), None)
         }
         // The file names stay folded until the card is opened: a long run lists dozens.
-        EventKind::Changed { files, added, removed } => {
+        EventKind::Changed { files, more, added, removed } => {
             let line = line_of(agent, e);
             let (id, open) = (agent.id, view.unfolded.contains(&(agent.id, event)));
             let head = hover_fill(card_row().id(eid("changed", event)), c().lift, c().lift_press)
@@ -463,8 +463,9 @@ fn entry(
                 .child(icon(if open { "chevron-down" } else { "chevron-right" }, 14., c().faint));
             let mut rows = vec![head.into_any_element()];
             // A path too long for the card wraps instead of running past its edge.
+            let all = std::rc::Rc::new(files.clone());
             let names = files.iter().enumerate().map(|(i, file)| {
-                let files = files.clone();
+                let files = all.clone();
                 link(eid("changed-file", event * 1000 + i), file.clone())
                     .flex_shrink(1.)
                     .min_w_0()
@@ -472,13 +473,13 @@ fn entry(
                     .text_size(TEXT_SM)
                     .tip(tip("Show the diff"))
                     .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_diff(index, files.clone(), i, window, cx)),
+                        cx.listener(move |this, _, window, cx| this.open_diff(index, files.to_vec(), i, window, cx)),
                     )
             });
             if open {
-                rows.push(
-                    card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names).into_any_element(),
-                );
+                let rest = (*more > 0).then(|| meta(format!("and {more} more")));
+                let names = card_row().flex_wrap().gap(px(12.)).min_h(px(38.)).py(px(8.)).children(names);
+                rows.push(names.children(rest).into_any_element());
             }
             event_row(line.icon, line.color, card(rows).my(px(4.)), at)
         }

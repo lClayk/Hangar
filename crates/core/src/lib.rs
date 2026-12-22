@@ -1350,6 +1350,15 @@ pub enum Status {
     Ended,
 }
 
+/// The most file names one `EventKind::Changed` holds. A folder with thousands of untracked files
+/// would otherwise repeat them all in every event, in the agent's file and in the memory of the
+/// host and the window.
+pub const CHANGED_NAMES: usize = 200;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// One entry of an agent's activity, and one line of its jsonl file.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -1369,8 +1378,12 @@ pub enum EventKind {
         store: String,
         env: Env,
     },
+    /// What the session changed in its folder: up to `CHANGED_NAMES` file names, how many `more`
+    /// there are, and the lines added and removed in all of them.
     Changed {
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        more: usize,
         added: u32,
         removed: u32,
     },

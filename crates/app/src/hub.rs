@@ -242,7 +242,8 @@ struct Session {
 }
 
 /// The least time between two background diff refreshes of a session (`Hub::refresh_diff_soon`):
-/// each runs git twice, and a busy agent makes several Studio calls a second.
+/// each runs git twice, and a busy agent makes several Studio calls a second. In a folder where one
+/// takes long, ten times as long as it took.
 const DIFF_GAP: Duration = Duration::from_secs(5);
 
 /// Whether a background diff refresh runs for a session, and whether another was asked for
@@ -2546,7 +2547,8 @@ impl Hub {
         s.diffed = Some(started);
         let Some((w, a)) = find(&state.account, workspace, agent) else { return };
         let events = &mut state.account.workspaces[w].agents[a].events;
-        let changed = EventKind::Changed { files: diff.files, added: diff.added, removed: diff.removed };
+        let lanes::DiffStats { files, more, added, removed } = diff;
+        let changed = EventKind::Changed { files, more, added, removed };
         let last = events.iter().rev().find(|e| matches!(e.kind, EventKind::Changed { .. }));
         let same = last.is_some_and(|e| e.kind == changed);
         let nothing = matches!(&changed, EventKind::Changed { files, .. } if files.is_empty());
@@ -2568,7 +2570,7 @@ impl Hub {
     }
 
     /// `refresh_diff` on a thread of its own, so Studio calls never wait on git (two runs of it,
-    /// 100 ms or more each). One runs per session at a time, `DIFF_GAP` after the one before; asked
+    /// 100 ms or more each). One runs per session at a time, `DIFF_GAP` or more after the one before; asked
     /// again meanwhile, it runs once more.
     fn refresh_diff_soon(&self, session: SessionId) {
         {
@@ -2582,12 +2584,13 @@ impl Hub {
         }
         let hub = self.me.clone();
         std::thread::spawn(move || {
+            let mut took = Duration::ZERO;
             loop {
                 let wait = {
                     let Some(hub) = hub.upgrade() else { return };
                     let state = hub.lock();
                     let Some(s) = state.sessions.get(&session) else { return };
-                    s.diff_started.map_or(Duration::ZERO, |at| DIFF_GAP.saturating_sub(at.elapsed()))
+                    s.diff_started.map_or(Duration::ZERO, |at| DIFF_GAP.max(took * 10).saturating_sub(at.elapsed()))
                 };
                 std::thread::sleep(wait);
                 let Some(hub) = hub.upgrade() else { return };
@@ -2597,7 +2600,9 @@ impl Hub {
                     let Some(s) = state.sessions.get_mut(&session) else { return };
                     (s.diffing, s.diff_started) = (Diffing::Running, Some(Instant::now()));
                 }
+                let started = Instant::now();
                 hub.refresh_diff(session);
+                took = started.elapsed();
                 let mut state = hub.lock();
                 let Some(s) = state.sessions.get_mut(&session) else { return };
                 if s.diffing != Diffing::Again {

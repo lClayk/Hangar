@@ -30,7 +30,7 @@
 //! engine.set_mode(&id, SyncMode::Rojo)?;               // restarts its sync if it ran
 //! engine.remove_lane("Lobby", "a1b2c3d4")?;            // stops it and closes its Studio (close_studio)
 //! engine.remove_place("Lobby")?;
-//! lanes::diff_stats(working_copy)?;                    // DiffStats { files, added, removed } against HEAD
+//! lanes::diff_stats(working_copy)?;                    // DiffStats { files, more, added, removed } against HEAD
 //! engine.targets(); engine.status(&id); engine.logs(&id);
 //! place_file(folder, &mode)?;                          // an rbxl built in process, for publishing
 //!

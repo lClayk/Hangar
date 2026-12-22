@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Account, Agent, AgentId, Event, WorkspaceId, demo, skills};
+use crate::{Account, Agent, AgentId, CHANGED_NAMES, Event, EventKind, WorkspaceId, demo, skills};
 
 /// A data folder holding a saved account.
 pub struct Store {
@@ -117,7 +117,12 @@ impl Store {
                 continue;
             }
             match read_session(&path) {
-                Some(Saved::Agent(workspace, agent)) => {
+                Some(Saved::Agent(workspace, agent, long)) => {
+                    // Written back once, so the next start does not read all of it again. A file
+                    // that cannot be written now stays as it was and is cut again then.
+                    if long {
+                        let _ = self.save_agent(workspace, &agent);
+                    }
                     if let Some(workspace) = account.workspaces.iter_mut().find(|w| w.id == workspace) {
                         workspace.agents.push(*agent);
                     }
@@ -229,7 +234,8 @@ impl Store {
 
 /// What an agent file holds.
 enum Saved {
-    Agent(WorkspaceId, Box<Agent>),
+    /// With whether its file holds events longer than are kept now (see `shorten`).
+    Agent(WorkspaceId, Box<Agent>, bool),
     /// A task the user queued that no agent took, from before agents named their own work.
     Queued,
 }
@@ -245,12 +251,24 @@ fn read_session(path: &Path) -> Option<Saved> {
         return Some(Saved::Queued);
     }
     let SavedHeader { workspace, mut agent } = serde_json::from_value(header).ok()?;
+    let mut long = false;
     for line in lines {
-        if let Ok(event) = serde_json::from_slice(&line.ok()?) {
+        if let Ok(mut event) = serde_json::from_slice(&line.ok()?) {
+            long |= shorten(&mut event);
             agent.events.push(event);
         }
     }
-    Some(Saved::Agent(workspace, Box::new(agent)))
+    Some(Saved::Agent(workspace, Box::new(agent), long))
+}
+
+/// Cuts an event saved before `CHANGED_NAMES` to that many file names, and says whether it did.
+fn shorten(event: &mut Event) -> bool {
+    let EventKind::Changed { files, more, .. } = &mut event.kind else { return false };
+    let extra = files.len().saturating_sub(CHANGED_NAMES);
+    files.truncate(CHANGED_NAMES);
+    files.shrink_to_fit();
+    *more += extra;
+    extra > 0
 }
 
 /// A data file that could not be read, moved aside instead of being overwritten.
@@ -341,7 +359,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Action, Ask, Decision, Env, EventKind, Outcome, Rule, Status};
+    use crate::{Action, Ask, Decision, Env, Outcome, Rule, Status};
 
     #[test]
     fn the_account_round_trips() {
@@ -448,6 +466,28 @@ mod tests {
 
         store.remove_agent(id).unwrap();
         assert_eq!(store.load().unwrap().unwrap().workspaces[0].agents.len(), order.len() - 1);
+    }
+
+    #[test]
+    fn a_long_list_of_changed_files_is_cut_once_and_keeps_its_count() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::new(data.path().into());
+        let mut account = store.seed(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000)).unwrap();
+        let (workspace, agent) = (account.workspaces[0].id, &mut account.workspaces[0].agents[0]);
+        let files: Vec<String> = (0..11_750).map(|i| format!("assets/file{i}.png")).collect();
+        let at = SystemTime::UNIX_EPOCH;
+        agent.events.push(Event { at, kind: EventKind::Changed { files, more: 0, added: 3, removed: 1 } });
+        store.save_agent(workspace, agent).unwrap();
+        let (id, long) = (agent.id, fs::metadata(store.session(agent.id)).unwrap().len());
+        for _ in 0..2 {
+            let loaded = store.load().unwrap().unwrap();
+            let agent = loaded.workspaces[0].agents.iter().find(|a| a.id == id).unwrap();
+            let EventKind::Changed { files, more, added: 3, removed: 1 } = &agent.events.last().unwrap().kind else {
+                panic!()
+            };
+            assert_eq!((files.len(), *more, files[0].as_str()), (CHANGED_NAMES, 11_550, "assets/file0.png"));
+            assert!(fs::metadata(store.session(id)).unwrap().len() < long / 20, "written back shorter");
+        }
     }
 
     #[test]

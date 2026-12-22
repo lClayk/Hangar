@@ -84,7 +84,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
             let env = env.label().to_lowercase();
             line("database", p.muted, &[("Read DataStore ", false), (store, true), (" on ", false), (&env, true)])
         }
-        EventKind::Changed { files, .. } => line("file", p.muted, &[(&changed_files(files.len()), true)]),
+        EventKind::Changed { files, more, .. } => line("file", p.muted, &[(&changed_files(files.len() + more), true)]),
         EventKind::Playtest { players, result } => {
             let players = match players {
                 0 => "Server-only playtest, ".to_string(),
@@ -1140,7 +1140,7 @@ fn activity_row(
     // wraps at the row's width rather than running under the time.
     let mut text = div().flex().flex_wrap().gap_x(px(8.)).child(div().min_w_0().child(rich(&line.parts)));
     match &e.kind {
-        EventKind::Changed { files, added, removed } => {
+        EventKind::Changed { files, added, removed, .. } => {
             text = text
                 .child(div().text_color(rgb(c().green)).child(format!("+{added}")))
                 .child(div().text_color(rgb(c().red)).child(format!("-{removed}")))
