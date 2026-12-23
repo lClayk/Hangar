@@ -113,6 +113,8 @@ pub fn sidebar_button(view: &Hangar, cx: &mut Context<Hangar>) -> Option<AnyElem
         div()
             .id("update-zone")
             .flex_shrink_0()
+            // Ends where the sidebar rows' fills end.
+            .mr(px(-8.))
             .on_hover(cx.listener(|this, on: &bool, window, cx| this.hover_updates(false, *on, window, cx)))
             .child(
                 ghost_icon("update-button", "update", 28., 16., c().title)
