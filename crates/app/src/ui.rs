@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -838,8 +839,24 @@ pub fn toast(text: SharedString, seq: usize, leaving: bool, bottom: f32) -> AnyE
         .into_any_element()
 }
 
+/// The state of a list that starts with `items` items. It measures every item before it draws, so
+/// its scrollbar has the right size from the start. Give such a list no top or bottom padding,
+/// which its scrollbar leaves out and so stops short of the end: make the space items, or part of
+/// one. Change its items with `splice_list`, so new ones are measured too.
+pub fn list_state(items: usize) -> ListState {
+    ListState::new(items, ListAlignment::Top, px(300.)).measure_all()
+}
+
+/// Replaces `list`'s items in `range` with `count` new ones.
+pub fn splice_list(list: &ListState, range: Range<usize>, count: usize) {
+    list.splice(range, count);
+    // A splice alone leaves new items unmeasured, at no height, until they scroll into view. This
+    // forgets no item's height; it makes the next layout measure those that have none.
+    list.remeasure_items(0..0);
+}
+
 /// Brings a GPUI list's items from `old` to `new`, by key, from item `offset` on (the items
-/// before it are the caller's). Long lists draw through `list`, which lays out only the rows in
+/// before it are the caller's). Long lists draw through `list`, which draws only the rows in
 /// view; this keeps its scroll place and measured heights across states. Rows that stay keep their
 /// place under the pointer, rows new above the first go in above it, rows that left the front
 /// go, and from the first row that differs after them the rest is measured anew.
@@ -852,15 +869,15 @@ pub fn sync_list<K: PartialEq>(list: &ListState, offset: usize, old: &[K], new: 
         None => match new.first().and_then(|first| old.iter().position(|key| key == first)) {
             Some(dropped) => (dropped, 0),
             // Nothing in common: in one splice, so a pointer on a row goes to the first new one.
-            None => return list.splice(offset..offset + old.len(), new.len()),
+            None => return splice_list(list, offset..offset + old.len(), new.len()),
         },
     };
-    list.splice(offset..offset + dropped, added);
+    splice_list(list, offset..offset + dropped, added);
     // The list holds new[..added], then old[dropped..].
     let (old, new) = (&old[dropped..], &new[added..]);
     let same = old.iter().zip(new).take_while(|(old, new)| old == new).count();
     let at = offset + added + same;
-    list.splice(at..at + old.len() - same, new.len() - same);
+    splice_list(list, at..at + old.len() - same, new.len() - same);
 }
 
 #[cfg(test)]

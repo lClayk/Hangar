@@ -304,7 +304,7 @@ pub const TIMELINE_PAGE: usize = 200;
 
 /// The agent page's timeline as its list draws it: `prepare_timeline` once per frame. The list's
 /// first item is the page's head (title, goal, summary, Studio changes), then "Show earlier" while
-/// entries are left out, then the entries.
+/// entries are left out, then the entries, then the space below them.
 #[derive(Default)]
 pub struct TimelineRows {
     agent: Option<AgentId>,
@@ -328,9 +328,11 @@ impl Hangar {
         let (list, old) = (&self.timeline_list, &self.timeline_rows);
         let (had, has) = (usize::from(old.earlier > 0), usize::from(earlier > 0));
         if old.agent != Some(id) {
-            list.reset(1 + has + shown.len());
+            list.reset(1 + has + shown.len() + 1);
         } else {
-            list.splice(1..1 + had, has);
+            if had != has {
+                splice_list(list, 1..1 + had, has);
+            }
             sync_list(list, 1 + has, &old.entries, &shown);
         }
         self.timeline_rows = TimelineRows { agent: Some(id), earlier, entries: shown, top: self.top_approval() };
@@ -341,12 +343,12 @@ impl Hangar {
         self.timeline_rows = TimelineRows::default();
     }
 
-    /// Item `item` of the timeline list of agent `index`: the head, "Show earlier", or an entry on
-    /// the rail, a run of repetitive events folded until clicked open.
+    /// Item `item` of the timeline list of agent `index`: the head, "Show earlier", an entry on the
+    /// rail, a run of repetitive events folded until clicked open, or the space below them all.
     fn timeline_item(&mut self, index: usize, item: usize, cx: &mut Context<Hangar>) -> AnyElement {
         let now = SystemTime::now();
         let Some(row) = item.checked_sub(1) else {
-            return column_stack().max_w(px(620.)).child(doc_head(self, index, now, cx)).into_any_element();
+            return column_stack().max_w(px(620.)).pt(px(32.)).child(doc_head(self, index, now, cx)).into_any_element();
         };
         // The rows on the rail: "Show earlier" while entries are left out, then the entries.
         let rows = &self.timeline_rows;
@@ -354,7 +356,7 @@ impl Hangar {
         let content = match row.checked_sub(link) {
             Some(at) => match rows.entries.get(at) {
                 Some(range) => timeline_entry(self, index, range.clone(), rows.top, now, cx),
-                None => return div().into_any_element(),
+                None => return div().h(px(64.)).into_any_element(),
             },
             None => {
                 let more = div()
@@ -873,7 +875,7 @@ fn output(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
         on,
         view.slid("output-filter"),
     );
-    // Only the lines in view are laid out (see `Hangar::prepare_output`). The list's own text
+    // Only the lines in view are drawn (see `Hangar::prepare_output`). The list's own text
     // style does not reach its rows, so the box around it sets theirs. A list lays its rows out
     // across its whole width, so the box's right padding keeps them clear of the scrollbar.
     let log = column_stack()
@@ -1092,7 +1094,7 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
         .child(nav("next-agent", "arrow-down", view.agent_after(&order, 1).unwrap_or(here), "Next agent", "]"));
 
     // The page's document: its head, then the timeline, of which only the entries in view are
-    // laid out (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,
+    // drawn (see `Hangar::prepare_timeline`). A list lays its rows out across its whole width,
     // whatever its side padding, so the box around it keeps them off the panel's edge.
     let item = cx.processor(move |this, item, _, cx| this.timeline_item(index, item, cx));
     let doc = div()
@@ -1101,7 +1103,7 @@ pub fn agent(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> AnyElemen
         .min_w_0()
         .h_full()
         .pr(px(48.))
-        .child(list(view.timeline_list.clone(), item).size_full().pt(px(32.)).pb(px(64.)))
+        .child(list(view.timeline_list.clone(), item).size_full())
         .vertical_scrollbar(&view.timeline_list);
     column_stack()
         .size_full()
