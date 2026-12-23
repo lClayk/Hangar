@@ -1617,8 +1617,9 @@ impl Hangar {
                     None,
                     cx,
                 ))
+                // The row's fill reaches 8px past its cell, so 12px leaves 4px before the button.
                 .child(
-                    row_with_gap(4.)
+                    row_with_gap(12.)
                         .child(flex_cell().child(self.nav(
                             "nav-keys",
                             NavLead::Icon("key"),
