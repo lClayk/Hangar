@@ -1179,6 +1179,9 @@ fn activity_row(
 /// How many Activity events show at first, and how many more each "Show older" adds.
 pub const ACTIVITY_PAGE: usize = 200;
 
+/// The items of Activity's list that are only space: one above its rows and one below them.
+pub const ACTIVITY_SPACE: usize = 2;
+
 /// Activity's filter as it applies: an agent filter whose agent left the games in view (removed,
 /// or another game picked) lapses.
 fn activity_filter(view: &Hangar) -> Filter {
@@ -1237,21 +1240,18 @@ impl Hangar {
         let (rows, count) = activity_rows(self);
         let games = &self.account.workspaces;
         let keys: Vec<(AgentId, usize)> = rows.iter().map(|&(w, a, event)| (games[w].agents[a].id, event)).collect();
-        // The rows, then "Show older" while some are left out.
-        let items = rows.len() + usize::from(count > rows.len());
         let list = &self.activity_list;
         if keys != self.activity_rows.keys {
-            let top = list.logical_scroll_top() == ListOffset::default();
-            sync_list(list, 0, &self.activity_rows.keys, &keys);
-            if top {
+            sync_list(list, 1, &self.activity_rows.keys, &keys);
+            // Rows that start over do so from the first: show the space above it too.
+            if list.logical_scroll_top() == (ListOffset { item_ix: 1, offset_in_item: px(0.) }) {
                 list.scroll_to(ListOffset::default());
             }
         }
-        let had = list.item_count();
-        if had > items {
-            list.splice(items..had, 0);
-        } else if had < items {
-            list.splice(had..had, items - had);
+        // After the rows, "Show older" while some are left out.
+        let (had, has) = (list.item_count() - ACTIVITY_SPACE - rows.len(), usize::from(count > rows.len()));
+        if had != has {
+            splice_list(list, 1 + rows.len()..1 + rows.len() + had, has);
         }
         self.activity_rows = ActivityRows { rows, count, keys };
     }
@@ -1259,11 +1259,13 @@ impl Hangar {
     /// Forgets Activity's rows, so it opens at the top next time.
     pub fn forget_activity(&mut self) {
         self.activity_rows = ActivityRows::default();
-        self.activity_list.reset(0);
+        self.activity_list.reset(ACTIVITY_SPACE);
     }
 
-    /// Activity's row `index`, or "Show older" after the last.
+    /// Item `index` of Activity's list: the space above its rows, a row, "Show older" while some are
+    /// left out, or the space below them.
     fn activity_item(&mut self, index: usize, cx: &mut Context<Hangar>) -> AnyElement {
+        let Some(index) = index.checked_sub(1) else { return div().h(px(32.)).into_any_element() };
         let item = match self.activity_rows.rows.get(index) {
             Some(&(w, agent, event)) => {
                 let id = self.account.workspaces[w].agents[agent].id;
@@ -1272,8 +1274,8 @@ impl Hangar {
             }
             None => {
                 let older = self.activity_rows.count.saturating_sub(self.activity_rows.rows.len());
-                if older == 0 {
-                    return div().into_any_element();
+                if older == 0 || index > self.activity_rows.rows.len() {
+                    return div().h(px(64.)).into_any_element();
                 }
                 link_row("activity-older")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1289,7 +1291,7 @@ impl Hangar {
 }
 
 /// What agents did in the games in scope, newest first, filtered by kind, agent and errors. Its
-/// list lays out only the rows in view (see `Hangar::prepare_activity`).
+/// list draws only the rows in view (see `Hangar::prepare_activity`).
 pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
     let games = &view.account.workspaces;
     let filter = activity_filter(view);
@@ -1370,8 +1372,8 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
         });
         body("activity").child(column().max_w(px(960.)).child(empty(none, clear))).into_any_element()
     } else {
-        // As `body`, whose padding it keeps, but only the rows in view are laid out. A list ignores
-        // its side padding, so the box around it holds that.
+        // As `body`, whose padding it keeps, but only the rows in view are drawn. A list ignores its
+        // side padding, so the box around it holds that, and its first and last items are the rest.
         div()
             .relative()
             .flex_1()
@@ -1379,9 +1381,7 @@ pub fn activity(view: &Hangar, cx: &mut Context<Hangar>) -> AnyElement {
             .px(px(72.))
             .child(
                 list(view.activity_list.clone(), cx.processor(|this, index, _, cx| this.activity_item(index, cx)))
-                    .size_full()
-                    .pt(px(32.))
-                    .pb(px(64.)),
+                    .size_full(),
             )
             .vertical_scrollbar(&view.activity_list)
             .into_any_element()
