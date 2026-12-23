@@ -9,6 +9,7 @@
 //! never in the model; the host keeps them in Windows Credential Manager or the macOS Keychain
 //! under each `Key::id`.
 
+pub mod app_tool;
 pub mod changes;
 mod command;
 pub mod demo;
@@ -366,29 +367,19 @@ impl Workspace {
         outcome
     }
 
-    /// Agent `agent` asks to change the game's places (`Action::Places`) as `target` and `detail`
-    /// say, touching IDs of the `env` experience. It waits for `Agent::decide` while `approve` (the
-    /// user's Approve place changes) and no "Allow for session" covers it; else it passes. No key
-    /// is needed.
-    pub fn request_places(
-        &mut self,
-        agent: usize,
-        env: Env,
-        target: String,
-        detail: Option<String>,
-        approve: bool,
-        now: SystemTime,
-    ) -> Outcome {
+    /// Agent `agent` asks for `change`. It waits for `Agent::decide` while its `approve` says so and
+    /// no "Allow for session" covers it; else it passes. No key is needed.
+    pub fn request_change(&mut self, agent: usize, change: Change, now: SystemTime) -> Outcome {
+        let Change { action, env, target, detail, approve } = change;
         let agent = &mut self.agents[agent];
-        let (state, outcome) = match approve && !agent.session_allows.contains(&(Action::Places, env)) {
+        let (state, outcome) = match approve && !agent.session_allows.contains(&(action, env)) {
             false => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
             true => {
                 agent.started = true;
                 (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
             }
         };
-        let approval =
-            Approval { action: Action::Places, env, target, detail, key: String::new(), state, upload: None };
+        let approval = Approval { action, env, target, detail, key: String::new(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -404,6 +395,18 @@ pub struct Ask {
     pub target: String,
     /// The whole call, when the line leaves something out.
     pub detail: Option<String>,
+}
+
+/// A change in Hangar an agent asks for, for `Workspace::request_change`: to the game's places
+/// (`Action::Places`) or to Hangar itself (`Action::App`).
+pub struct Change {
+    pub action: Action,
+    /// The experience whose IDs or rules it touches; an app change that touches none says live.
+    pub env: Env,
+    pub target: String,
+    pub detail: Option<String>,
+    /// The user approves it first: their Approve place changes, or `Command::gate`.
+    pub approve: bool,
 }
 
 /// Open Cloud scopes as (name, operation), such as `("universe-places", "write")`.
@@ -511,7 +514,7 @@ impl Default for Rules {
 }
 
 impl Rules {
-    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`).
+    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`, `Action::App`).
     pub fn get(&self, env: Env, action: Action) -> Rule {
         let rules = match env {
             Env::Live => &self.live,
@@ -932,6 +935,10 @@ pub enum Action {
     /// rule table (`Action::ALL`).
     #[serde(rename = "edit_places")]
     Places,
+    /// Changing Hangar itself: its settings, a game's page, rules and places (the `app` tool). No
+    /// Open Cloud call and no rule either: `Command::gate` says what asks.
+    #[serde(rename = "change_hangar")]
+    App,
 }
 
 impl Action {
@@ -993,7 +1000,7 @@ impl Action {
             Action::Settings => &["edit_settings", "set_secret", "delete_secret"],
             Action::Message => &["publish_message"],
             Action::Bans => &["ban_user", "unban_user"],
-            Action::Places => &[],
+            Action::Places | Action::App => &[],
         }
     }
 
@@ -1040,7 +1047,7 @@ impl Action {
             Action::Settings => &[("universe", "write"), ("universe.place", "write"), ("universe.secret", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
             Action::Bans => &[("universe.user-restriction", "write")],
-            Action::Places => &[],
+            Action::Places | Action::App => &[],
         }
     }
 
@@ -1068,6 +1075,7 @@ impl Action {
             Action::Message => "Message live servers",
             Action::Bans => "Ban players",
             Action::Places => "Edit places",
+            Action::App => "Change Hangar",
         }
     }
 }
@@ -1637,7 +1645,8 @@ impl Agent {
         })
     }
 
-    /// Answers the pending approval at `event`. Returns false if there is none there.
+    /// Answers the pending approval at `event`. Returns false if there is none there. A change to
+    /// Hangar itself is allowed once at most: for the session, an agent could then lift any rule.
     pub fn decide(&mut self, event: usize, decision: Decision) -> bool {
         let Some(Event { kind: EventKind::Approval(approval), .. }) = self.events.get_mut(event) else {
             return false;
@@ -1645,6 +1654,10 @@ impl Agent {
         if approval.state != ApprovalState::Pending {
             return false;
         }
+        let decision = match (approval.action, decision) {
+            (Action::App, Decision::AllowForSession) => Decision::Allow,
+            (_, decision) => decision,
+        };
         approval.state = match decision {
             Decision::Allow => ApprovalState::Allowed,
             Decision::AllowForSession => ApprovalState::AllowedForSession,

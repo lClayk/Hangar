@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use hangar_core::{AgentId, Command, Keep, RojoAction, RojoDone, WorkspaceId};
+use hangar_core::{AgentId, Command, Keep, RojoAction, RojoDone, Settings, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -180,6 +180,10 @@ pub enum ToWindow {
     GithubFetched {
         id: u64,
         result: Result<Vec<Remote>, String>,
+    },
+    /// An agent changed the settings, which the host saved: these replace the window's.
+    Settings {
+        settings: Box<Settings>,
     },
     /// Where app updates stand, when the window opens and whenever it changes.
     Updates {

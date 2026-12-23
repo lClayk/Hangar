@@ -116,6 +116,8 @@ Launch Studio yourself only if the user asks: Hangar cannot close a window it di
 - A file or baseplate preview does not sync, and you have one at a time: pick its number with lane open, and lane \
 close it when done.
 - setup checks the install when Studio cannot reach Hangar.
+- app shows and changes Hangar itself: its settings, and this game's rules, page and places' sync. Use it when the \
+user asks for a change there, instead of telling them where to click.
 - cloud runs Open Cloud actions under the rules below; docs cloud explains each. Hangar holds the keys: never ask \
 for one.
 - skill reads the game's skills; read the ones that fit your work.";

@@ -16,12 +16,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use hangar_cloud::{ApiKey, ItemKind, Owner, Reach, key_owner, secrets};
 use hangar_control::{
-    Action, ActionReply, ActionRequest, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError, EndSession,
-    GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, LateCommand, ListPlaces, ListSkills,
-    ListStudios, LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink, PlaceSync,
-    Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId, SetTask,
-    SettingsChange, Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice, StudioReply,
-    SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
+    Action, ActionReply, ActionRequest, AppCall, ApprovalId, AssetType, ClientInfo, CloudCall, ControlError,
+    EndSession, GetSkill, Handler, HostKind, ImportFolder, ItemFields, Lane, LaneCall, LateCommand, ListPlaces,
+    ListSkills, ListStudios, LuauContext, LuauResult, Notifier, OpenPlace, Output, PlaceChange, PlaceInfo, PlaceLink,
+    PlaceSync, Playtest, PlaytestStatus, ReadOutput, Register, Registered, Render, Rendered, RunLuau, SessionId,
+    SetTask, SettingsChange, Setup, SetupInfo, Side, Skill as SkillReply, SkillSummary, StudioCall, StudioChoice,
+    StudioReply, SyncCall, SyncLog, SyncReply, TargetSync, TaskOutcome, UsedTool, VersionType, pick_studio,
 };
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
@@ -38,6 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::telemetry::{Client, Usage, track};
+
+mod app;
 
 /// Output lines kept per agent for the window's Output panel.
 const OUTPUT_KEPT: usize = 500;
@@ -88,6 +90,8 @@ pub struct Hub {
     changed: Box<dyn Fn() + Send + Sync>,
     /// Tells the host a lane Studio printed Output, which only an open window shows.
     printed: Box<dyn Fn() + Send + Sync>,
+    /// Tells the host an agent changed the settings.
+    resettled: Box<dyn Fn() + Send + Sync>,
     me: Weak<Hub>,
     /// Held while a project an agent started in is added as a game, so two agents starting there
     /// at once add it once.
@@ -112,6 +116,8 @@ pub enum Change {
     State,
     /// Only a lane Studio's Output, which only an open window shows.
     Output,
+    /// An agent changed the settings: the window keeps its own copy, so it takes these.
+    Settings,
 }
 
 impl State {
@@ -462,6 +468,8 @@ enum Job {
     Cloud(CloudCall),
     /// A change to the game's places, already resolved (see `Hub::place_change`).
     Places(PlaceEdit),
+    /// A change to Hangar itself, planned again when it runs (see `Hub::run_app`).
+    App(AppCall),
 }
 
 /// A place change an agent asked for, checked against the game as it was then and again when it
@@ -562,7 +570,7 @@ impl Hub {
         changed: impl Fn(Change) + Send + Sync + 'static,
     ) -> Arc<Hub> {
         let changed = Arc::new(changed);
-        let printed = Arc::clone(&changed);
+        let (printed, resettled) = (Arc::clone(&changed), Arc::clone(&changed));
         Arc::new_cyclic(|me: &Weak<Hub>| {
             let events = me.clone();
             let bridge = bridge_status(&engine_dir);
@@ -614,6 +622,7 @@ impl Hub {
                 sources: crate::sources::Sources::default(),
                 changed: Box::new(move || changed(Change::State)),
                 printed: Box::new(move || printed(Change::Output)),
+                resettled: Box::new(move || resettled(Change::Settings)),
                 me: me.clone(),
                 adopting: Mutex::new(()),
                 queued: Mutex::default(),
@@ -972,8 +981,11 @@ impl Hub {
             for (a, event) in workspace.pending() {
                 let agent = &workspace.agents[a];
                 let EventKind::Approval(approval) = &agent.events[event].kind else { continue };
-                let env = approval.env.label().to_lowercase();
-                let text = format!("{} wants to {} {} on {env}", agent.title, verb(approval.action), approval.target);
+                let on = match approval.action {
+                    hangar_core::Action::App => String::new(),
+                    _ => format!(" on {}", approval.env.label().to_lowercase()),
+                };
+                let text = format!("{} wants to {} {}{on}", agent.title, verb(approval.action), approval.target);
                 waiting.push(Waiting { workspace: workspace.id, agent: agent.id, event, text });
             }
             for agent in workspace.agents.iter().filter(|a| matches!(a.phase, Phase::Done | Phase::Failed)) {
@@ -2715,6 +2727,7 @@ impl Hub {
             let result = match &job {
                 Job::Cloud(call) => hub.run_call(workspace, agent, env, &copy, call, upload.as_ref()),
                 Job::Places(edit) => hub.edit_places(workspace, edit),
+                Job::App(call) => hub.run_app(workspace, call),
             };
             if let Some(asked) = hub.lock().approvals.get_mut(&approval) {
                 asked.run = Run::Done(result);
@@ -3934,10 +3947,15 @@ impl Handler for Hub {
 
     fn setup(&self, session: SessionId, call: Setup) -> Result<SetupInfo, ControlError> {
         Self::session(&self.lock(), session)?;
-        let installed = match call.install {
+        let mut installed = match call.install {
             true => Some(self.install_bridge_now().map_err(ControlError::bad)?),
             false => None,
         };
+        if call.rojo {
+            self.install_rojo_plugin(false);
+            let rojo = "Hangar's Rojo plugin is installing. Call setup again to see it there.";
+            installed = Some(installed.map_or(rojo.to_string(), |bridge| format!("{bridge} {rojo}")));
+        }
         let bridge = bridge_status(&self.data);
         Ok(SetupInfo {
             bridge_installed: bridge.installed,
@@ -4018,13 +4036,36 @@ impl Handler for Hub {
         let game = &state.account.workspaces[w];
         let edit = place_edit(game, call, &cwd, &copy).map_err(ControlError::bad)?;
         let (env, target, detail) = edit.describe(&game.name);
-        let (approve, now) = (!state.settings.place_changes_direct, SystemTime::now());
-        let outcome = state.account.workspaces[w].request_places(a, env, target, detail, approve, now);
+        let approve = !state.settings.place_changes_direct;
+        let change = hangar_core::Change { action: hangar_core::Action::Places, env, target, detail, approve };
+        Ok(self.ask_change(state, session, (w, a), copy, change, Job::Places(edit)))
+    }
+
+    fn app(&self, session: SessionId, call: AppCall) -> Result<ActionReply, ControlError> {
+        self.change_app(session, call)
+    }
+}
+
+impl Hub {
+    /// Records that the agent at `at` of the account asks for `change`, and starts `job` when it
+    /// needs no approval; else it starts once the user allows it.
+    fn ask_change(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        session: SessionId,
+        (w, a): (usize, usize),
+        copy: PathBuf,
+        change: hangar_core::Change,
+        job: Job,
+    ) -> ActionReply {
+        let env = change.env;
+        let outcome = state.account.workspaces[w].request_change(a, change, SystemTime::now());
+        let game = &state.account.workspaces[w];
+        let (workspace, agent, event) = (game.id, game.agents[a].id, game.agents[a].events.len() - 1);
         self.append_last(&state, workspace, agent);
         state.next_approval += 1;
         let approval = ApprovalId(state.next_approval);
-        let event = state.account.workspaces[w].agents[a].events.len() - 1;
-        let (job, at) = (Job::Places(edit), Instant::now());
+        let at = Instant::now();
         let mut asked = Asked { session, workspace, agent, event, env, job, copy, upload: None, at, run: Run::Waiting };
         let reply = match outcome {
             hangar_core::Outcome::Allowed => {
@@ -4036,11 +4077,9 @@ impl Handler for Hub {
         state.approvals.insert(approval, asked);
         drop(state);
         (self.changed)();
-        Ok(reply)
+        reply
     }
-}
 
-impl Hub {
     /// Registers a session whose folder is in no game: no game and no entry, only the Studio tools
     /// on the Studios connected to Hangar (see `studio_of`).
     fn register_outside(&self, call: Register) -> Result<Registered, ControlError> {
@@ -4213,7 +4252,7 @@ fn place_edit(game: &Workspace, call: PlaceChange, cwd: &Path, copy: &Path) -> R
 }
 
 /// Whether `edit` still fits `game`: a new place's name is free (in any case), a linked place is
-/// there, and nothing it sets replaces an ID the game has (that is the user's, in Hangar), or is
+/// there, and nothing it sets replaces an ID the game has (`app` does, asking every time), or is
 /// another place's.
 fn check_edit(game: &Workspace, edit: &PlaceEdit) -> Result<(), String> {
     let (ids, own) = match edit {
@@ -4234,7 +4273,7 @@ fn check_edit(game: &Workspace, edit: &PlaceEdit) -> Result<(), String> {
         if let Some(id) = ids.get(env) {
             if let Some(had) = own.and_then(|p| p.ids.get(env)).filter(|had| *had != id) {
                 return Err(format!(
-                    "That place already has {name} place {had}; only the user changes it, on the Places page."
+                    "That place already has {name} place {had}; app place changes it, once the user approves."
                 ));
             }
             let mut others = game.places.iter().filter(|p| own.is_none_or(|own| own.name != p.name));
@@ -4246,7 +4285,7 @@ fn check_edit(game: &Workspace, edit: &PlaceEdit) -> Result<(), String> {
             && let Some(had) = game.experience(env).map(|e| e.universe_id).filter(|had| *had != id)
         {
             return Err(format!(
-                "{} already has the {name} experience {had}; only the user changes it, on the game's page.",
+                "{} already has the {name} experience {had}; app game changes it, once the user approves.",
                 game.name
             ));
         }
@@ -5711,6 +5750,7 @@ pub fn verb(action: hangar_core::Action) -> &'static str {
         hangar_core::Action::Message => "send a message on",
         hangar_core::Action::Bans => "moderate",
         hangar_core::Action::Places => "edit places:",
+        hangar_core::Action::App => "change Hangar:",
     }
 }
 
@@ -6628,6 +6668,47 @@ mod tests {
             let shop = state.account.workspaces[0].places.iter().find(|p| p.name == "Shop").unwrap();
             assert_eq!((shop.ids, &shop.folder), (PlaceIds { live: None, test: Some(456) }, &game));
         }
+    }
+
+    #[test]
+    fn agents_change_hangar_at_once_or_once_approved() {
+        let (_dir, hub) = hub();
+        let workspace = hub.lock().account.workspaces[0].id;
+        let session = register(&hub, &folder(&hub, 0)).unwrap().session;
+        let change = |value: Value| hub.app(session, serde_json::from_value(value).unwrap());
+        let last = || {
+            let state = hub.lock();
+            let entry = state.account.workspaces[0].agents.iter().find(|a| a.id.0 == session.0).unwrap();
+            let EventKind::Approval(approval) = &entry.events.last().unwrap().kind else { panic!() };
+            (approval.action, approval.state)
+        };
+        let publish = || hub.lock().account.workspaces[0].rules.get(Env::Live, Action::Publish);
+
+        // A stricter rule applies at once, and Activity shows it.
+        let rule = |rule| json!({"action": "rules", "env": "live", "rules": {"publish": rule}});
+        let ActionReply::Running { approval } = change(rule("deny")).unwrap() else { panic!() };
+        let done = json!("Changed Hangar: set MyGame's rules on live: publish to Deny.");
+        assert_eq!(finished(&hub, session, approval).unwrap(), ActionReply::Done { env: Env::Live, result: done });
+        assert_eq!((publish(), last()), (Rule::Deny, (Action::App, ApprovalState::ByRule(Rule::Allow))));
+
+        // A looser one waits, and allowing it for the session allows only this one.
+        let ActionReply::Pending { approval } = change(rule("allow")).unwrap() else { panic!() };
+        assert_eq!(publish(), Rule::Deny);
+        let asked = hub.alerts(SystemTime::now()).waiting.into_iter().find(|w| w.agent.0 == session.0).unwrap();
+        let says = "wants to change Hangar: set MyGame's rules on live: publish to Allow";
+        assert!(asked.text.ends_with(says), "{}", asked.text);
+        let decision = Decision::AllowForSession;
+        hub.command(Command::Decide { workspace, agent: asked.agent, event: asked.event, decision });
+        finished(&hub, session, approval).unwrap();
+        assert_eq!((publish(), last()), (Rule::Allow, (Action::App, ApprovalState::Allowed)));
+        let again = json!({"action": "rules", "env": "live", "rules": {"ban_user": "allow"}});
+        assert!(matches!(change(again).unwrap(), ActionReply::Pending { .. }));
+
+        // Nothing to change records nothing, and a wrong name is refused before the user is asked.
+        let same = change(rule("allow")).unwrap();
+        let ActionReply::Done { result, .. } = same else { panic!("{same:?}") };
+        assert!(result.as_str().unwrap().starts_with("Nothing to change"));
+        assert!(change(json!({"action": "place", "place": "Nowhere"})).unwrap_err().message.contains("No place named"));
     }
 
     #[test]

@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use hangar_control::{
-    Action, ActionReply, ActionRequest, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall, LateCommand,
-    Level, ListPlaces, ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange, PlaceInfo, PlaceSync,
-    RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog, SyncMode, SyncReply,
-    SyncState, TargetSync, WaitApproval, studio_lines,
+    Action, ActionReply, ActionRequest, AppCall, ApprovalId, DivergenceKind, GetSkill, HostKind, Lane, LaneCall,
+    LateCommand, Level, ListPlaces, ListSkills, ListStudios, LuauContext, OpenPlace, OpenStudio, PlaceChange,
+    PlaceInfo, PlaceSync, RojoPluginState, RunLuau, SetTask, Setup, SetupInfo, Studio, StudioTool, SyncCall, SyncLog,
+    SyncMode, SyncReply, SyncState, TargetSync, WaitApproval, studio_lines,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -648,10 +648,50 @@ fn all() -> Vec<(Offered, Value)> {
             Effect::Adds,
             "What Hangar needs on this computer: its Studio plugin and version, its Rojo plugin, \
                 and Roblox Studio. install installs or updates the Studio plugin. Use it when Studio cannot \
-                reach Hangar.",
+                reach Hangar. rojo installs Hangar's Rojo plugin, which places synced with Rojo connect with.",
             &[],
             json!({
-                "install": {"type": "boolean"}
+                "install": {"type": "boolean"},
+                "rojo": {"type": "boolean"}
+            }),
+        ),
+        Offered::App.tool(
+            "app",
+            Effect::Changes,
+            "Hangar itself, as the user has it in the window. show: its settings, and your game's page, rules and \
+                places. The other actions change what you pass and keep the rest; make only changes the user asked \
+                for. Most apply at once and show in Activity. What loosens a safeguard (a rule, Protected, an ID), \
+                rewrites guidance, shares usage data or removes something waits for the user to approve it. Keys \
+                and approvals are theirs alone.",
+            &[],
+            json!({
+                "action": {"type": "string", "enum": ["show", "settings", "rules", "game", "place", "remove_place",
+                    "remove_game", "remove_task"], "description": "Omit to show"},
+                "settings": {"type": "object", "description": "For settings: names and values as show gives them; \
+                    background takes a picture's file. A wrong value's error lists the right ones"},
+                "startup": {"type": "boolean", "description": "For settings: start Hangar with the computer"},
+                "env": {"type": "string", "enum": ["live", "test"], "description": "For rules"},
+                "rules": {"type": "object", "additionalProperties": {"type": "string", "enum": ["allow", "ask", "deny"]},
+                    "description": "For rules: by the names show gives, {\"publish\": \"ask\"}"},
+                "name": {"type": "string", "description": "For game: its new name"},
+                "group": {"type": "string", "description": "For game: the workspace it is grouped under; blank for none"},
+                "icon": {"type": "string", "description": "For game: a picture's file; blank for its letter"},
+                "live_universe": {"type": "integer", "minimum": 0, "description": "For game; 0 for none"},
+                "test_universe": {"type": "integer", "minimum": 0, "description": "For game; 0 for none"},
+                "place": {"type": "string", "description": "For place and remove_place: one of the game's places"},
+                "sync": {"type": "string", "enum": ["hangar", "rojo", "argon", "custom", "none"],
+                    "description": "For place: the tool that syncs it"},
+                "command": {"type": "string", "description": "For place, with sync custom: what to run, with \
+                    {project} and {port}"},
+                "two_way": {"type": "boolean", "description": "For place: Studio's edits reach the files"},
+                "protected": {"type": "boolean", "description": "For place: files never reach its live place's Studio"},
+                "playtest_sync": {"type": "boolean", "description": "For place: file edits reach a running playtest"},
+                "published_lanes": {"type": "boolean", "description": "For place: lanes start from the published place"},
+                "live_place": {"type": "integer", "minimum": 0, "description": "For place: its ID; 0 for none"},
+                "test_place": {"type": "integer", "minimum": 0, "description": "For place: its ID; 0 for none"},
+                "folder": {"type": "string", "description": "For game and place: its folder"},
+                "project": {"type": "string", "description": "For place: the project file in its folder"},
+                "task": {"type": "string", "description": "For remove_task: a finished task's title"}
             }),
         ),
         Offered::App.tool(
@@ -673,7 +713,7 @@ fn all() -> Vec<(Offered, Value)> {
         Offered::All.tool(
             "wait",
             Effect::Reads,
-            "Keep waiting for a cloud action or place change that replied waiting or running \
+            "Keep waiting for a cloud action, or a place or app change, that replied waiting or running \
                 (approval), or collect the answer to a Studio command that ran past your wait (command, as its \
                 error names it). Without either: wait for Hangar itself to come back, such as after the user quit \
                 it.",
@@ -854,7 +894,7 @@ const OWNED: [&str; 17] = [
 
 /// The tools that take `game`, the game a session outside every game folder works in (see
 /// `Session::begin`).
-const NAMES_GAME: [&str; 3] = ["task", "places", "lane"];
+const NAMES_GAME: [&str; 4] = ["task", "places", "lane", "app"];
 
 /// The tools/list entries for `host`. `check` lists the check tool: luau-lsp is there, and so is a
 /// project. `fullscreen` lists render's fullscreen: the user allows full-screen recordings.
@@ -1191,6 +1231,11 @@ fn text(session: &Session, name: &str, args: &Args) -> Result<String, String> {
                 session.wait_for_host(limit, crate::rpc::cancelled)
             }
         },
+        "app" => {
+            let mut args = args.clone();
+            args.entry("action").or_insert_with(|| "show".into());
+            waited(session, session.call(&parse::<AppCall>(&args)?)?)
+        }
         "setup" => {
             let mut text = setup(&session.call(&parse::<Setup>(args)?)?);
             // Outside every game, which Studios the tools can reach.
@@ -1606,7 +1651,7 @@ fn parse<T: DeserializeOwned>(args: &Args) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|error| format!("Invalid arguments: {error}"))
 }
 
-/// `settled`, waiting right away on a gated action (a cloud call or a place change) that waits or
+/// `settled`, waiting right away on a gated action (a cloud call, a place or app change) that waits or
 /// runs, so most approvals and actions settle within the one call that asked.
 fn waited(session: &Session, reply: ActionReply) -> Result<String, String> {
     match reply {

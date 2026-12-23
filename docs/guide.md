@@ -42,9 +42,22 @@ An agent shows up once it names its work with the `task` tool, or asks you to ap
 - open a published place, a saved version, a temporary baseplate or a local place file in a visible Studio with `places open`
 - start and stop a place's sync, as the tray does, except a Protected place's (`sync start`, `sync stop`)
 - read a sync's whole log, Rojo's or Argon's output included (`sync log`)
-- check whether the Studio plugin and Studio are installed, and install or update the plugin (`setup`)
+- check whether the Studio plugin and Studio are installed, and install or update it or Hangar's Rojo plugin (`setup`)
+- change Hangar itself: its settings, a game's page and rules, and its places (`app`, below)
 - read the skills built into your Studio's Assistant beside the game's (`skill`)
-- add a place to the game, or give a place a place ID or the game an experience it lacks (`places add`, `places link`). Each waits in your Inbox as an approval naming the game, place, IDs and live or test, unless you turn off Settings > Agents > Approve place changes; then it applies at once and shows in Activity. Agents never change an ID already set, a place's sync tool or its Protected switch.
+- add a place to the game, or give a place a place ID or the game an experience it lacks (`places add`, `places link`). Each waits in your Inbox as an approval naming the game, place, IDs and live or test, unless you turn off Settings > Agents > Approve place changes; then it applies at once and shows in Activity. `places` never changes an ID already set; `app` does, once you approve.
+
+**Changing Hangar.** An agent can change what you can, for its own game and for the app's settings, when you ask it to. The window shows each change as it happens, and Activity keeps it.
+
+| At once | After you approve, every time | Only you |
+| --- | --- | --- |
+| Settings that are about your taste or your computer: theme, notifications, editor, idle close, new places' defaults | Settings that give agents more room or share something: Approve place changes off, Refuse changed uploads off, full-screen recordings, another Studio MCP, usage data, the guidance agents read | Keys: adding, removing or seeing one |
+| A stricter rule, or Protected on | A looser rule, or Protected off | Answering an approval |
+| A game's name, picture and workspace | A game's experience IDs and folder | Ending another agent's session, or closing a Studio that isn't the agent's own |
+| A place's sync tool and its other switches | A place's IDs, folder, project file, or a custom sync command | Installing an app update or restarting Hangar, which cuts off every agent |
+| | Removing a place, a game or a finished task | |
+
+These approvals have no Allow for session: one allowed change never opens the door to the next.
 
 ## Places and sync
 
