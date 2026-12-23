@@ -546,6 +546,10 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
     let top = top_bar(icon("shield", 16., c().muted), title, None)
         .child(info("rules-info", about))
         .child(div().flex_1())
+        .children(game.map(|_| {
+            button("to-default-rules", "Default rules", Tone::Ghost, None)
+                .on_click(cx.listener(|this, _, _, cx| this.go(Page::DefaultRules, cx)))
+        }))
         .child(
             menu_button(button("rule-presets", "Presets", Tone::Secondary, None), "rule-presets")
                 .pr(px(8.))
@@ -566,11 +570,6 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         let own = div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).children(own);
         return page(top, body("rules").child(column().child(card(rows)).child(own)));
     };
-    let to_defaults = div().flex().pt(px(10.)).px(px(4.)).child(
-        link("to-default-rules", "Default rules, shared by every game")
-            .text_size(TEXT_SM)
-            .on_click(cx.listener(|this, _, _, cx| this.go(Page::DefaultRules, cx))),
-    );
     // Rules gate Open Cloud only. In a live place's own Studio, Luau and playtests use Studio's API
     // access instead, so while one is not Protected, say so with a way to its switch.
     let open: Vec<_> = (workspace.places.iter().enumerate())
@@ -598,7 +597,7 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
             Some(div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).child(text).children(links))
         }
     };
-    page(top, body("rules").child(column().child(card(rows)).child(to_defaults).children(reach)))
+    page(top, body("rules").child(column().child(card(rows)).children(reach)))
 }
 
 /// The key Hangar uses for `action` in the universe, under its rule: its name, "+N" when other
