@@ -660,9 +660,9 @@ fn all() -> Vec<(Offered, Value)> {
             Effect::Changes,
             "Hangar itself, as the user has it in the window. show: its settings, and your game's page, rules and \
                 places. The other actions change what you pass and keep the rest; make only changes the user asked \
-                for. Most apply at once and show in Activity. What loosens a safeguard (a rule, Protected, an ID), \
-                rewrites guidance, shares usage data or removes something waits for the user to approve it. Keys \
-                and approvals are theirs alone.",
+                for. The user's settings (agent_changes) say which apply at once, wait for their approval or are \
+                refused: preferences, places and IDs, safeguards (looser rules, Protected off, guidance, sharing \
+                data) and removing. Keys and approvals are theirs alone.",
             &[],
             json!({
                 "action": {"type": "string", "enum": ["show", "settings", "rules", "game", "place", "remove_place",
@@ -671,8 +671,11 @@ fn all() -> Vec<(Offered, Value)> {
                     background takes a picture's file. A wrong value's error lists the right ones"},
                 "startup": {"type": "boolean", "description": "For settings: start Hangar with the computer"},
                 "env": {"type": "string", "enum": ["live", "test"], "description": "For rules"},
-                "rules": {"type": "object", "additionalProperties": {"type": "string", "enum": ["allow", "ask", "deny"]},
-                    "description": "For rules: by the names show gives, {\"publish\": \"ask\"}"},
+                "rules": {"type": "object", "additionalProperties": {"type": "string", "enum": ["allow", "ask", "deny", "default"]},
+                    "description": "For rules: by the names show gives, {\"publish\": \"ask\"}. default follows \
+                    the default rules again"},
+                "all_games": {"type": "boolean", "description": "For rules: set the default rules every game follows, \
+                    not your game's own"},
                 "name": {"type": "string", "description": "For game: its new name"},
                 "group": {"type": "string", "description": "For game: the workspace it is grouped under; blank for none"},
                 "icon": {"type": "string", "description": "For game: a picture's file; blank for its letter"},

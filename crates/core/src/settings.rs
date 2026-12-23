@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::command::Command;
 use crate::store::{SetAside, set_aside, without_bom, write_atomic};
-use crate::{PlaceIds, SyncMode, WorkspaceId};
+use crate::{PlaceIds, Rule, SyncMode, WorkspaceId};
 
 /// A setting with a few named options, shown as a segmented control.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -250,6 +250,30 @@ impl NewPlaces {
     }
 }
 
+impl Choice for Rule {
+    const ALL: &'static [Rule] = &Rule::ALL;
+    fn label(self) -> &'static str {
+        Rule::label(self)
+    }
+}
+
+/// What agents may change in Hangar itself: the user's rule for each part (`app_tool::Touches` says
+/// what belongs to which). Keys and approvals are in none, as they are only the user's.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentChanges {
+    pub preferences: Rule,
+    pub places: Rule,
+    pub safeguards: Rule,
+    pub removing: Rule,
+}
+
+impl Default for AgentChanges {
+    fn default() -> Self {
+        AgentChanges { preferences: Rule::Allow, places: Rule::Ask, safeguards: Rule::Ask, removing: Rule::Ask }
+    }
+}
+
 /// Windows notifications, shown while Hangar is not in front.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -302,9 +326,7 @@ pub struct Settings {
     /// Externally" does. Off by default.
     pub open_scripts: bool,
     pub unanswered: Unanswered,
-    /// Agents' place changes (`places add` and `link`) apply at once, shown in Activity. Off by
-    /// default: each waits for the user's approval in the Inbox (Approve place changes).
-    pub place_changes_direct: bool,
+    pub agent_changes: AgentChanges,
     /// Allow is off for an upload whose file changed after the agent asked, so only what the user
     /// saw is uploaded. Off by default: the approval only says it changed.
     pub refuse_changed_uploads: bool,
@@ -359,6 +381,7 @@ impl Settings {
     /// is skipped.
     fn read(bytes: &[u8]) -> Option<Settings> {
         let fields: Map<String, Value> = serde_json::from_slice(without_bom(bytes)).ok()?;
+        let direct = !fields.contains_key("agent_changes") && fields.get("place_changes_direct") == Some(&true.into());
         let mut settings = match serde_json::from_value(Value::Object(fields.clone())) {
             Ok(settings) => settings,
             Err(_) => {
@@ -372,6 +395,10 @@ impl Settings {
                 serde_json::from_value::<Settings>(Value::Object(kept)).ok()?
             }
         };
+        // Before `agent_changes`, one switch let agents add and link places at once.
+        if direct {
+            settings.agent_changes.places = Rule::Allow;
+        }
         if let Some(shown) = &settings.background
             && !settings.pictures.contains(shown)
         {
@@ -484,6 +511,12 @@ mod tests {
         assert_eq!(old.new_places.sync, SyncTool::Rojo, "the rest is kept");
         let chosen = Settings::read(br#"{"new_places": {"protect_live": true}}"#).unwrap();
         assert!(chosen.new_places.protect_live);
+    }
+
+    #[test]
+    fn place_changes_once_let_through_stay_allowed() {
+        let old = Settings::read(br#"{"place_changes_direct": true}"#).unwrap();
+        assert_eq!(old.agent_changes, AgentChanges { places: Rule::Allow, ..AgentChanges::default() });
     }
 
     /// Two spellings of one folder would start two hosts on it.

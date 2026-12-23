@@ -38,6 +38,8 @@ pub enum Page {
     /// Every place of the switcher's games, by game (Workspaces mode).
     AllPlaces,
     Rules,
+    /// The rules every game follows where it sets none of its own; open with no game.
+    DefaultRules,
     /// The game's own skills.
     Skills,
     /// The user's global skills, shared by every game: pinned beside Keys, open with no game.
@@ -871,7 +873,13 @@ impl Hangar {
         if w != self.current {
             let shared = matches!(
                 self.page,
-                Page::Overview | Page::Inbox | Page::Activity | Page::AllPlaces | Page::Keys | Page::GlobalSkills
+                Page::Overview
+                    | Page::Inbox
+                    | Page::Activity
+                    | Page::AllPlaces
+                    | Page::Keys
+                    | Page::GlobalSkills
+                    | Page::DefaultRules
             );
             match shared {
                 true => self.select_game(w),
@@ -1250,8 +1258,14 @@ impl Hangar {
         self.studio_pending.contains_key(&(workspace, place.to_string(), lane))
     }
 
-    pub fn set_rule(&mut self, env: Env, action: Action, rule: Rule, cx: &mut Context<Self>) {
-        self.run(Command::SetRule { workspace: self.workspace_id(), env, action, rule });
+    /// The game whose rules the page shows: None on Default rules.
+    pub fn ruled(&self) -> Option<WorkspaceId> {
+        (self.page != Page::DefaultRules).then(|| self.workspace_id())
+    }
+
+    /// Sets a rule on the page's rules; None goes back to the default one.
+    pub fn set_rule(&mut self, env: Env, action: Action, rule: Option<Rule>, cx: &mut Context<Self>) {
+        self.run(Command::SetRule { workspace: self.ruled(), env, action, rule });
         cx.notify();
     }
 

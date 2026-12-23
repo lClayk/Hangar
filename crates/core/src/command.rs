@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Secret,
+    Account, Action, Agent, AgentId, Decision, Env, Key, Place, PlaceFlag, PlaceIds, Rule, RulePreset, Rules, Secret,
     Settings, Studio, SyncMode, Workspace, WorkspaceId,
 };
 
@@ -72,16 +72,19 @@ pub enum Command {
         workspace: WorkspaceId,
         to: WorkspaceId,
     },
+    /// Sets a rule of the game's own, or with None goes back to the default rule. Without a
+    /// workspace, sets the default itself (None: Hangar's own).
     SetRule {
-        workspace: WorkspaceId,
+        workspace: Option<WorkspaceId>,
         env: Env,
         action: Action,
-        rule: Rule,
+        rule: Option<Rule>,
     },
-    /// Sets the workspace's rules to a preset (see `Rules::apply`).
+    /// Sets the rules a preset names, the game's or the default ones, or with None goes back as
+    /// `SetRule` does.
     SetRules {
-        workspace: WorkspaceId,
-        preset: RulePreset,
+        workspace: Option<WorkspaceId>,
+        preset: Option<RulePreset>,
     },
     /// A place whose name the workspace already has is numbered ("Lobby 2"). Built by
     /// `NewPlaces::add`, so its switches come from the user's defaults.
@@ -206,6 +209,24 @@ pub enum Applied {
     Removed(Vec<AgentId>),
 }
 
+/// Sets the rule of a game, or the account's (see `Command::SetRule`).
+fn set_rule(
+    account: &mut Account,
+    workspace: Option<WorkspaceId>,
+    env: Env,
+    action: Action,
+    rule: Option<Rule>,
+) -> Applied {
+    match workspace {
+        Some(id) => {
+            let Some(w) = account.workspaces.iter_mut().find(|w| w.id == id) else { return Applied::Nothing };
+            w.rules.set(env, action, rule);
+        }
+        None => account.rules.set(env, action, rule.unwrap_or_else(|| Rules::default().get(env, action))),
+    }
+    Applied::Account
+}
+
 impl Command {
     /// Makes the command's change to `account`. Commands that name something gone do nothing.
     pub fn apply(&self, account: &mut Account, now: SystemTime) -> Applied {
@@ -302,15 +323,17 @@ impl Command {
                 account.workspaces.insert(to, game);
                 Applied::Account
             }
-            Command::SetRule { workspace: id, env, action, rule } => {
-                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                account.workspaces[index].rules.set(*env, *action, *rule);
-                Applied::Account
-            }
-            Command::SetRules { workspace: id, preset } => {
-                let Some(index) = workspace(account, *id) else { return Applied::Nothing };
-                account.workspaces[index].rules.apply(*preset);
-                Applied::Account
+            Command::SetRule { workspace, env, action, rule } => set_rule(account, *workspace, *env, *action, *rule),
+            Command::SetRules { workspace, preset } => {
+                let mut applied = Applied::Nothing;
+                for (env, action) in crate::rule_cells() {
+                    let rule = preset.map(|preset| preset.rule(env, action));
+                    // What the preset says nothing of stays.
+                    if rule != Some(None) {
+                        applied = set_rule(account, *workspace, env, action, rule.flatten());
+                    }
+                }
+                applied
             }
             Command::AddPlace { workspace: id, name, ids, folder, project, mode, two_way, protected } => {
                 let Some(index) = workspace(account, *id) else { return Applied::Nothing };
@@ -425,7 +448,12 @@ mod tests {
         let ids: Vec<AgentId> = account.workspaces[0].agents.iter().map(|a| a.id).collect();
         assert_eq!(remove.apply(&mut account, now), Applied::Removed(ids));
         assert_eq!(account.workspaces[0].id, second);
-        let rule = Command::SetRule { workspace: first, env: Env::Live, action: Action::Publish, rule: Rule::Deny };
+        let rule = Command::SetRule {
+            workspace: Some(first),
+            env: Env::Live,
+            action: Action::Publish,
+            rule: Some(Rule::Deny),
+        };
         assert_eq!(rule.apply(&mut account, now), Applied::Nothing);
 
         let ids = PlaceIds { live: Some(1), test: None };
@@ -433,6 +461,36 @@ mod tests {
         let add = NewPlaces::default().add(second, "main".into(), ids, "C:/MyGame-2".into(), None, None);
         assert_eq!(add.apply(&mut account, now), Applied::Account);
         assert_eq!(account.workspaces[0].places.last().unwrap().name, "main 2");
+    }
+
+    #[test]
+    fn games_follow_the_default_rules_until_they_set_their_own() {
+        let (mut account, now) = account();
+        let (first, second) = (account.workspaces[0].id, account.workspaces[1].id);
+        let set = |account: &mut Account, workspace, rule| {
+            let (env, action) = (Env::Live, Action::Publish);
+            assert_eq!(Command::SetRule { workspace, env, action, rule }.apply(account, now), Applied::Account);
+        };
+        let publish = |account: &Account, env| {
+            let rule = |w: usize| account.workspaces[w].rule(&account.rules, env, Action::Publish);
+            (rule(0), rule(1))
+        };
+        set(&mut account, Some(first), Some(Rule::Deny));
+        // The default moves the other game only, even after it once said the same as the first's own.
+        set(&mut account, None, Some(Rule::Deny));
+        let all = Command::SetRules { workspace: None, preset: Some(RulePreset::AllowAll) };
+        assert_eq!(all.apply(&mut account, now), Applied::Account);
+        assert_eq!(publish(&account, Env::Live), (Rule::Deny, Rule::Allow));
+        set(&mut account, Some(first), None);
+        assert_eq!(publish(&account, Env::Live), (Rule::Allow, Rule::Allow));
+
+        // A live preset says nothing of test, so the game still follows the default there.
+        let lock = Command::SetRules { workspace: Some(second), preset: Some(RulePreset::LockDownLive) };
+        lock.apply(&mut account, now);
+        assert_eq!(publish(&account, Env::Live), (Rule::Allow, Rule::Deny));
+        assert_eq!(account.workspaces[1].rules.get(Env::Test, Action::Publish), None);
+        Command::SetRules { workspace: Some(second), preset: None }.apply(&mut account, now);
+        assert_eq!(account.workspaces[1].rules.count(), 0);
     }
 
     #[test]

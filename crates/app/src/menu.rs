@@ -119,7 +119,8 @@ pub enum MenuAction {
     EditKey(usize),
     RecheckKey(usize),
     RemoveKey(usize),
-    RulePreset(RulePreset),
+    /// None goes back to the default rules, or on Default rules to Hangar's own.
+    RulePreset(Option<RulePreset>),
     /// Starts or stops place `index`'s sync.
     SyncPlace(usize, bool),
     EditPlace(usize),
@@ -395,10 +396,14 @@ impl Hangar {
                 rows.push(danger("trash", "Remove", MenuAction::RemovePlace(index)));
                 rows
             }
-            MenuKind::RulePresets => RulePreset::ALL
-                .into_iter()
-                .map(|preset| item(Lead::Icon("shield"), preset.label(), MenuAction::RulePreset(preset)))
-                .collect(),
+            MenuKind::RulePresets => {
+                let back = if self.ruled().is_some() { "Follow the default rules" } else { "Hangar's own defaults" };
+                let presets = RulePreset::ALL.into_iter().map(|preset| (preset.label(), Some(preset)));
+                presets
+                    .map(|(label, preset)| item(Lead::Icon("shield"), label, MenuAction::RulePreset(preset)))
+                    .chain([item(Lead::Icon("refresh"), back, MenuAction::RulePreset(None))])
+                    .collect()
+            }
             MenuKind::Editor => Editor::ALL
                 .iter()
                 .map(|&editor| Row::Item {
@@ -550,8 +555,14 @@ impl Hangar {
             }
             MenuAction::RemovePlace(place) => self.remove_place(place, window, cx),
             MenuAction::RulePreset(preset) => {
-                self.run(Command::SetRules { workspace: self.workspace_id(), preset });
-                self.toast(format!("Rules set to {}", preset.label().to_lowercase()), cx);
+                let workspace = self.ruled();
+                self.run(Command::SetRules { workspace, preset });
+                let done = match (preset, workspace) {
+                    (Some(preset), _) => format!("Rules set to {}", preset.label().to_lowercase()),
+                    (None, Some(_)) => "This game follows the default rules".to_string(),
+                    (None, None) => "Default rules are Hangar's own again".to_string(),
+                };
+                self.toast(done, cx);
             }
             MenuAction::SetEditor(editor) => self.update_settings(|s| s.editor = editor, cx),
         }

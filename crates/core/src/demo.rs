@@ -131,6 +131,7 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
     my_game.request(
         0,
         &keys,
+        &Rules::default(),
         Ask {
             action: Action::Publish,
             scopes: &[("universe-places", "write")],
@@ -144,6 +145,7 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
     tycoon.request(
         0,
         &keys,
+        &Rules::default(),
         Ask {
             action: Action::WriteData,
             scopes: &[("universe-datastores.objects", "update")],
@@ -153,7 +155,8 @@ pub fn account(now: SystemTime, folders: &Path) -> Account {
         },
         now,
     );
-    Account { workspaces: vec![my_game, obby(&folders.join("Obby Rush")), tycoon], keys, next_id: 8 }
+    let workspaces = vec![my_game, obby(&folders.join("Obby Rush")), tycoon];
+    Account { workspaces, keys, next_id: 8, rules: Rules::default() }
 }
 
 fn experiences(live: u64, test: u64) -> Vec<Experience> {
@@ -265,9 +268,8 @@ fn my_game(now: SystemTime, folder: &Path) -> Workspace {
         output: VecDeque::new(),
     };
 
-    let mut rules = Rules::default();
-    rules.set(Env::Live, Action::ReadData, Rule::Allow);
-    rules.set(Env::Live, Action::Products, Rule::Deny);
+    let mut rules = OwnRules::default();
+    rules.set(Env::Live, Action::Products, Some(Rule::Deny));
     Workspace {
         id: WorkspaceId(1),
         name: "MyGame".into(),
@@ -296,7 +298,7 @@ fn obby(folder: &Path) -> Workspace {
         folder: Some(folder.into()),
         icon: None,
         group: Some("Prototypes".into()),
-        rules: Rules::default(),
+        rules: OwnRules::default(),
         places: vec![place(folder, "Main", 456789)],
         skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],
         agents: vec![],
@@ -338,7 +340,7 @@ fn tycoon(now: SystemTime, folder: &Path) -> Workspace {
         folder: Some(folder.into()),
         icon: None,
         group: Some("Main".into()),
-        rules: Rules::default(),
+        rules: OwnRules::default(),
         places: vec![place(folder, "Tower", 567890)],
         skills: vec![skill("roblox-brain", "Roblox engine, Luau and Rojo basics every agent needs")],
         agents: vec![rebalance],

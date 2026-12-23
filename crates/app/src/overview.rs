@@ -129,7 +129,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                         _ => ("Denied ", p.red),
                     };
                     let by = match (state, approval.action) {
-                        (ApprovalState::ByRule(_), Action::Places) => " (Approve place changes is off)",
+                        (ApprovalState::ByRule(_), Action::Places | Action::App) => " by your settings",
                         (ApprovalState::ByRule(_), _) => " by the game's rule",
                         _ => "",
                     };
@@ -436,12 +436,11 @@ pub fn approval_card(
         true => button(id, label, Tone::Off, None),
         false => button(id, label, tone, None),
     };
-    // A place change asks by the user's setting, not a rule, and a change to Hangar itself always
-    // does, one at a time. Neither needs a key.
+    // A change to places or to Hangar itself asks by the user's settings, not a game's rule, the
+    // latter one at a time. Neither needs a key.
     let (places, app) = (approval.action == Action::Places, approval.action == Action::App);
     let rule = match approval.action {
-        Action::Places => "Approve place changes is on".to_string(),
-        Action::App => "Always asks".to_string(),
+        Action::Places | Action::App => "What agents may change".to_string(),
         action => format!("{} on {env} is set to Ask", action.label()),
     };
     card(

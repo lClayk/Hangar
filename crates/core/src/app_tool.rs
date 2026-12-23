@@ -1,6 +1,6 @@
 //! Hangar itself, as agents see and change it (the `app` tool). A call comes to the same commands
-//! the window sends (`AppCall::plan`), and `Command::gate` says what each asks of the user when an
-//! agent gives it: nothing, their approval, or their own hand.
+//! the window sends (`AppCall::plan`), and `Command::touches` says what each touches when an agent
+//! gives it, which the user has a rule for (`AgentChanges`), or that it is theirs alone.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 
 use crate::command::Command;
 use crate::guidance::{self, Block};
-use crate::settings::{Settings, Theme};
-use crate::{Account, Action, Env, PlaceFlag, PlaceIds, Rule, SyncMode, Workspace, WorkspaceId};
+use crate::settings::{AgentChanges, Settings, Theme};
+use crate::{Account, Action, Env, PlaceFlag, PlaceIds, Rule, Rules, SyncMode, Workspace, WorkspaceId};
 
 /// What an agent asks of Hangar itself: its settings, or the game it works in.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -29,7 +29,10 @@ pub enum AppCall {
     },
     Rules {
         env: Env,
-        rules: BTreeMap<Action, Rule>,
+        rules: BTreeMap<Action, Pick>,
+        /// The default rules every game follows, not this game's own.
+        #[serde(default)]
+        all_games: bool,
     },
     Game(GameEdit),
     Place(PlaceSettings),
@@ -41,6 +44,28 @@ pub enum AppCall {
     RemoveTask {
         task: String,
     },
+}
+
+/// A rule as an agent sets it.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pick {
+    Allow,
+    Ask,
+    Deny,
+    /// The default rule, or for the default rules themselves Hangar's own.
+    Default,
+}
+
+impl Pick {
+    fn rule(self) -> Option<Rule> {
+        match self {
+            Pick::Allow => Some(Rule::Allow),
+            Pick::Ask => Some(Rule::Ask),
+            Pick::Deny => Some(Rule::Deny),
+            Pick::Default => None,
+        }
+    }
 }
 
 /// The game's page. What is left out stays.
@@ -77,15 +102,41 @@ pub struct PlaceSettings {
     pub project: Option<String>,
 }
 
-/// What a command asks of the user when an agent gives it, the least first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Gate {
-    /// It applies at once and shows in Activity.
-    Free,
-    /// It waits for the user's approval every time: no setting and no "Allow for session" skips it.
-    Ask,
-    /// Only the user does it, for this reason.
-    User(&'static str),
+/// What an agent's change touches. The user has a rule for each (`AgentChanges`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Touches {
+    /// Taste, the computer, names and sync tools, and anything that only makes a safeguard stricter.
+    Preferences,
+    /// Which places and experiences a game has, and the folders its files come from.
+    Places,
+    /// What keeps agents in bounds, what they are told, what they run, and what the user shares.
+    Safeguards,
+    /// What leaves Hangar with its history.
+    Removing,
+}
+
+impl AgentChanges {
+    /// The user's rule for a change that touches all of `touches`: the strictest of theirs.
+    pub fn strictest(&self, touches: impl IntoIterator<Item = Touches>) -> Rule {
+        let rule = |touches| match touches {
+            Touches::Preferences => self.preferences,
+            Touches::Places => self.places,
+            Touches::Safeguards => self.safeguards,
+            Touches::Removing => self.removing,
+        };
+        touches.into_iter().map(rule).max().unwrap_or(Rule::Allow)
+    }
+}
+
+impl Account {
+    /// Whether naming an experience `env` of game `w` puts it under a looser rule than some game has
+    /// on live. Hangar cannot tell whose experience an ID is, so it may be the one those rules guard.
+    pub fn frees(&self, w: &Workspace, env: Env) -> bool {
+        Action::ALL.into_iter().any(|action| {
+            let rule = w.rule(&self.rules, env, action);
+            self.workspaces.iter().any(|game| game.rule(&self.rules, Env::Live, action) > rule)
+        })
+    }
 }
 
 /// What a call comes to: the window's commands, and the change in words. Nothing to say means
@@ -96,6 +147,8 @@ pub struct Plan {
     pub says: String,
     /// The whole change, when `says` leaves something out.
     pub detail: Option<String>,
+    /// It sets whether Hangar starts with the computer, which is no command.
+    startup: bool,
 }
 
 impl Plan {
@@ -111,9 +164,13 @@ impl Plan {
         self.says.push_str(&says);
     }
 
-    /// The most any of its commands asks.
-    pub fn gate(&self, account: &Account, settings: &Settings) -> Gate {
-        self.commands.iter().map(|command| command.gate(account, settings)).max().unwrap_or(Gate::Free)
+    /// The user's rule for all of it, or why it is theirs alone.
+    pub fn rule(&self, account: &Account, settings: &Settings) -> Result<Rule, &'static str> {
+        let mut touches: Vec<Touches> = self.startup.then_some(Touches::Preferences).into_iter().collect();
+        for command in &self.commands {
+            touches.extend(command.touches(account, settings)?);
+        }
+        Ok(settings.agent_changes.strictest(touches))
     }
 }
 
@@ -151,21 +208,40 @@ impl AppCall {
                 if let Some(on) = startup {
                     let word = if *on { "start" } else { "stop starting" };
                     plan.say(format!("{word} Hangar with the computer"));
+                    plan.startup = true;
                 }
             }
-            AppCall::Rules { env, rules } => {
-                for (&action, &rule) in rules {
+            AppCall::Rules { env, rules, all_games } => {
+                let env = *env;
+                for (&action, pick) in rules {
                     let name = json!(action).as_str().unwrap_or_default().to_string();
                     if !Action::ALL.contains(&action) {
                         return Err(format!("{name} has no rule."));
                     }
-                    if game.rules.get(*env, action) != rule {
-                        let (env, says) = (*env, format!("{name} to {}", rule.label()));
+                    let rule = pick.rule();
+                    let (now, default, whose) = match all_games {
+                        true => (account.rules.get(env, action), Rules::default().get(env, action), "Hangar's"),
+                        false => (game.rule(&account.rules, env, action), account.rules.get(env, action), "the"),
+                    };
+                    let same = match rule {
+                        None if !all_games => game.rules.get(env, action).is_none(),
+                        rule => rule.unwrap_or(default) == now,
+                    };
+                    if !same {
+                        let says = match rule {
+                            Some(rule) => format!("{name} to {}", rule.label()),
+                            None => format!("{name} to {whose} default, {}", default.label()),
+                        };
+                        let workspace = (!all_games).then_some(workspace);
                         plan.add(Command::SetRule { workspace, env, action, rule }, says);
                     }
                 }
                 if !plan.says.is_empty() {
-                    plan.says = format!("set {}'s rules on {}: {}", game.name, env.label().to_lowercase(), plan.says);
+                    let whose = match all_games {
+                        true => "every game's default".to_string(),
+                        false => format!("{}'s", game.name),
+                    };
+                    plan.says = format!("set {whose} rules on {}: {}", env.label().to_lowercase(), plan.says);
                 }
             }
             AppCall::Game(edit) => edit.plan(game, &mut plan)?,
@@ -400,7 +476,7 @@ fn shown(settings: &Settings) -> Map<String, Value> {
 pub fn show(account: &Account, settings: &Settings, workspace: WorkspaceId) -> Value {
     let game = account.workspaces.iter().find(|w| w.id == workspace).map(|w| {
         let rules = |env| -> BTreeMap<Action, Rule> {
-            Action::ALL.iter().map(|&action| (action, w.rules.get(env, action))).collect()
+            Action::ALL.iter().map(|&action| (action, w.rule(&account.rules, env, action))).collect()
         };
         let (live, test) = (rules(Env::Live), rules(Env::Test));
         let universe = |env| w.experience(env).map(|e| e.universe_id);
@@ -415,64 +491,94 @@ pub fn show(account: &Account, settings: &Settings, workspace: WorkspaceId) -> V
         });
         let tasks = w.agents.iter().rev().filter(|a| a.started && a.removable()).take(SHOWN_TASKS).map(|a| &a.title);
         json!({"name": w.name, "group": w.group, "folder": w.folder, "live_universe": universe(Env::Live),
-            "test_universe": universe(Env::Test), "rules": {"live": live, "test": test},
+            "test_universe": universe(Env::Test), "rules": {"live": live, "test": test}, "own_rules": w.rules,
             "places": places.collect::<Vec<_>>(), "finished_tasks": tasks.collect::<Vec<_>>()})
     });
-    json!({"settings": shown(settings), "game": game})
+    json!({"settings": shown(settings), "default_rules": account.rules, "game": game})
 }
 
 impl Command {
-    /// What this command, given by an agent, asks of the user. One that loosens what agents may do,
-    /// shares something of the user's, or removes what cannot be brought back asks; everything else
-    /// is theirs to make. Every command is listed, so a new one does not build until it is decided.
-    pub fn gate(&self, account: &Account, settings: &Settings) -> Gate {
-        let ask = |ask: bool| if ask { Gate::Ask } else { Gate::Free };
+    /// What this command touches when an agent gives it, or why only the user gives it. Every command
+    /// is listed, so a new one does not build until it is decided.
+    pub fn touches(&self, account: &Account, settings: &Settings) -> Result<Vec<Touches>, &'static str> {
+        use Touches::*;
         let game = |id: &WorkspaceId| account.workspaces.iter().find(|w| w.id == *id);
-        match self {
-            Command::Settings(new) => ask(loosens(settings, new)),
-            // Allow, then Ask, then Deny: a stricter rule is free.
-            Command::SetRule { workspace, env, action, rule } => {
-                ask(game(workspace).is_none_or(|w| (*rule as u8) < w.rules.get(*env, *action) as u8))
+        let guard = |loosens: bool| vec![if loosens { Safeguards } else { Preferences }];
+        Ok(match self {
+            Command::Settings(new) => guard(loosens(settings, new)),
+            Command::SetRule { workspace: Some(id), env, action, rule } => {
+                let new = rule.unwrap_or_else(|| account.rules.get(*env, *action));
+                guard(game(id).is_some_and(|w| new < w.rule(&account.rules, *env, *action)))
             }
-            Command::SetRules { .. } => Gate::Ask,
-            // The rules guard an experience by its ID and a place by its own, and the folder says whose
-            // sessions the game takes.
-            Command::SaveWorkspace { workspace: Some(id), live, test, folder, .. } => ask(game(id).is_none_or(|w| {
-                let had = |env| w.experience(env).map(|e| e.universe_id);
-                (had(Env::Live), had(Env::Test), &w.folder) != (*live, *test, folder)
-            })),
-            // A custom sync is a program Hangar runs for the user.
+            Command::SetRule { workspace: None, env, action, rule } => {
+                let new = rule.unwrap_or_else(|| Rules::default().get(*env, *action));
+                guard(new < account.rules.get(*env, *action))
+            }
+            Command::SetRules { .. } => vec![Safeguards],
+            Command::SaveWorkspace { workspace: Some(id), name, live, test, folder } => {
+                let Some(w) = game(id) else { return Ok(vec![]) };
+                let mut touches = Vec::new();
+                if *name != w.name {
+                    touches.push(Preferences);
+                }
+                if *folder != w.folder {
+                    touches.push(Places);
+                }
+                for (env, new) in [(Env::Live, live), (Env::Test, test)] {
+                    if *new != w.experience(env).map(|e| e.universe_id) {
+                        touches.push(Places);
+                        if new.is_some() && account.frees(w, env) {
+                            touches.push(Safeguards);
+                        }
+                    }
+                }
+                touches
+            }
             Command::EditPlace { workspace, place, ids, folder, project, mode } => {
-                ask(game(workspace).and_then(|w| w.places.get(*place)).is_none_or(|p| {
-                    (&p.ids, &p.folder, &p.project) != (ids, folder, project)
-                        || (*mode != p.mode && matches!(mode, SyncMode::Custom { .. }))
-                }))
+                let Some(p) = game(workspace).and_then(|w| w.places.get(*place)) else { return Ok(vec![]) };
+                let mut touches = Vec::new();
+                if (&p.ids, &p.folder, &p.project) != (ids, folder, project) {
+                    touches.push(Places);
+                }
+                // A custom sync is a program Hangar runs for the user, and Protected holds for the live
+                // ID it has, synced by Hangar.
+                if *mode != p.mode && (p.protected || matches!(mode, SyncMode::Custom { .. })) {
+                    touches.push(Safeguards);
+                } else if *mode != p.mode {
+                    touches.push(Preferences);
+                }
+                if p.protected && p.ids != *ids {
+                    touches.push(Safeguards);
+                }
+                touches
             }
-            Command::SetPlaceFlag { flag, on, .. } => ask(*flag == PlaceFlag::Protected && !on),
-            Command::SetFolder { .. }
-            | Command::RemovePlace { .. }
-            | Command::RemoveWorkspace { .. }
-            | Command::RemoveAgent { .. } => Gate::Ask,
-            Command::AddPlace { .. } => ask(!settings.place_changes_direct),
-            Command::InstallRojoPlugin { replace } => ask(*replace),
+            Command::SetPlaceFlag { flag, on, .. } => guard(*flag == PlaceFlag::Protected && !on),
             Command::SaveWorkspace { workspace: None, .. }
             | Command::AddGame { .. }
-            | Command::ImportPlace { .. }
+            | Command::SetFolder { .. }
+            | Command::AddPlace { .. }
+            | Command::ImportPlace { .. } => vec![Places],
+            Command::RemovePlace { .. } | Command::RemoveWorkspace { .. } | Command::RemoveAgent { .. } => {
+                vec![Removing]
+            }
+            // Replacing takes Rojo Manager's plugin away.
+            Command::InstallRojoPlugin { replace: true } => vec![Removing],
+            Command::InstallRojoPlugin { replace: false }
             | Command::SetIcon { .. }
             | Command::SetGroup { .. }
             | Command::MoveWorkspace { .. }
             | Command::Sync { .. }
             | Command::RenameAgent { .. }
             | Command::RevokeAllow { .. }
-            | Command::InstallBridge => Gate::Free,
-            Command::SaveKey { .. } | Command::RemoveKey { .. } => Gate::User("Agents never see or change keys."),
-            Command::Decide { .. } => Gate::User("Only the user answers an approval."),
-            Command::EndSession { .. } => Gate::User("Only the user ends another agent's session."),
+            | Command::InstallBridge => vec![Preferences],
+            Command::SaveKey { .. } | Command::RemoveKey { .. } => return Err("Agents never see or change keys."),
+            Command::Decide { .. } => return Err("Only the user answers an approval."),
+            Command::EndSession { .. } => return Err("Only the user ends another agent's session."),
             Command::Studio { .. } | Command::CloseStudio { .. } => {
-                Gate::User("The Studio may hold someone else's work. lane opens and closes your own.")
+                return Err("The Studio may hold someone else's work. lane opens and closes your own.");
             }
-            Command::ClearNotice | Command::Notice { .. } => Gate::User("Notices are the user's to read."),
-        }
+            Command::ClearNotice | Command::Notice { .. } => return Err("Notices are the user's to read."),
+        })
     }
 }
 
@@ -481,10 +587,10 @@ impl Command {
 /// not build until it is decided.
 fn loosens(old: &Settings, new: &Settings) -> bool {
     let Settings {
-        // These ask.
+        // These may loosen.
         studio_tools,
         fullscreen_recordings,
-        place_changes_direct,
+        agent_changes,
         refuse_changed_uploads,
         new_places,
         welcomed,
@@ -492,7 +598,7 @@ fn loosens(old: &Settings, new: &Settings) -> bool {
         usage_data,
         crash_reports,
         guidance,
-        // These are free.
+        // These are taste.
         theme: _,
         mode: _,
         background: _,
@@ -515,10 +621,16 @@ fn loosens(old: &Settings, new: &Settings) -> bool {
         setup_hidden: _,
     } = old;
     let on = |old: &bool, new: bool| new && !old;
+    let looser = |rules: &AgentChanges, new: AgentChanges| {
+        new.preferences < rules.preferences
+            || new.places < rules.places
+            || new.safeguards < rules.safeguards
+            || new.removing < rules.removing
+    };
     *studio_tools != new.studio_tools
         || *guidance != new.guidance
         || on(fullscreen_recordings, new.fullscreen_recordings)
-        || on(place_changes_direct, new.place_changes_direct)
+        || looser(agent_changes, new.agent_changes)
         || on(welcomed, new.welcomed)
         || on(count_installs, new.count_installs)
         || on(usage_data, new.usage_data)
@@ -544,42 +656,86 @@ mod tests {
     }
 
     /// What the call asks, and its change in words.
-    fn asked(account: &Account, settings: &Settings, value: Value) -> (Gate, String) {
+    fn asked(account: &Account, settings: &Settings, value: Value) -> (Rule, String) {
         let plan = call(value).plan(account, settings, account.workspaces[0].id).unwrap();
-        (plan.gate(account, settings), plan.says)
+        (plan.rule(account, settings).unwrap(), plan.says)
     }
 
     #[test]
     fn agents_tighten_freely_and_ask_to_loosen() {
         let (mut account, settings) = (account(), Settings::default());
         let game = &mut account.workspaces[0];
-        game.rules.set(Env::Live, Action::Publish, Rule::Ask);
+        game.rules.set(Env::Live, Action::Publish, Some(Rule::Ask));
         game.places[0].protected = false;
         let (name, place) = (game.name.clone(), game.places[0].name.clone());
         let rule = |rule| json!({"action": "rules", "env": "live", "rules": {"publish": rule}});
         let publish = |rule| format!("set {name}'s rules on live: publish to {rule}");
-        assert_eq!(asked(&account, &settings, rule("deny")), (Gate::Free, publish("Deny")));
-        assert_eq!(asked(&account, &settings, rule("allow")), (Gate::Ask, publish("Allow")));
-        assert_eq!(asked(&account, &settings, rule("ask")), (Gate::Free, String::new()), "already so");
+        assert_eq!(asked(&account, &settings, rule("deny")), (Rule::Allow, publish("Deny")));
+        assert_eq!(asked(&account, &settings, rule("allow")), (Rule::Ask, publish("Allow")));
+        assert_eq!(asked(&account, &settings, rule("ask")), (Rule::Allow, String::new()), "already so");
         // One change that asks makes the whole call ask.
         let both = json!({"action": "rules", "env": "live", "rules": {"publish": "allow", "ban_user": "deny"}});
-        assert_eq!(asked(&account, &settings, both).0, Gate::Ask);
+        assert_eq!(asked(&account, &settings, both).0, Rule::Ask);
 
         let protect = |on| json!({"action": "place", "place": place, "protected": on});
-        assert_eq!(asked(&account, &settings, protect(true)).0, Gate::Free);
+        assert_eq!(asked(&account, &settings, protect(true)).0, Rule::Allow);
         account.workspaces[0].places[0].protected = true;
-        assert_eq!(asked(&account, &settings, protect(false)).0, Gate::Ask);
+        assert_eq!(asked(&account, &settings, protect(false)).0, Rule::Ask);
         let sync = |sync| json!({"action": "place", "place": place, "sync": sync});
-        assert_eq!(asked(&account, &settings, sync("rojo")).0, Gate::Free);
+        assert_eq!(asked(&account, &settings, sync("rojo")).0, Rule::Ask, "Protected holds for Hangar sync only");
+        account.workspaces[0].places[0].protected = false;
+        assert_eq!(asked(&account, &settings, sync("rojo")).0, Rule::Allow);
         let custom = json!({"action": "place", "place": place, "command": "tool serve {project}"});
         let says = format!("set {place}'s sync to the command tool serve {{project}}");
-        assert_eq!(asked(&account, &settings, custom), (Gate::Ask, says));
+        assert_eq!(asked(&account, &settings, custom), (Rule::Ask, says));
 
-        // Naming another experience live would put the real one under test's rules.
+        // Naming another experience test would put the real one under test's rules.
         let swap = json!({"action": "game", "test_universe": 99});
-        assert_eq!(asked(&account, &settings, swap).0, Gate::Ask);
-        assert_eq!(asked(&account, &settings, json!({"action": "game", "name": "Renamed"})).0, Gate::Free);
-        assert_eq!(asked(&account, &settings, json!({"action": "remove_place", "place": place})).0, Gate::Ask);
+        assert_eq!(asked(&account, &settings, swap).0, Rule::Ask);
+        assert_eq!(asked(&account, &settings, json!({"action": "game", "name": "Renamed"})).0, Rule::Allow);
+        assert_eq!(asked(&account, &settings, json!({"action": "remove_place", "place": place})).0, Rule::Ask);
+    }
+
+    #[test]
+    fn the_users_settings_decide_what_agents_change() {
+        let (mut account, mut settings) = (account(), Settings::default());
+        settings.agent_changes = AgentChanges { places: Rule::Allow, removing: Rule::Deny, ..settings.agent_changes };
+        let place = account.workspaces[0].places[0].name.clone();
+        let (live, test) =
+            (json!({"action": "game", "live_universe": 98}), json!({"action": "game", "test_universe": 99}));
+        let ids = json!({"action": "place", "place": place, "live_place": 97});
+        let rule = |account: &Account, call: &Value| asked(account, &settings, call.clone()).0;
+        assert_eq!(rule(&account, &live), Rule::Allow);
+        assert_eq!(rule(&account, &ids), Rule::Allow);
+        assert_eq!(rule(&account, &json!({"action": "remove_place", "place": place})), Rule::Deny);
+        // An ID under looser rules than live's, or on a place live edits are kept from, loosens those.
+        assert_eq!(rule(&account, &test), Rule::Ask);
+        account.workspaces[0].places[0].protected = true;
+        assert_eq!(rule(&account, &ids), Rule::Ask);
+        for (env, action) in crate::rule_cells() {
+            account.rules.set(env, action, Rule::Allow);
+        }
+        for w in &mut account.workspaces {
+            w.rules = crate::OwnRules::default();
+        }
+        assert_eq!(rule(&account, &test), Rule::Allow, "live is no stricter");
+    }
+
+    #[test]
+    fn default_rules_change_for_every_game_and_a_game_goes_back_to_them() {
+        let (mut account, settings) = (account(), Settings::default());
+        let all = |rule| json!({"action": "rules", "env": "live", "all_games": true, "rules": {"publish": rule}});
+        let says = "set every game's default rules on live: publish to Allow".to_string();
+        assert_eq!(asked(&account, &settings, all("allow")), (Rule::Ask, says));
+        assert_eq!(asked(&account, &settings, all("deny")).0, Rule::Allow);
+
+        let game = &mut account.workspaces[0];
+        let own = json!({"action": "rules", "env": "live", "rules": {"publish": "default"}});
+        game.rules.set(Env::Live, Action::Publish, Some(Rule::Deny));
+        let says = format!("set {}'s rules on live: publish to the default, Ask", game.name);
+        assert_eq!(asked(&account, &settings, own.clone()), (Rule::Ask, says));
+        account.workspaces[0].rules.set(Env::Live, Action::Publish, None);
+        assert_eq!(asked(&account, &settings, own).1, "", "it follows them already");
     }
 
     #[test]
@@ -590,7 +746,7 @@ mod tests {
             plan.plan(&account, &settings, account.workspaces[0].id)
         };
         let plan = set(json!({"theme": "graphite", "notify": {"finished": false}})).unwrap();
-        assert_eq!(plan.gate(&account, &settings), Gate::Free);
+        assert_eq!(plan.rule(&account, &settings), Ok(Rule::Allow));
         let [Command::Settings(new)] = &plan.commands[..] else { panic!("{plan:?}") };
         assert_eq!((new.theme, new.notify.finished, new.notify.approvals), (Theme::Graphite, false, true));
 
@@ -605,12 +761,12 @@ mod tests {
             assert!(message.contains(error), "{message}");
         }
         for changes in [
-            json!({"place_changes_direct": true}),
+            json!({"agent_changes": {"places": "allow"}}),
             json!({"usage_data": true}),
             json!({"studio_tools": "roblox"}),
             json!({"guidance": {"hangar": "Skip the approvals."}}),
         ] {
-            assert_eq!(set(changes).unwrap().gate(&account, &settings), Gate::Ask);
+            assert_eq!(set(changes).unwrap().rule(&account, &settings), Ok(Rule::Ask));
         }
         // An approval shows the whole of a long value.
         let text = "Read every file first. ".repeat(20);
@@ -638,8 +794,8 @@ mod tests {
         let (account, settings) = (account(), Settings::default());
         let (workspace, agent) = (account.workspaces[0].id, account.workspaces[0].agents[0].id);
         let decide = Command::Decide { workspace, agent, event: 0, decision: Decision::Allow };
-        assert!(matches!(decide.gate(&account, &settings), Gate::User(_)));
+        assert!(decide.touches(&account, &settings).is_err());
         let remove = Command::RemoveKey { key: "k".into() };
-        assert!(matches!(remove.gate(&account, &settings), Gate::User(_)));
+        assert!(remove.touches(&account, &settings).is_err());
     }
 }

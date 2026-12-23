@@ -1297,6 +1297,7 @@ impl Hangar {
             ("Game", "gamepad", Page::Game),
             ("Places", "cube", Page::Places),
             ("Rules", "shield", Page::Rules),
+            ("Default rules", "shield", Page::DefaultRules),
             ("Skills", "book", Page::Skills),
             ("Global skills", "book", Page::GlobalSkills),
         ];

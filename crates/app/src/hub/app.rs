@@ -1,8 +1,8 @@
 //! The `app` tool: agents change Hangar itself through the window's own commands. What a call comes
-//! to and what asks the user first is `hangar_core::app_tool`; this finds the agent's files, records
+//! to and what it touches is `hangar_core::app_tool`; this finds the agent's files, records
 //! the change like any approval, and runs it.
 
-use hangar_core::app_tool::{self, Gate};
+use hangar_core::app_tool;
 
 use super::*;
 use crate::{backdrop, startup};
@@ -31,14 +31,10 @@ impl Hub {
         if plan.says.is_empty() {
             return done("Nothing to change: it is that way already.".into());
         }
-        let approve = match plan.gate(&state.account, &state.settings) {
-            Gate::Free => false,
-            Gate::Ask => true,
-            Gate::User(why) => return Err(ControlError::bad(why)),
-        };
+        let rule = plan.rule(&state.account, &state.settings).map_err(ControlError::bad)?;
         let env = if let AppCall::Rules { env, .. } = &call { *env } else { Env::Live };
         let action = hangar_core::Action::App;
-        let change = hangar_core::Change { action, env, target: plan.says, detail: plan.detail, approve };
+        let change = hangar_core::Change { action, env, target: plan.says, detail: plan.detail, rule };
         Ok(self.ask_change(state, session, (w, a), copy, change, Job::App(call)))
     }
 
