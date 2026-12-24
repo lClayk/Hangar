@@ -1390,15 +1390,19 @@ fn setup(info: &SetupInfo) -> String {
         (true, None) => format!("version unknown; Hangar carries {bundled}, and setup install updates it"),
     };
     let rojo = match &info.rojo {
-        RojoPluginState::Missing => "not installed; only places that sync with Rojo need it".to_string(),
+        RojoPluginState::Missing => {
+            "not installed; places that sync with Rojo need it, and setup rojo installs it".to_string()
+        }
         RojoPluginState::Installed { rojo, current: true } => format!("Rojo {rojo}, current"),
-        RojoPluginState::Installed { rojo, current: false } => format!("Rojo {rojo}, outdated"),
-        RojoPluginState::RojoManager => "Rojo Manager's, which Hangar leaves alone".to_string(),
+        RojoPluginState::Installed { rojo, current: false } => format!("Rojo {rojo}, outdated; setup rojo updates it"),
+        RojoPluginState::RojoManager => {
+            "Rojo Manager's, which only the user replaces, in Settings > Agents".to_string()
+        }
     };
     let studio = if info.studio { "installed" } else { "not found; the user installs it from create.roblox.com" };
     let mut text = info.installed.as_ref().map(|done| format!("{done}\n")).unwrap_or_default();
     let _ = writeln!(text, "Studio plugin (bridge): {bridge}.");
-    let _ = writeln!(text, "Rojo plugin: {rojo}. The user installs and updates it in Settings > Agents.");
+    let _ = writeln!(text, "Rojo plugin: {rojo}.");
     let _ = write!(text, "Roblox Studio: {studio}.");
     text
 }
