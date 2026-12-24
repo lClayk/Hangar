@@ -48,6 +48,8 @@ pub enum Msg {
     WindowLost(u64),
     /// The updater's state changed: send it to the window.
     Updates,
+    /// An agent changed the settings: send them to the window.
+    Settings,
     /// Quit and start Hangar.exe again, and why: an update is in place, or Settings' Restart.
     Restart(&'static str),
     /// The hub's state changed: send the window a snapshot and, unless only Output changed, update
@@ -191,6 +193,7 @@ impl Host {
                 Msg::Quit(reason) => return Some(Exit::Quit(reason)),
                 Msg::Restart(reason) => return Some(Exit::Restart(reason)),
                 Msg::Updates => self.send(&ToWindow::Updates { state: self.updater.state() }),
+                Msg::Settings => self.send(&ToWindow::Settings { settings: Box::new(self.hub.settings()) }),
                 Msg::WindowLost(id) => {
                     if self.window.as_ref().is_some_and(|(open, _)| *open == id) {
                         log::line("the window process ended without closing its window");
@@ -540,6 +543,7 @@ pub fn run() {
             Change::State => ALERTS.store(true, Ordering::SeqCst),
             Change::Output if !WINDOW.load(Ordering::SeqCst) => return,
             Change::Output => {}
+            Change::Settings => return post(Msg::Settings),
         }
         if !CHANGED.swap(true, Ordering::SeqCst) {
             post(Msg::Changed);

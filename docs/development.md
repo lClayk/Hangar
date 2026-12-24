@@ -39,7 +39,7 @@ cargo test --workspace
 | File | Holds |
 | --- | --- |
 | `settings.json` | App settings. |
-| `account.json` | Keys (never their secrets) and games: experiences, folder, rules, places. |
+| `account.json` | Keys (never their secrets) and games: experiences, folder, rules, places; the default rules. |
 | `sessions/<id>.jsonl` | One file per agent: its activity history and audit log. |
 | `journal/` | Files two-way sync overwrote or deleted, newest 200 batches per place or lane, up to 1 GB. |
 | `renders/` | The newest 20 renders. |

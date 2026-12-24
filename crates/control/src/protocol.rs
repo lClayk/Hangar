@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hangar_core::Scopes;
+pub use hangar_core::app_tool::AppCall;
 use hangar_core::guidance::Block;
 pub use hangar_core::{
     Action, Divergence, DivergenceKind, Env, Keep, Level, OpenStudio, PlaceIds, RojoAction, RojoDone, RojoPluginState,
@@ -1116,11 +1117,14 @@ pub struct OpenPlace {
 }
 
 /// What Hangar needs on this computer, for the setup tool. With `install`, the bridge plugin is
-/// installed or updated first, as the window's Update bridge does.
+/// installed or updated first, as the window's Update bridge does; with `rojo`, Hangar's Rojo
+/// plugin starts installing, unless Rojo Manager's is there, which only the user replaces.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct Setup {
     #[serde(default)]
     pub install: bool,
+    #[serde(default)]
+    pub rojo: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -1917,6 +1921,8 @@ calls! {
     ListStudios => studios -> Vec<StudioChoice>, 15;
     /// Waits like a cloud call: `wait` takes a pending one.
     PlaceChange => place_change -> ActionReply, CLOUD_TIMEOUT;
+    /// Waits as a place change does where the user is asked; `show` answers at once.
+    AppCall => app -> ActionReply, CLOUD_TIMEOUT;
     ListGames => games -> Vec<GameInfo>, 15;
     AddGame => add_game -> String, 15;
     /// The host's sync barrier, then starting Roblox's Studio MCP, waiting for Studio to join it and a

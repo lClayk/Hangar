@@ -9,6 +9,7 @@
 //! never in the model; the host keeps them in Windows Credential Manager or the macOS Keychain
 //! under each `Key::id`.
 
+pub mod app_tool;
 pub mod changes;
 mod command;
 pub mod demo;
@@ -27,8 +28,8 @@ pub use command::{Applied, Command};
 pub use rojo::{Pulled, RojoAction, RojoBackup, RojoChanges, RojoDone, RojoPending, RojoState, RojoSync};
 pub use saver::Saver;
 pub use settings::{
-    Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify, Settings,
-    StudioTools, Switcher, SyncTool, Theme, Unanswered, custom_background, data_dir,
+    AgentChanges, Choice, ColorMode, Editor, ExpiryWarning, IdleClose, KeepCursor, NewPlaces, NewStudios, Notify,
+    Settings, StudioTools, Switcher, SyncTool, Theme, Unanswered, custom_background, data_dir,
 };
 pub use snapshot::{
     BridgeStatus, Events, LaneStudio, OpenStudio, PlaceStudio, RojoPlugin, RojoPluginState, Sent, Snapshot,
@@ -44,12 +45,43 @@ use serde::{Deserialize, Serialize};
 
 /// Everything the signed-in user has: keys shared across games, and a workspace per game.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(from = "SavedAccount")]
 pub struct Account {
     pub keys: Vec<Key>,
     pub workspaces: Vec<Workspace>,
     /// The next workspace or agent id to hand out (see `Account::next_id`).
-    #[serde(default)]
     pub next_id: u64,
+    /// The default rules: every game follows them where it has no rule of its own.
+    pub rules: Rules,
+}
+
+/// account.json as read. Before there were default rules it held none, and each game all of its own.
+#[derive(Deserialize)]
+struct SavedAccount {
+    keys: Vec<Key>,
+    workspaces: Vec<Workspace>,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    rules: Option<Rules>,
+}
+
+impl From<SavedAccount> for Account {
+    fn from(saved: SavedAccount) -> Account {
+        let SavedAccount { keys, mut workspaces, next_id, rules } = saved;
+        if rules.is_none() {
+            // A game keeps as its own only the rules the user had changed.
+            let defaults = Rules::default();
+            for w in &mut workspaces {
+                for (env, action) in rule_cells() {
+                    if w.rules.get(env, action) == Some(defaults.get(env, action)) {
+                        w.rules.set(env, action, None);
+                    }
+                }
+            }
+        }
+        Account { keys, workspaces, next_id, rules: rules.unwrap_or_default() }
+    }
 }
 
 /// A workspace's stable id: its name can change, and agents' files name it.
@@ -166,8 +198,9 @@ pub struct Workspace {
     /// games in it (see `Account::groups`). None leaves it only under All games.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// The rules it sets itself, in place of the account's (see `Workspace::rule`).
     #[serde(default)]
-    pub rules: Rules,
+    pub rules: OwnRules,
     #[serde(default)]
     pub places: Vec<Place>,
     #[serde(skip)]
@@ -202,7 +235,7 @@ impl Env {
 }
 
 impl Workspace {
-    /// A new game with default rules and nothing in it yet.
+    /// A new game that follows the default rules, with nothing in it yet.
     pub fn new(id: WorkspaceId, name: String, live: Option<u64>, test: Option<u64>) -> Workspace {
         let mut workspace = Workspace {
             id,
@@ -211,7 +244,7 @@ impl Workspace {
             folder: None,
             icon: None,
             group: None,
-            rules: Rules::default(),
+            rules: OwnRules::default(),
             places: Vec::new(),
             skills: Vec::new(),
             agents: Vec::new(),
@@ -295,11 +328,16 @@ impl Workspace {
         self.experiences.iter().any(|e| key.reaches(e.universe_id))
     }
 
+    /// What agents may do on `env`: the game's own rule, else the account's (`Account::rules`).
+    pub fn rule(&self, defaults: &Rules, env: Env, action: Action) -> Rule {
+        self.rules.get(env, action).unwrap_or_else(|| defaults.get(env, action))
+    }
+
     /// The actions agents may try on the `env` experience (rule Allow or Ask) that no key can do
     /// there (see `Coverage::gap`). Empty when the game has no such experience.
-    pub fn gaps(&self, keys: &[Key], env: Env, now: SystemTime) -> Vec<Action> {
+    pub fn gaps(&self, keys: &[Key], defaults: &Rules, env: Env, now: SystemTime) -> Vec<Action> {
         let Some(experience) = self.experience(env) else { return Vec::new() };
-        let tried = Action::ALL.into_iter().filter(|action| self.rules.get(env, *action) != Rule::Deny);
+        let tried = Action::ALL.into_iter().filter(|action| self.rule(defaults, env, *action) != Rule::Deny);
         tried.filter(|action| coverage(keys, experience.universe_id, *action, now).gap()).collect()
     }
 
@@ -343,11 +381,11 @@ impl Workspace {
     /// call the approval can unfold (code, a value, a path). Hangar picks a key that reaches it;
     /// then Deny rules refuse, session approvals and Allow rules pass, and Ask rules wait for
     /// `Agent::decide`. A Deny set after "Allow for session" still wins.
-    pub fn request(&mut self, agent: usize, keys: &[Key], ask: Ask, now: SystemTime) -> Outcome {
+    pub fn request(&mut self, agent: usize, keys: &[Key], defaults: &Rules, ask: Ask, now: SystemTime) -> Outcome {
         let Ask { action, scopes, env, target, detail } = ask;
         let key = self.experience(env).and_then(|e| pick_key_for(keys, e.universe_id, action, scopes, now));
         let key = key.map(|k| k.name.clone());
-        let rule = self.rules.get(env, action);
+        let rule = self.rule(defaults, env, action);
         let agent = &mut self.agents[agent];
         let (state, outcome) = match key {
             None => (ApprovalState::NoKey, Outcome::NoKey),
@@ -366,29 +404,22 @@ impl Workspace {
         outcome
     }
 
-    /// Agent `agent` asks to change the game's places (`Action::Places`) as `target` and `detail`
-    /// say, touching IDs of the `env` experience. It waits for `Agent::decide` while `approve` (the
-    /// user's Approve place changes) and no "Allow for session" covers it; else it passes. No key
-    /// is needed.
-    pub fn request_places(
-        &mut self,
-        agent: usize,
-        env: Env,
-        target: String,
-        detail: Option<String>,
-        approve: bool,
-        now: SystemTime,
-    ) -> Outcome {
+    /// Agent `agent` asks for `change`, which its `rule` refuses, passes, or has wait for
+    /// `Agent::decide` unless an "Allow for session" covers it. No key is needed.
+    pub fn request_change(&mut self, agent: usize, change: Change, now: SystemTime) -> Outcome {
+        let Change { action, env, target, detail, rule } = change;
         let agent = &mut self.agents[agent];
-        let (state, outcome) = match approve && !agent.session_allows.contains(&(Action::Places, env)) {
-            false => (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed),
-            true => {
+        let (state, outcome) = match rule {
+            Rule::Deny => (ApprovalState::ByRule(Rule::Deny), Outcome::Denied),
+            _ if rule == Rule::Allow || agent.session_allows.contains(&(action, env)) => {
+                (ApprovalState::ByRule(Rule::Allow), Outcome::Allowed)
+            }
+            _ => {
                 agent.started = true;
                 (ApprovalState::Pending, Outcome::Asked(agent.events.len()))
             }
         };
-        let approval =
-            Approval { action: Action::Places, env, target, detail, key: String::new(), state, upload: None };
+        let approval = Approval { action, env, target, detail, key: String::new(), state, upload: None };
         agent.events.push(Event { at: now, kind: EventKind::Approval(approval) });
         outcome
     }
@@ -404,6 +435,18 @@ pub struct Ask {
     pub target: String,
     /// The whole call, when the line leaves something out.
     pub detail: Option<String>,
+}
+
+/// A change in Hangar an agent asks for, for `Workspace::request_change`: to the game's places
+/// (`Action::Places`) or to Hangar itself (`Action::App`).
+pub struct Change {
+    pub action: Action,
+    /// The experience whose IDs or rules it touches; an app change that touches none says live.
+    pub env: Env,
+    pub target: String,
+    pub detail: Option<String>,
+    /// The user's rule for what it touches (`AgentChanges`).
+    pub rule: Rule,
 }
 
 /// Open Cloud scopes as (name, operation), such as `("universe-places", "write")`.
@@ -491,11 +534,11 @@ pub fn coverage(keys: &[Key], universe_id: u64, action: Action, now: SystemTime)
     }
 }
 
-/// A game's rule for every action, in each environment. New games allow reads on live, ask before
-/// the rest there (Luau on Roblox's servers can write), and allow everything on test. Saved by
-/// action name, so reordering actions keeps the rules.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "SavedRules", into = "SavedRules")]
+/// A rule for every action, in each environment: the account's, for every game. Hangar's own allow
+/// reads on live, ask before the rest there (Luau on Roblox's servers can write), and allow
+/// everything on test. Saved by action name, so reordering actions keeps the rules.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(from = "OwnRules", into = "OwnRules")]
 pub struct Rules {
     live: [Rule; Action::ALL.len()],
     test: [Rule; Action::ALL.len()],
@@ -511,7 +554,7 @@ impl Default for Rules {
 }
 
 impl Rules {
-    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`).
+    /// The rule for `action` on `env`; Ask for an action no rule covers (`Action::Places`, `Action::App`).
     pub fn get(&self, env: Env, action: Action) -> Rule {
         let rules = match env {
             Env::Live => &self.live,
@@ -530,29 +573,20 @@ impl Rules {
             *slot = rule;
         }
     }
+}
 
-    /// Sets the rules `preset` names. The live-only presets leave test as it was.
-    pub fn apply(&mut self, preset: RulePreset) {
-        let live = |action| match (preset, action) {
-            (RulePreset::AskLive, _) => Rule::Ask,
-            (RulePreset::LockDownLive, _) => Rule::Deny,
-            (RulePreset::ReadOnlyLive, Action::ReadData | Action::ReadConfig) => Rule::Allow,
-            (RulePreset::ReadOnlyLive, _) => Rule::Deny,
-        };
-        for action in Action::ALL {
-            self.set(Env::Live, action, live(action));
-            if preset == RulePreset::AskLive {
-                self.set(Env::Test, action, Rule::Allow);
-            }
-        }
-    }
+/// Every rule there is, by where it holds.
+pub fn rule_cells() -> impl Iterator<Item = (Env, Action)> {
+    Env::ALL.into_iter().flat_map(|env| Action::ALL.into_iter().map(move |action| (env, action)))
 }
 
 /// A whole set of rules at once, from the Rules page's Presets menu.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RulePreset {
-    /// Ask before everything on live, allow everything on test: what a new game starts with.
+    /// Allow everything, on live too.
+    AllowAll,
+    /// Ask before everything on live, allow everything on test.
     AskLive,
     /// Deny everything on live.
     LockDownLive,
@@ -561,10 +595,24 @@ pub enum RulePreset {
 }
 
 impl RulePreset {
-    pub const ALL: [RulePreset; 3] = [RulePreset::AskLive, RulePreset::LockDownLive, RulePreset::ReadOnlyLive];
+    pub const ALL: [RulePreset; 4] =
+        [RulePreset::AllowAll, RulePreset::AskLive, RulePreset::ReadOnlyLive, RulePreset::LockDownLive];
+
+    /// Its rule for `action` on `env`. None leaves it as it was: the live-only presets say nothing
+    /// of test.
+    pub fn rule(self, env: Env, action: Action) -> Option<Rule> {
+        Some(match (self, env, action) {
+            (RulePreset::AllowAll, ..) | (RulePreset::AskLive, Env::Test, _) => Rule::Allow,
+            (RulePreset::AskLive, Env::Live, _) => Rule::Ask,
+            (RulePreset::ReadOnlyLive, Env::Live, Action::ReadData | Action::ReadConfig) => Rule::Allow,
+            (RulePreset::ReadOnlyLive | RulePreset::LockDownLive, Env::Live, _) => Rule::Deny,
+            (RulePreset::ReadOnlyLive | RulePreset::LockDownLive, Env::Test, _) => return None,
+        })
+    }
 
     pub fn label(self) -> &'static str {
         match self {
+            RulePreset::AllowAll => "Allow everything",
             RulePreset::AskLive => "Ask on live, allow on test",
             RulePreset::LockDownLive => "Lock down live",
             RulePreset::ReadOnlyLive => "Read-only live",
@@ -572,20 +620,48 @@ impl RulePreset {
     }
 }
 
-/// Rules as saved: a rule per action name. Actions missing from the file keep their default.
-#[derive(Serialize, Deserialize)]
-struct SavedRules {
-    #[serde(default)]
+/// The rules a game sets itself, by action name; it follows the account's for the rest. One stays
+/// the game's own when the account's comes to say the same, so a later change there never lifts it.
+/// `Rules` is saved in this shape too, and an action its file misses keeps Hangar's own rule.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnRules {
     live: BTreeMap<Action, Rule>,
-    #[serde(default)]
     test: BTreeMap<Action, Rule>,
 }
 
-impl From<SavedRules> for Rules {
-    fn from(saved: SavedRules) -> Rules {
+impl OwnRules {
+    pub fn get(&self, env: Env, action: Action) -> Option<Rule> {
+        let rules = match env {
+            Env::Live => &self.live,
+            Env::Test => &self.test,
+        };
+        rules.get(&action).copied()
+    }
+
+    /// Sets the game's own rule for `action` on `env`, or with None goes back to the account's.
+    pub fn set(&mut self, env: Env, action: Action, rule: Option<Rule>) {
+        let rules = match env {
+            Env::Live => &mut self.live,
+            Env::Test => &mut self.test,
+        };
+        match rule {
+            Some(rule) => rules.insert(action, rule),
+            None => rules.remove(&action),
+        };
+    }
+
+    /// How many rules the game sets itself.
+    pub fn count(&self) -> usize {
+        self.live.len() + self.test.len()
+    }
+}
+
+impl From<OwnRules> for Rules {
+    fn from(saved: OwnRules) -> Rules {
         let mut rules = Rules::default();
-        for (env, map) in [(Env::Live, saved.live), (Env::Test, saved.test)] {
-            for (action, rule) in map {
+        for (env, action) in rule_cells() {
+            if let Some(rule) = saved.get(env, action) {
                 rules.set(env, action, rule);
             }
         }
@@ -593,10 +669,13 @@ impl From<SavedRules> for Rules {
     }
 }
 
-impl From<Rules> for SavedRules {
-    fn from(rules: Rules) -> SavedRules {
-        let map = |env| Action::ALL.into_iter().map(|action| (action, rules.get(env, action))).collect();
-        SavedRules { live: map(Env::Live), test: map(Env::Test) }
+impl From<Rules> for OwnRules {
+    fn from(rules: Rules) -> OwnRules {
+        let mut saved = OwnRules::default();
+        for (env, action) in rule_cells() {
+            saved.set(env, action, Some(rules.get(env, action)));
+        }
+        saved
     }
 }
 
@@ -928,10 +1007,13 @@ pub enum Action {
     #[serde(rename = "ban_user")]
     Bans,
     /// Adding places to a game and linking their IDs and experiences (`places add` and `link`). No
-    /// Open Cloud call and no rule: the user's Approve place changes setting asks, so it is in no
-    /// rule table (`Action::ALL`).
+    /// Open Cloud call: the user's `AgentChanges` decide, so it is in no rule table (`Action::ALL`).
     #[serde(rename = "edit_places")]
     Places,
+    /// Changing Hangar itself: its settings, a game's page, rules and places (the `app` tool). No
+    /// Open Cloud call either: `AgentChanges` decide, by what the change touches.
+    #[serde(rename = "change_hangar")]
+    App,
 }
 
 impl Action {
@@ -993,7 +1075,7 @@ impl Action {
             Action::Settings => &["edit_settings", "set_secret", "delete_secret"],
             Action::Message => &["publish_message"],
             Action::Bans => &["ban_user", "unban_user"],
-            Action::Places => &[],
+            Action::Places | Action::App => &[],
         }
     }
 
@@ -1040,7 +1122,7 @@ impl Action {
             Action::Settings => &[("universe", "write"), ("universe.place", "write"), ("universe.secret", "write")],
             Action::Message => &[("universe-messaging-service", "publish")],
             Action::Bans => &[("universe.user-restriction", "write")],
-            Action::Places => &[],
+            Action::Places | Action::App => &[],
         }
     }
 
@@ -1068,11 +1150,13 @@ impl Action {
             Action::Message => "Message live servers",
             Action::Bans => "Ban players",
             Action::Places => "Edit places",
+            Action::App => "Change Hangar",
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// The strictest last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rule {
     Allow,
@@ -1637,7 +1721,8 @@ impl Agent {
         })
     }
 
-    /// Answers the pending approval at `event`. Returns false if there is none there.
+    /// Answers the pending approval at `event`. Returns false if there is none there. A change to
+    /// Hangar itself is allowed once at most: for the session, an agent could then lift any rule.
     pub fn decide(&mut self, event: usize, decision: Decision) -> bool {
         let Some(Event { kind: EventKind::Approval(approval), .. }) = self.events.get_mut(event) else {
             return false;
@@ -1645,6 +1730,10 @@ impl Agent {
         if approval.state != ApprovalState::Pending {
             return false;
         }
+        let decision = match (approval.action, decision) {
+            (Action::App, Decision::AllowForSession) => Decision::Allow,
+            (_, decision) => decision,
+        };
         approval.state = match decision {
             Decision::Allow => ApprovalState::Allowed,
             Decision::AllowForSession => ApprovalState::AllowedForSession,
@@ -1793,16 +1882,24 @@ mod tests {
     }
 
     #[test]
-    fn live_presets_leave_test_rules_alone() {
-        let mut rules = Rules::default();
-        assert_eq!(rules.get(Env::Live, Action::ExecuteLuau), Rule::Ask, "Luau on live can write");
-        rules.set(Env::Test, Action::Publish, Rule::Deny);
-        rules.apply(RulePreset::ReadOnlyLive);
-        assert_eq!(rules.get(Env::Live, Action::ReadData), Rule::Allow);
-        assert_eq!(rules.get(Env::Live, Action::WriteData), Rule::Deny);
-        assert_eq!(rules.get(Env::Test, Action::Publish), Rule::Deny, "test keeps its own rule");
-        rules.apply(RulePreset::AskLive);
-        assert_eq!(rules.get(Env::Test, Action::Publish), Rule::Allow, "the default preset sets both");
+    fn games_saved_before_default_rules_keep_only_what_the_user_changed() {
+        // Every rule was saved with the game; here the user had denied publishing on live.
+        let mut all = Rules::default();
+        all.set(Env::Live, Action::Publish, Rule::Deny);
+        let mut old = serde_json::to_value(Account { workspaces: vec![game("MyGame", 1, 2)], ..Account::default() });
+        let saved = old.as_mut().unwrap().as_object_mut().unwrap();
+        saved.remove("rules");
+        saved["workspaces"][0]["rules"] = serde_json::to_value(all).unwrap();
+        let mut account: Account = serde_json::from_value(old.unwrap()).unwrap();
+        assert_eq!(account.workspaces[0].rules.count(), 1);
+
+        // So the game follows the defaults for the rest, and still does once saved again.
+        account.rules.set(Env::Live, Action::Bans, Rule::Allow);
+        account.rules.set(Env::Live, Action::Publish, Rule::Allow);
+        let again: Account = serde_json::from_value(serde_json::to_value(&account).unwrap()).unwrap();
+        let rule = |action| again.workspaces[0].rule(&again.rules, Env::Live, action);
+        assert_eq!((rule(Action::Publish), rule(Action::Bans)), (Rule::Deny, Rule::Allow));
+        assert_eq!(rule(Action::ExecuteLuau), Rule::Ask, "Luau on live can write");
     }
 
     #[test]
@@ -1821,7 +1918,8 @@ mod tests {
         test_only.set_experience(Env::Live, None);
         both.places.push(old(r#"{"name": "Lobby", "place_id": 10, "folder": "C:/MyGame"}"#));
         test_only.places.push(old(r#"{"name": "Lobby", "place_id": 30, "folder": "C:/MyGame"}"#));
-        let mut account = Account { keys: vec![], workspaces: vec![both, test_only], next_id: 0 };
+        let mut account =
+            Account { keys: vec![], workspaces: vec![both, test_only], next_id: 0, rules: Rules::default() };
         account.migrate();
         assert_eq!(account.workspaces[0].places[0].ids, PlaceIds { live: Some(10), test: None });
         assert_eq!(account.workspaces[1].places[0].ids, PlaceIds { live: None, test: Some(30) });
@@ -1865,7 +1963,7 @@ mod tests {
                 Experience { universe_id: live, env: Env::Live },
                 Experience { universe_id: test, env: Env::Test },
             ],
-            rules: Rules::default(),
+            rules: OwnRules::default(),
             places: vec![],
             skills: vec![],
             agents: vec![Agent {
@@ -1912,7 +2010,9 @@ mod tests {
 
         // Session 3 goes away. Session 1 asks, and the approval keeps it listed past `QUIET`.
         game.agents[2].connected = false;
-        let Outcome::Asked(event) = game.request(1, &keys, ask(Action::Publish, Env::Live, "Lobby"), t0) else {
+        let Outcome::Asked(event) =
+            game.request(1, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), t0)
+        else {
             panic!("publishing on live asks by default")
         };
         assert_eq!(game.at_work(minutes(90)), [false, true, false]);
@@ -1927,7 +2027,7 @@ mod tests {
         assert_eq!(game.at_work(minutes(101)), [false, true, false]);
 
         // A finished task asks too; when its session leaves, the approval is denied and it settles.
-        let asked = game.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), minutes(101));
+        let asked = game.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), minutes(101));
         assert!(matches!(asked, Outcome::Asked(_)) && game.at_work(minutes(102))[0]);
         game.agents[0].leave(minutes(103));
         assert!(!game.at_work(minutes(104))[0] && game.agents[0].pending().next().is_none());
@@ -1958,28 +2058,48 @@ mod tests {
         // One key reaches both games' live experiences but neither test one.
         let (keys, now) = (vec![key(&[1, 3])], SystemTime::now());
         let (mut first, mut second) = (game("First", 1, 2), game("Second", 3, 4));
-        first.rules.set(Env::Live, Action::ReadData, Rule::Allow);
-        second.rules.set(Env::Live, Action::ReadData, Rule::Deny);
-        assert_eq!(first.request(0, &keys, ask(Action::ReadData, Env::Live, "PlayerData"), now), Outcome::Allowed);
-        assert_eq!(second.request(0, &keys, ask(Action::ReadData, Env::Live, "PlayerData"), now), Outcome::Denied);
-        assert_eq!(first.request(0, &keys, ask(Action::ReadData, Env::Test, "PlayerData"), now), Outcome::NoKey);
+        first.rules.set(Env::Live, Action::ReadData, Some(Rule::Allow));
+        second.rules.set(Env::Live, Action::ReadData, Some(Rule::Deny));
+        assert_eq!(
+            first.request(0, &keys, &Rules::default(), ask(Action::ReadData, Env::Live, "PlayerData"), now),
+            Outcome::Allowed
+        );
+        assert_eq!(
+            second.request(0, &keys, &Rules::default(), ask(Action::ReadData, Env::Live, "PlayerData"), now),
+            Outcome::Denied
+        );
+        assert_eq!(
+            first.request(0, &keys, &Rules::default(), ask(Action::ReadData, Env::Test, "PlayerData"), now),
+            Outcome::NoKey
+        );
 
-        let Outcome::Asked(event) = first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now) else {
+        let Outcome::Asked(event) =
+            first.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), now)
+        else {
             panic!()
         };
         assert_eq!(first.agents[0].status(), Status::Waiting);
         assert!(first.agents[0].decide(event, Decision::AllowForSession));
         assert!(!first.agents[0].decide(event, Decision::Deny), "an answered approval stays answered");
         assert_eq!(first.agents[0].status(), Status::Running);
-        assert_eq!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Allowed);
+        assert_eq!(
+            first.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), now),
+            Outcome::Allowed
+        );
 
         // A Deny set later beats the session's allowance, and the user can take an allowance back.
-        first.rules.set(Env::Live, Action::Publish, Rule::Deny);
-        assert_eq!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Denied);
-        first.rules.set(Env::Live, Action::Publish, Rule::Ask);
+        first.rules.set(Env::Live, Action::Publish, Some(Rule::Deny));
+        assert_eq!(
+            first.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), now),
+            Outcome::Denied
+        );
+        first.rules.set(Env::Live, Action::Publish, Some(Rule::Ask));
         assert!(!first.agents[0].revoke_allow(Action::Publish, Env::Test), "only what was allowed");
         assert!(first.agents[0].revoke_allow(Action::Publish, Env::Live));
-        assert!(matches!(first.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now), Outcome::Asked(_)));
+        assert!(matches!(
+            first.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), now),
+            Outcome::Asked(_)
+        ));
     }
 
     #[test]
@@ -2063,7 +2183,7 @@ mod tests {
 
         // Gaps are the actions agents may try that no key can do; a denied one is no gap.
         let mut game = game("First", 1, 2);
-        game.rules.set(Env::Live, Action::Assets, Rule::Deny);
+        game.rules.set(Env::Live, Action::Assets, Some(Rule::Deny));
         let lacking = [
             Action::ExecuteLuau,
             Action::ReadConfig,
@@ -2072,15 +2192,21 @@ mod tests {
             Action::Message,
             Action::Bans,
         ];
-        assert_eq!(game.gaps(&keys, Env::Live, now), lacking);
-        assert_eq!(game.gaps(&keys, Env::Test, now), Action::ALL, "test only reaches a key without these scopes");
+        assert_eq!(game.gaps(&keys, &Rules::default(), Env::Live, now), lacking);
+        assert_eq!(
+            game.gaps(&keys, &Rules::default(), Env::Test, now),
+            Action::ALL,
+            "test only reaches a key without these scopes"
+        );
     }
 
     #[test]
     fn ending_a_session_denies_what_waits() {
         let (keys, now) = (vec![key(&[1])], SystemTime::now());
         let mut game = game("First", 1, 2);
-        let Outcome::Asked(event) = game.request(0, &keys, ask(Action::Publish, Env::Live, "Lobby"), now) else {
+        let Outcome::Asked(event) =
+            game.request(0, &keys, &Rules::default(), ask(Action::Publish, Env::Live, "Lobby"), now)
+        else {
             panic!()
         };
         game.agents[0].end(now);
@@ -2113,7 +2239,8 @@ mod tests {
 
     #[test]
     fn ids_are_never_handed_out_twice() {
-        let mut account = Account { keys: vec![], workspaces: vec![game("A", 7, 8)], next_id: 0 };
+        let mut account =
+            Account { keys: vec![], workspaces: vec![game("A", 7, 8)], next_id: 0, rules: Rules::default() };
         // Past every id in use (workspace 7, agent 1), then counting up.
         assert_eq!(account.next_id(), 8);
         assert_eq!(account.next_id(), 9);
@@ -2121,7 +2248,12 @@ mod tests {
         assert_eq!(account.next_id(), 10, "a removed workspace's id is not reused");
 
         // A hand-edited id at u64::MAX: ids wrap to 1 instead of to 0, skipping those in use.
-        let mut edited = Account { keys: vec![], workspaces: vec![game("B", u64::MAX, 2)], next_id: u64::MAX - 1 };
+        let mut edited = Account {
+            keys: vec![],
+            workspaces: vec![game("B", u64::MAX, 2)],
+            next_id: u64::MAX - 1,
+            rules: Rules::default(),
+        };
         assert_eq!(edited.next_id(), u64::MAX - 1);
         assert_eq!(edited.next_id(), 2, "workspace u64::MAX and agent 1 are in use");
         assert_eq!(edited.next_id(), 3);

@@ -42,9 +42,25 @@ An agent shows up once it names its work with the `task` tool, or asks you to ap
 - open a published place, a saved version, a temporary baseplate or a local place file in a visible Studio with `places open`
 - start and stop a place's sync, as the tray does, except a Protected place's (`sync start`, `sync stop`)
 - read a sync's whole log, Rojo's or Argon's output included (`sync log`)
-- check whether the Studio plugin and Studio are installed, and install or update the plugin (`setup`)
+- check whether the Studio plugin and Studio are installed, and install or update it or Hangar's Rojo plugin (`setup`)
+- change Hangar itself: its settings, a game's page and rules, and its places (`app`, below)
 - read the skills built into your Studio's Assistant beside the game's (`skill`)
-- add a place to the game, or give a place a place ID or the game an experience it lacks (`places add`, `places link`). Each waits in your Inbox as an approval naming the game, place, IDs and live or test, unless you turn off Settings > Agents > Approve place changes; then it applies at once and shows in Activity. Agents never change an ID already set, a place's sync tool or its Protected switch.
+- add a place to the game, or give a place a place ID or the game an experience it lacks (`places add`, `places link`). Each waits in your Inbox as an approval naming the game, place, IDs and live or test, unless you set Places and IDs to Allow (below); then it applies at once and shows in Activity. `places` never changes an ID already set; `app` does.
+
+**Changing Hangar.** An agent can change what you can, for its own game and for the app's settings, when you ask it to. The window shows each change as it happens, and Activity keeps it. Settings > Agents > Agents may change sets Allow, Ask or Deny for each part:
+
+| Part | Covers | At first |
+| --- | --- | --- |
+| Preferences and names | Theme, notifications, editor and other settings that are taste; a game's name, picture and workspace; a place's sync tool and switches; a stricter rule, or Protected on | Allow |
+| Places and IDs | Adding a place; place IDs, experience IDs, folders and project files | Ask |
+| Rules and safeguards | A looser rule, or Protected off; Refuse changed uploads off, full-screen recordings, another Studio MCP; usage data; the guidance agents read; a custom sync command; these four settings | Ask |
+| Removing | A place, a game or a finished task | Ask |
+
+A change that touches two parts takes the stricter one. A test experience usually has looser rules than live, and Hangar can't tell whose experience an ID is, so naming one also counts as Rules and safeguards while test is looser. So does another ID or sync tool on a Protected place.
+
+Some things stay yours alone: keys, answering approvals, ending another agent's session, closing a Studio that isn't the agent's own, and installing an app update or restarting Hangar, which cuts off every agent.
+
+An approval to change Hangar has no Allow for session: one allowed change never opens the door to the next.
 
 ## Places and sync
 
@@ -118,7 +134,9 @@ Each rule is one of:
 - **Ask**: an approval waits in your Inbox. Allow once or for the session.
 - **Deny**: refused.
 
-A new game allows everything on test. On live it allows reading DataStores, products and settings, and asks for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads and assets, and for letting it use an asset.
+**Default rules** hold for every game, new ones too: open them from a game's Rules page or Settings > Agents. A rule you set on a game's Rules page is that game's own, shown by Use default beside it, which goes back to the default. It stays the game's own when the default changes. Presets sets many at once, on either page: Allow everything, Ask on live and allow on test, Read-only live, or Lock down live.
+
+To begin with, the defaults allow everything on test. On live they allow reading DataStores, products and settings, and ask for the rest, running Luau included. Rules saved before an action existed start it at these defaults. Agents act on the test experience unless they name live. On a game with only a live experience, they must name it for anything but reads and assets, and for letting it use an asset.
 
 Rules cover Open Cloud only. In the place's own Studio, an agent's Luau and playtests run without them, with whatever access Studio has, DataStores included when Studio's API access is on. Protected keeps agents out of that Studio: they get a lane instead. While a live place isn't Protected, the Rules page says so, with a link to its switch.
 

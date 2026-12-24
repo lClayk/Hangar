@@ -31,8 +31,8 @@ use crate::view::{Hangar, Page, Section, SkillSave, eid, game_mark, skills_page}
 use crate::{agent, overview};
 
 pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    // Keys, Settings and global skills need no game; without one, the skills are only global ones.
-    let open = matches!(view.page, Page::Keys | Page::Settings(_) | Page::GlobalSkills)
+    // Keys, Settings, default rules and global skills need no game; without one, the skills are only global ones.
+    let open = matches!(view.page, Page::Keys | Page::Settings(_) | Page::GlobalSkills | Page::DefaultRules)
         || matches!(view.page, Page::Skill(index) if index < view.workspace().skills.len());
     if view.account.workspaces.is_empty() && !open {
         return no_game(cx);
@@ -48,7 +48,7 @@ pub fn render(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyEl
         Page::Places => crate::places::render(view, cx),
         Page::AllPlaces => crate::places::render_all(view, cx),
         Page::Keys => keys(view, now, cx),
-        Page::Rules => rules(view, now, cx),
+        Page::Rules | Page::DefaultRules => rules(view, now, cx),
         Page::Skill(index) if index < view.workspace().skills.len() => skill(view, index, cx),
         Page::Skill(_) | Page::Skills => skills(view, SkillScope::Game, cx),
         Page::GlobalSkills => skills(view, SkillScope::Global, cx),
@@ -447,10 +447,12 @@ fn capabilities(index: usize, key: &Key) -> AnyElement {
 /// Width of a rule cell: the Allow, Ask, Deny track and the key under it.
 const RULE_CELL: f32 = 200.;
 
-/// The game's rules: what agents may do to its live and test experience. An Allow on live shows
-/// in orange. Under each rule is the key Hangar uses for it (`rule_key`).
+/// The game's rules, or the default ones every game follows: what agents may do to its live and
+/// test experience. An Allow on live shows in orange. Under each of a game's rules is the key
+/// Hangar uses for it (`rule_key`), and beside that a way back to the default for one of its own.
 fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement {
-    let workspace = view.workspace();
+    let game = view.ruled().map(|_| view.workspace());
+    let defaults = &view.account.rules;
     let header = card_row()
         .py(px(8.))
         .min_h(px(48.))
@@ -459,6 +461,9 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
         .text_color(rgb(c().faint))
         .child(div().flex_1().child("Action"))
         .children(Env::ALL.map(|env| {
+            let label = div().text_color(rgb(c().muted)).child(env.label());
+            let head = column_stack().w(px(RULE_CELL)).items_center().child(label);
+            let Some(workspace) = game else { return head };
             // The experience's name from Roblox when a key check gave one, else its universe ID.
             let universe = workspace.experience(env).map(|e| {
                 let named = view.account.keys.iter().find_map(|k| k.experience_names.get(&e.universe_id));
@@ -475,24 +480,21 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                 let link = link(set, "Not set").on_click(cx.listener(|this, _, _, cx| this.go(Page::Game, cx)));
                 div().child(link.tip(tip("Set it on the Game page")))
             });
-            column_stack()
-                .w(px(RULE_CELL))
-                .items_center()
-                .child(div().text_color(rgb(c().muted)).child(env.label()))
-                .child(
-                    universe
-                        .max_w(px(RULE_CELL - 16.))
-                        .truncate()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(c().faint)),
-                )
+            head.child(
+                universe
+                    .max_w(px(RULE_CELL - 16.))
+                    .truncate()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(rgb(c().faint)),
+            )
         }));
     let mut rows = vec![header.into_any_element()];
     for (action_index, action) in Action::ALL.into_iter().enumerate() {
         let mut row = card_row().py(px(6.)).min_h(px(56.)).child(row_title(action.label()).flex_1());
         for (env_index, env) in Env::ALL.into_iter().enumerate() {
-            let rule_now = workspace.rules.get(env, action);
+            let default = defaults.get(env, action);
+            let rule_now = game.map_or(default, |w| w.rule(defaults, env, action));
             let current = Rule::ALL.iter().position(|r| *r == rule_now);
             let key = format!("rule-{action_index}-{env_index}");
             let items = Rule::ALL.into_iter().enumerate().map(|(rule_index, rule)| {
@@ -504,25 +506,50 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     .when(on && env == Env::Live && rule == Rule::Allow, |d| d.text_color(rgb(c().orange)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.slide_from(key.clone(), current);
-                        this.set_rule(env, action, rule, cx)
+                        this.set_rule(env, action, Some(rule), cx)
                     }))
             });
             let track = segmented(key.clone(), items, current, view.slid(&key));
-            let used = workspace.experience(env).map(|e| {
+            let used = game.and_then(|w| w.experience(env)).map(|e| {
                 let id = eid("rule-key", action_index * 10 + env_index);
                 rule_key(&view.account.keys, e.universe_id, action, rule_now, now, id)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Keys, cx)))
             });
-            row = row.child(column_stack().w(px(RULE_CELL)).items_center().gap(px(3.)).child(track).children(used));
+            let own = game.is_some_and(|w| w.rules.get(env, action).is_some()).then(|| {
+                let hint = format!("This game's own rule. The default is {}.", default.label());
+                link(eid("rule-default", action_index * 10 + env_index), "Use default")
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .tip(tip(hint))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.slide_from(key.clone(), current);
+                        this.set_rule(env, action, None, cx)
+                    }))
+            });
+            let under =
+                row_with_gap(8.).max_w(px(RULE_CELL - 16.)).children(used.map(|used| used.min_w_0())).children(own);
+            row = row.child(column_stack().w(px(RULE_CELL)).items_center().gap(px(3.)).child(track).child(under));
         }
         rows.push(row.into_any_element());
     }
-    let top = top_bar(icon("shield", 16., c().muted), "Rules", None)
-        .child(info(
-            "rules-info",
-            "What agents may do to this game. Ask puts an approval in your Inbox; you can allow once or for the session.",
-        ))
+    let (title, about) = match game {
+        Some(_) => (
+            "Rules",
+            "What agents may do to this game. Ask puts an approval in your Inbox; you can allow once or for the session. \
+             A rule you set here is this game's own; the rest follow the default rules.",
+        ),
+        None => (
+            "Default rules",
+            "What agents may do to every game, new ones too. A game's Rules page can set its own instead.",
+        ),
+    };
+    let top = top_bar(icon("shield", 16., c().muted), title, None)
+        .child(info("rules-info", about))
         .child(div().flex_1())
+        .children(game.map(|_| {
+            button("to-default-rules", "Default rules", Tone::Ghost, None)
+                .on_click(cx.listener(|this, _, _, cx| this.go(Page::DefaultRules, cx)))
+        }))
         .child(
             menu_button(button("rule-presets", "Presets", Tone::Secondary, None), "rule-presets")
                 .pr(px(8.))
@@ -532,6 +559,17 @@ fn rules(view: &Hangar, now: SystemTime, cx: &mut Context<Hangar>) -> AnyElement
                     this.open_menu(MenuKind::RulePresets, at, Anchor::TopRight, cx)
                 })),
         );
+    let Some(workspace) = game else {
+        // The games a change here does not wholly reach.
+        let own = view.account.workspaces.iter().enumerate().filter(|(_, w)| w.rules.count() > 0);
+        let own = own.map(|(index, w)| {
+            link(eid("own-rules", index), format!("{} sets {} of its own", w.name, plural(w.rules.count(), "rule")))
+                .text_size(TEXT_SM)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_in(index, Page::Rules, cx)))
+        });
+        let own = div().flex().flex_wrap().gap_x(px(12.)).pt(px(10.)).px(px(4.)).children(own);
+        return page(top, body("rules").child(column().child(card(rows)).child(own)));
+    };
     // Rules gate Open Cloud only. In a live place's own Studio, Luau and playtests use Studio's API
     // access instead, so while one is not Protected, say so with a way to its switch.
     let open: Vec<_> = (workspace.places.iter().enumerate())
@@ -1757,16 +1795,31 @@ fn settings(view: &Hangar, section: Section, cx: &mut Context<Hangar>) -> AnyEle
                         toggle, "refuse-changed-uploads", refuse_changed_uploads, "Refuse changed uploads",
                         Some("Allow is off for a file changed after the agent asked to upload it. Off: the Inbox says so."),
                     ),
+                ]))
+                .child(h2("Agents may change"))
+                .child(card([
+                    row!(
+                        choice, "agents-preferences", agent_changes.preferences, "Preferences and names",
+                        Some("Theme, notifications, names, sync tools, and rules made stricter."),
+                    ),
+                    row!(
+                        choice, "agents-places", agent_changes.places, "Places and IDs",
+                        Some("Adding places, and changing place IDs, experience IDs and folders."),
+                    ),
+                    row!(
+                        choice, "agents-safeguards", agent_changes.safeguards, "Rules and safeguards",
+                        Some("Looser rules, Protected off, a new test experience, agent guidance, sharing usage data, \
+                              and these four settings."),
+                    ),
+                    row!(
+                        choice, "agents-removing", agent_changes.removing, "Removing",
+                        Some("Places, games and finished tasks. Files stay, a task's activity does not."),
+                    ),
                     setting(
-                        "Approve place changes",
-                        Some("An agent adding a place or linking its IDs waits in the Inbox. Off: it applies at once."),
-                        toggle(
-                            view,
-                            "approve-places",
-                            !s.place_changes_direct,
-                            |s, on| s.place_changes_direct = !on,
-                            cx,
-                        ),
+                        "Default rules",
+                        Some("What agents may do on Roblox with your keys, in every game that sets no rule of its own."),
+                        button("open-default-rules", "Open", Tone::Secondary, None)
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Page::DefaultRules, cx))),
                     )
                     .into_any_element(),
                 ]))

@@ -96,18 +96,19 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
         EventKind::Approval(approval) => {
             let env = approval.env.label().to_lowercase();
             let (action, target) = (verb(approval.action), approval.target.as_str());
+            // A change to Hangar itself is on no experience, and says so itself where it touches one.
+            let (on, env) = match approval.action {
+                Action::App => ("", String::new()),
+                _ => (" on ", env),
+            };
             match approval.state {
+                ApprovalState::ByRule(Rule::Allow) if approval.action == Action::App => {
+                    line("gear", p.muted, &[("Changed Hangar: ", false), (target, true)])
+                }
                 ApprovalState::Pending => line(
                     "shield",
                     p.orange,
-                    &[
-                        ("Wants to ", false),
-                        (action, true),
-                        (" ", false),
-                        (target, true),
-                        (" on ", false),
-                        (&env, true),
-                    ],
+                    &[("Wants to ", false), (action, true), (" ", false), (target, true), (on, false), (&env, true)],
                 ),
                 ApprovalState::NoKey => line(
                     "key",
@@ -128,7 +129,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                         _ => ("Denied ", p.red),
                     };
                     let by = match (state, approval.action) {
-                        (ApprovalState::ByRule(_), Action::Places) => " (Approve place changes is off)",
+                        (ApprovalState::ByRule(_), Action::Places | Action::App) => " by your settings",
                         (ApprovalState::ByRule(_), _) => " by the game's rule",
                         _ => "",
                     };
@@ -140,7 +141,7 @@ pub fn line_of(agent: &Agent, event: &Event) -> Line {
                             (action, true),
                             (" ", false),
                             (target, true),
-                            (" on ", false),
+                            (on, false),
                             (&env, true),
                             (by, false),
                         ],
@@ -435,11 +436,12 @@ pub fn approval_card(
         true => button(id, label, Tone::Off, None),
         false => button(id, label, tone, None),
     };
-    // A place change asks by the user's setting, not a rule, and needs no key.
-    let places = approval.action == Action::Places;
-    let rule = match places {
-        true => "Approve place changes is on".to_string(),
-        false => format!("{} on {env} is set to Ask", approval.action.label()),
+    // A change to places or to Hangar itself asks by the user's settings, not a game's rule, the
+    // latter one at a time. Neither needs a key.
+    let (places, app) = (approval.action == Action::Places, approval.action == Action::App);
+    let rule = match approval.action {
+        Action::Places | Action::App => "What agents may change".to_string(),
+        action => format!("{} on {env} is set to Ask", action.label()),
     };
     card(
         [card_row()
@@ -460,7 +462,7 @@ pub fn approval_card(
                     }))
                     .child(div().w_full().child(rich(&wants.parts))),
             )
-            .children((!places).then(|| {
+            .children((!places && !app).then(|| {
                 div().flex().gap(px(4.)).text_size(TEXT_SM).child("with").child(
                     link(eid("approval-key", key), approval.key.clone())
                         .max_w(px(160.))
@@ -480,10 +482,10 @@ pub fn approval_card(
                 hint(allow(eid("allow", key), "Allow", Tone::Primary), "Ctrl Shift A")
                     .when(!blocked, |b| b.on_click(decide(Decision::Allow))),
             )
-            .child(
+            .children((!app).then(|| {
                 allow(eid("allow-session", key), "Allow for session", Tone::Secondary)
-                    .when(!blocked, |b| b.on_click(decide(Decision::AllowForSession))),
-            )
+                    .when(!blocked, |b| b.on_click(decide(Decision::AllowForSession)))
+            }))
             .child(
                 hint(button(eid("deny", key), "Deny", Tone::Danger, None), "Ctrl Shift D")
                     .on_click(decide(Decision::Deny)),
@@ -491,7 +493,7 @@ pub fn approval_card(
             .child(div().flex_1())
             .child(
                 link(eid("approval-rule", key), rule).flex_shrink(1.).min_w_0().truncate().text_size(TEXT_SM).on_click(
-                    cx.listener(move |this, _, _, cx| match places {
+                    cx.listener(move |this, _, _, cx| match places || app {
                         true => this.go(Page::Settings(Section::Agents), cx),
                         false => this.open_in(w, Page::Rules, cx),
                     }),

@@ -413,7 +413,7 @@ mod tests {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut account = store.seed(now).unwrap();
         let game = &mut account.workspaces[1];
-        game.rules.set(Env::Test, Action::Publish, Rule::Deny);
+        game.rules.set(Env::Test, Action::Publish, Some(Rule::Deny));
         game.places[0].sync.state = crate::SyncState::Serving;
         game.places[0].mode = crate::SyncMode::Custom { command: "tool serve {project}".into() };
         store.save(&account).unwrap();
@@ -426,8 +426,8 @@ mod tests {
         assert_eq!(loaded.keys[0].universes, account.keys[0].universes);
         assert_eq!(loaded.keys[0].expires, account.keys[0].expires);
         let game = &loaded.workspaces[1];
-        assert_eq!(game.rules.get(Env::Test, Action::Publish), Rule::Deny);
-        assert_eq!(game.rules.get(Env::Live, Action::Publish), Rule::Ask, "untouched rules keep their default");
+        assert_eq!(game.rules.get(Env::Test, Action::Publish), Some(Rule::Deny));
+        assert_eq!(game.rules.get(Env::Live, Action::Publish), None, "untouched rules follow the default");
         assert_eq!(game.places[0].sync.state, crate::SyncState::Off, "sync is the engine's to report, never saved");
         assert_eq!(game.places[0].mode, account.workspaces[1].places[0].mode);
         assert_eq!(game.folder, account.workspaces[1].folder);
@@ -485,7 +485,7 @@ mod tests {
         // An approval is appended; deciding it rewrites the file.
         let scopes = Action::Publish.scopes();
         let ask = Ask { action: Action::Publish, scopes, env: Env::Live, target: "Arena".into(), detail: None };
-        let Outcome::Asked(event) = game.request(0, &keys, ask, now) else { panic!() };
+        let Outcome::Asked(event) = game.request(0, &keys, &account.rules, ask, now) else { panic!() };
         store.append_event(id, &game.agents[0].events[event]).unwrap();
         let mut reloaded = store.load().unwrap().unwrap();
         let agent = &mut reloaded.workspaces[0].agents[0];
