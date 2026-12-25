@@ -421,7 +421,8 @@ fn all() -> Vec<(Offered, Value)> {
             "Play the game in Studio. run: start a playtest, wait for its players to spawn, run \
                 code in the server and client_code in each client, stop, and return their results with the \
                 Output. start: start one and leave it running until stop; meanwhile the Studio tools take \
-                context server or client. players: 0 runs only a server, 1 is solo (default), 2 to 8 a server \
+                context server or client. In a hidden Studio it stops by itself after 20 minutes without a \
+                call there. players: 0 runs only a server, 1 is solo (default), 2 to 8 a server \
                 and that many clients. status: who is playing, in the user's playtest too. add: more players. \
                 leave: a player's client leaves. simulate: a device or network conditions.",
             &["action"],

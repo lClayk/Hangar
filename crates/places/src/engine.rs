@@ -280,6 +280,9 @@ struct Target {
     /// did not say (see `KeepCursor`).
     keep_cursor: Option<bool>,
     opened: Option<Opened>,
+    /// When an agent last used its Studio since it started a playtest there; None without one, or
+    /// when the user started it (see `forgot_playtest`).
+    played: Option<Instant>,
     /// The Studio process whose Edit-mode bridge last reported for it, until that process exits
     /// (see `stalled`).
     reported: Option<u32>,
@@ -675,6 +678,10 @@ fn touched(folder: &Path) -> SystemTime {
 /// How long after Hangar starts the lane Studios it opened before restarting wait for their sessions
 /// to come back (see `Engine::close_unclaimed_lanes`).
 pub const LANE_GRACE: Duration = Duration::from_secs(120);
+
+/// How long a playtest an agent started in a hidden Studio runs on without a call there. The
+/// playtest tool's description names it too.
+const PLAYTEST_KEPT: Duration = Duration::from_secs(20 * 60);
 
 /// A Studio Hangar opened, kept in studios.json so a restart of Hangar can still close it.
 #[derive(Serialize, Deserialize)]
@@ -2694,6 +2701,14 @@ impl Engine {
         }
     }
 
+    /// Count an agent's call in the target's Studio, so a playtest it started there runs on (see
+    /// `Target::forgot_playtest`). What the game prints does not count.
+    fn used(&self, id: &TargetId) {
+        if let Some(played) = self.lock().targets.get_mut(id).and_then(|t| t.played.as_mut()) {
+            *played = Instant::now();
+        }
+    }
+
     /// Wait on a Studio process Hangar knows, so its closing shows at once without polling.
     fn watch_exit(self: &Arc<Self>, pid: u32) {
         if !self.lock().watched.insert(pid) {
@@ -2774,6 +2789,7 @@ impl Engine {
     /// "output"}.
     pub fn run_luau(&self, id: &TargetId, call: &RunLuau) -> Result<Value, String> {
         self.touch(id);
+        self.used(id);
         self.explain(id, self.server.run_luau(id, call))
     }
 
@@ -2787,6 +2803,7 @@ impl Engine {
         context: Context,
     ) -> Result<(Value, Option<StudioWrite>), String> {
         self.touch(id);
+        self.used(id);
         let (mut result, wrote) = self.explain(id, self.server.studio(id, tool, args, context))?;
         let sourcemap = self.lock().targets.get(id).and_then(|t| t.sourcemap.clone());
         if let Some(sourcemap) = sourcemap {
@@ -2797,6 +2814,7 @@ impl Engine {
 
     /// The answer to a Studio command its caller stopped waiting for (see `Server::late`).
     pub fn late(&self, id: &TargetId, command: u64, wait: Duration) -> Result<Value, String> {
+        self.used(id);
         self.server.late(id, command, wait)
     }
 
@@ -2804,13 +2822,20 @@ impl Engine {
     /// server's bridge reports, so Luau can run there.
     pub fn start_playtest(&self, id: &TargetId, mode: Playtest) -> Result<(), String> {
         self.touch(id);
-        self.explain(id, self.server.start_playtest(id, mode))
+        self.explain(id, self.server.start_playtest(id, mode))?;
+        self.lock().target(id)?.played = Some(Instant::now());
+        Ok(())
     }
 
     /// End the playtest running in the target's Studio. Returns once its Studio reports it over.
     pub fn stop_playtest(&self, id: &TargetId) -> Result<(), String> {
         self.touch(id);
-        self.server.stop_playtest(id)
+        self.used(id);
+        self.server.stop_playtest(id)?;
+        if let Some(target) = self.lock().targets.get_mut(id) {
+            target.played = None;
+        }
+        Ok(())
     }
 
     /// The playtest running in the Studio a call uses (see `Server::playtest`).
@@ -2820,6 +2845,7 @@ impl Engine {
 
     /// The target's Studio Output for a read, oldest first (see `Server::output`).
     pub fn output(&self, id: &TargetId, read: &ReadOutput) -> Result<OutputPage, String> {
+        self.used(id);
         self.server.output(id, read)
     }
 
@@ -3024,6 +3050,7 @@ impl Engine {
     /// instead, where that is shown (see `still_of_window`).
     pub fn render(&self, id: &TargetId, call: &Render) -> Result<Rendered, String> {
         self.touch(id);
+        self.used(id);
         if call.records() {
             return self.explain(id, self.record(id, call));
         }
@@ -3252,7 +3279,8 @@ impl Engine {
     // ------------------------------------------------------------- the bridges, for the server
 
     /// Which target a bridge's poll belongs to, by its place and Studio process; also notes its
-    /// window and activity, and closes it when idle long enough.
+    /// window and activity, closes it when idle long enough, and stops a playtest its agent forgot
+    /// in a hidden one, which would keep it from resting.
     fn route(self: &Arc<Self>, bridge: u64, poll: &Poll, connection: Option<Connection>) -> Route {
         let known = self.lock().bridges.get(&bridge).and_then(|b| b.pid);
         let pid = known.or_else(|| connection_studio(connection));
@@ -3265,7 +3293,7 @@ impl Engine {
         let place_name = poll.place_name.clone().filter(|name| poll.place_id == 0 && name.len() <= MAX_PLACE_NAME);
         let now = Instant::now();
         let busy = self.server.busy(bridge);
-        let (route, idle, shown) = {
+        let (route, idle, forgot, shown) = {
             let mut state = self.lock();
             state.bridges.retain(|_, b| b.seen.elapsed() < BRIDGE_KEPT);
             let target = match poll.context {
@@ -3320,8 +3348,11 @@ impl Engine {
             {
                 reported.reported = Some(pid);
             }
+            let hidden_edit = poll.context == Context::Edit && hidden && !busy;
+            let playing = target.as_ref().filter(|_| hidden_edit).and_then(|t| state.targets.get_mut(t));
+            let forgot = playing.is_some_and(|t| t.forgot_playtest(now)).then(|| target.clone()).flatten();
             let shown = (was_hidden != Some(hidden)).then(|| target.clone()).flatten();
-            (Route { target: target.clone(), pid, studio, opened }, idle.zip(target), shown)
+            (Route { target: target.clone(), pid, studio, opened }, idle.zip(target), forgot, shown)
         };
         if let Some(pid) = pid {
             self.watch_exit(pid);
@@ -3333,7 +3364,25 @@ impl Engine {
             let engine = Arc::clone(self);
             std::thread::spawn(move || engine.close_idle(&target, bridge, minutes));
         }
+        if let Some(target) = forgot {
+            let engine = Arc::clone(self);
+            std::thread::spawn(move || engine.stop_forgotten(&target));
+        }
         route
+    }
+
+    /// Stop the playtest an agent left running in the target's hidden Studio, if one still runs.
+    fn stop_forgotten(&self, id: &TargetId) {
+        if self.server.status(id).is_none_or(|s| s.playtest.is_none()) {
+            return;
+        }
+        let minutes = PLAYTEST_KEPT.as_secs() / 60;
+        self.notice(match self.server.stop_playtest(id) {
+            Ok(()) => format!("{}: stopped a playtest no agent had used for {minutes} min", label(id)),
+            Err(error) => {
+                format!("{}: no agent has used its playtest for {minutes} min, but it did not stop: {error}", label(id))
+            }
+        });
     }
 
     /// The Studio processes whose Edit-mode bridge a DataModel in `pid` belongs to: its own (a solo
@@ -3425,9 +3474,20 @@ impl Target {
             idle_close: None,
             keep_cursor: None,
             opened,
+            played: None,
             reported: None,
             opening: Arc::default(),
         }
+    }
+
+    /// Whether the agent that started a playtest here has not called for PLAYTEST_KEPT, as of `now`.
+    /// True once, so a playtest that cannot stop is not told to on every poll.
+    fn forgot_playtest(&mut self, now: Instant) -> bool {
+        let forgot = self.played.is_some_and(|at| now.saturating_duration_since(at) >= PLAYTEST_KEPT);
+        if forgot {
+            self.played = None;
+        }
+        forgot
     }
 }
 
@@ -3925,6 +3985,26 @@ mod tests {
         assert_eq!(resting(), [1], "not a shown lane, a Rojo lane, a published place or a Studio of no place");
         engine.set_rest_all(true);
         assert_eq!(resting(), [1, 4, 5], "a shown one and one Rojo syncs still never do");
+    }
+
+    #[test]
+    fn a_playtest_is_forgotten_once_after_its_agent_stops_calling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("default.project.json"), "{}").unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        let lane = engine.add_lane("Lobby", "a1", dir.path(), None, SyncMode::Hangar).unwrap();
+        let forgot = |at: Instant| engine.lock().target(&lane).unwrap().forgot_playtest(at);
+        let start = Instant::now();
+        engine.used(&lane);
+        assert!(!forgot(start + PLAYTEST_KEPT * 2), "one the user started is never the agent's to forget");
+
+        engine.lock().target(&lane).unwrap().played = Some(start);
+        assert!(!forgot(start + PLAYTEST_KEPT / 2));
+        std::thread::sleep(Duration::from_millis(20));
+        engine.used(&lane);
+        assert!(!forgot(start + PLAYTEST_KEPT), "a call since keeps it");
+        assert!(forgot(start + PLAYTEST_KEPT * 2));
+        assert!(!forgot(start + PLAYTEST_KEPT * 2), "asked to stop only once");
     }
 
     #[test]
