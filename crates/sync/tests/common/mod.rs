@@ -38,8 +38,10 @@ pub fn has(tree: &Tree, path: &str) -> bool {
     find(&tree.hydrate(), path).is_some()
 }
 
+/// Found when the test runs: CI builds the tests on one machine and runs them on another.
 pub fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    let root = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo test or tests/windows.ps1");
+    Path::new(&root).join("tests/fixtures").join(name)
 }
 
 /// A fresh copy of a fixture in a temp folder, to edit. Text files get LF line endings, whatever
