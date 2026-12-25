@@ -24,6 +24,12 @@ runs:
         done
         echo "$RUNNER_TEMP/llvm" >> "$GITHUB_PATH"
         echo XWIN_ARCH=x86_64 >> "$GITHUB_ENV"
+    # Optimized dependencies are for using dev builds; here they only cost time. A failing test still
+    # names its lines.
+    - shell: bash
+      run: |
+        printf '%s\n' '[profile.dev]' 'debug = "line-tables-only"' '[profile.dev.package."*"]' \
+          'opt-level = 0' 'debug = false' >> "$HOME/.cargo/config.toml"
     - if: steps.sdk.outputs.cache-hit != 'true'
       shell: bash
       run: cargo xwin cache xwin
