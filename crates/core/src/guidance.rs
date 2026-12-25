@@ -105,6 +105,10 @@ Work that never touches the game needs no task.
 - lane open gives you a Studio for a place, where the Studio tools work. In the game folder itself that is the \
 place's own Studio, the user's; elsewhere it is your lane, a Studio synced from your working copy, shared with \
 sessions in the same copy (separate true: one of your own). Edit the files in the folder the reply names.
+- Studios are what this computer runs out of: each takes 3 to 5 GB of memory, and every client of a multiplayer \
+playtest is one more. Share a lane; pass separate only to playtest while another agent playtests the same files. Open \
+it hidden unless the user wants to watch. Close it before long work that needs no Studio, such as waiting on CI: \
+opening it again builds it from the files.
 - A lane's Studio holds only what the files hold: a map, UI or assets kept only in the published place are missing \
 unless places says its lanes start from the published place. DataStores and other services that need a published \
 place fail in a lane's playtests.
@@ -145,8 +149,9 @@ HP\\/MP. Siblings sharing a name are Door[1], Door[2].
 - Values inspect shows go back into instance set as they are.
 - In Edit mode every call first waits until Studio has your latest file edits. While sync is stuck, changes are \
 refused and other calls run with a note saying so.
-- playtest run plays, runs your code in the server and clients, stops, and returns the Output, all in one call. While \
-a playtest runs (yours or the user's), pass context server or client (player picks whose) to work there; changes \
+- playtest run plays, runs your code in the server and clients, stops, and returns the Output, all in one call. Use \
+start only to work in the game over several calls, and stop it when you are done: a playtest left running keeps \
+Studio busy. While a playtest runs (yours or the user's), pass context server or client (player picks whose) to work there; changes \
 there end with the playtest. Changes in edit stay in the place, so fix a bug without stopping the playtest.
 - studio_output returns the lines since your last read; level error returns only errors. Lines start with [edit], \
 [server] or [client], and (x5) is one line 5 times in a row.
