@@ -1,12 +1,12 @@
 name: Check
 
-# Pull requests are checked before they merge, so main runs again only when the dependencies change,
-# which keeps the build cache that pull requests start from current. Docs alone check nothing.
-# Rust on Windows only: macOS runners bill tenfold, so macOS is checked in release.yml instead.
+# Pull requests are checked before they merge, so main runs again only when the dependencies or the
+# checks themselves change, which keeps the caches that pull requests start from current. Docs alone
+# check nothing. Rust for Windows only: macOS is checked in release.yml instead.
 on:
   push:
     branches: [main]
-    paths: [Cargo.lock]
+    paths: [Cargo.lock, .github/workflows/check.yml, '.github/actions/**']
   pull_request:
     paths-ignore: ['**.md', LICENSE]
   workflow_dispatch:
