@@ -1,12 +1,12 @@
 name: Check
 
-# Pull requests are checked before they merge, so main runs again only when the dependencies change,
-# which keeps the build cache that pull requests start from current. Docs alone check nothing.
-# Rust on Windows only: macOS runners bill tenfold, so macOS is checked in release.yml instead.
+# Pull requests are checked before they merge, so main runs again only when the dependencies or the
+# checks themselves change, which keeps the caches that pull requests start from current. Docs alone
+# check nothing. Rust for Windows only: macOS is checked in release.yml instead.
 on:
   push:
     branches: [main]
-    paths: [Cargo.lock]
+    paths: [Cargo.lock, .github/workflows/check.yml, '.github/actions/**']
   pull_request:
     paths-ignore: ['**.md', LICENSE]
   workflow_dispatch:
@@ -24,6 +24,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Lints the Windows build without Windows: clippy only reads the code, and an ARM Linux runner does
+  # it in a sixth of the time.
+  lint:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Format
+        run: cargo fmt --all --check
+      - uses: ./.github/actions/windows-target
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Lint
+        run: cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
   windows:
     runs-on: windows-latest
     # A cold cache takes about 25 minutes; anything past this is stuck, and Windows minutes bill double.
@@ -37,10 +53,6 @@ jobs:
       # them unoptimized.
       - name: Leave dependencies unoptimized
         run: Add-Content "$env:USERPROFILE\.cargo\config.toml" "[profile.dev.package.'*']`nopt-level = 0"
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
 
