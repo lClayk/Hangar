@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::procs::{self, Job};
-use crate::studio_process::Opening;
+use crate::studio_process::{Free, Opening};
 use crate::{backups, install, pull, studio_mcp, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
@@ -49,12 +49,18 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 /// `studio_process::refused`), which it does within seconds.
 const REFUSAL_CHECK: Duration = Duration::from_secs(2);
 const REFUSAL_WINDOW: Duration = Duration::from_secs(30);
+/// How long an agent's Studio waits for memory to have room for it (see `Engine::room`).
+const ROOM_WAIT: Duration = Duration::from_secs(45);
+/// What a Studio that loads must find free: RAM, or it crawls through the page file and may never
+/// finish, and memory Windows may still commit, of which one takes 3 to 5 GB. In bytes.
+const STUDIO_NEEDS: Free = Free { ram: 3 << 30, commit: 5 << 30 };
 /// How long a pull waits for Rojo to connect again once its server is back.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(40);
-// Opening a Studio (starting its tool server, the bridge reporting) ends before the agent's call
+// Opening a Studio (room for it, starting its tool server, the bridge reporting) ends before the agent's call
 // gives up, so a bridge that never reports reaches the agent as open_studio's error.
 const _: () = assert!(
-    START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs() < hangar_control::STUDIO_OPEN_SECS
+    ROOM_WAIT.as_secs() + START_TIMEOUT.as_secs() + REPORT_TIMEOUT.as_secs() + BRIDGE_TTL.as_secs()
+        < hangar_control::STUDIO_OPEN_SECS
 );
 /// A Rojo or Argon server that stops by itself is started again, at most this often in the window.
 const CRASH_RESTARTS: usize = 3;
@@ -361,6 +367,23 @@ struct State {
     hidden_desktop: bool,
     /// Whether every hidden Studio may rest (see `set_rest_all`).
     rest_all: bool,
+    /// Agents' Studios opening now, whose memory does not show as used yet (see `Engine::room`).
+    starting: u64,
+}
+
+/// Room held for an agent's Studio while it opens (see `Engine::room`), until this is dropped.
+struct Room(Arc<Mutex<State>>);
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).starting -= 1;
+    }
+}
+
+/// Whether `free` memory holds one more Studio beside the `starting` ones, which have yet to take theirs.
+fn fits(free: Free, starting: u64) -> bool {
+    let studios = starting + 1;
+    free.ram >= STUDIO_NEEDS.ram * studios && free.commit >= STUDIO_NEEDS.commit * studios
 }
 
 impl State {
@@ -2065,6 +2088,69 @@ impl Engine {
         self.launch(id, Some(&self.issue_token()), hidden)?;
         self.wait_studio(id)?;
         Ok((self.status(id).ok_or_else(|| missing(id))?, said))
+    }
+
+    /// `open_studio` for an agent's lane, which first waits for memory to have room when it would
+    /// start a Studio (see `room`). The user's own opens never wait.
+    pub fn open_agent_studio(
+        self: &Arc<Self>,
+        id: &TargetId,
+        hidden: bool,
+    ) -> Result<(Status, Option<String>), String> {
+        let starts = !self.studio_open(id) && self.stalled(id).is_none();
+        let _room = if starts { Some(self.room(id)?) } else { None };
+        self.open_studio(id, hidden)
+    }
+
+    /// Hold room in memory for one more Studio, waiting up to ROOM_WAIT for some to come free. Past
+    /// it a Studio takes minutes to load, or never finishes, and slows every other one, so this fails
+    /// instead, saying what is free and what to close. The first Studio always opens, and so does
+    /// every one where free memory cannot be read (off Windows).
+    fn room(&self, id: &TargetId) -> Result<Room, String> {
+        let short = Cell::new(None);
+        let claim = || {
+            let free = studio_process::free_memory();
+            let starting = self.lock().starting;
+            if let Some(free) = free.filter(|free| !fits(*free, starting)) {
+                let open = self.studios_running();
+                if open + starting > 0 {
+                    short.set(Some((free, open)));
+                    return false;
+                }
+            }
+            let mut state = self.lock();
+            // Another took room since: look again.
+            if state.starting != starting {
+                return false;
+            }
+            state.starting += 1;
+            true
+        };
+        if self.server.wait_until(ROOM_WAIT, claim) {
+            return Ok(Room(Arc::clone(&self.state)));
+        }
+        let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        let (free, open) = short.get().unwrap_or((STUDIO_NEEDS, 0));
+        Err(format!(
+            "Hangar did not open {}: this computer has {:.1} GB of RAM free and can commit {:.1} GB more, too little \
+             for another Studio to load beside the {open} open. Work in a lane that is open already (agents in one \
+             folder share one unless they pass separate), or close a lane or multiplayer playtest of yours, then open \
+             again. Never close another agent's or the user's Studio to make room.",
+            label(id),
+            gb(free.ram),
+            gb(free.commit),
+        ))
+    }
+
+    /// How many Studio processes Hangar knows run: every one a bridge reports from, playtests' too,
+    /// and those it opened that do not report yet.
+    fn studios_running(&self) -> u64 {
+        let pids: BTreeSet<u32> = {
+            let state = self.lock();
+            let opened = state.targets.values().filter_map(|t| t.opened.and_then(|o| o.pid));
+            state.bridges.values().filter_map(|b| b.pid).chain(opened).collect()
+        };
+        pids.into_iter().filter(|pid| procs::is_studio(*pid)).count() as u64
     }
 
     /// Wait for the bridge in the target's Studio to report, so the Studio tools reach it: 3 minutes
@@ -3902,6 +3988,27 @@ mod tests {
         engine.stop(&id);
         assert_eq!(engine.status(&id).unwrap().sync.journal, Some(journal));
         assert!(Engine::new(data, |_| {}).syncing().is_empty());
+    }
+
+    #[test]
+    fn a_studio_fits_only_beside_what_those_still_starting_will_take() {
+        let gb = |ram: u64, commit: u64| Free { ram: ram << 30, commit: commit << 30 };
+        assert!(fits(gb(4, 20), 0));
+        assert!(!fits(gb(4, 20), 1), "the one that starts takes the room there is");
+        assert!(fits(gb(6, 20), 1));
+        assert!(!fits(gb(2, 20), 0), "too little RAM");
+        assert!(!fits(gb(12, 4), 0), "RAM is free, but Windows commits no more");
+    }
+
+    #[test]
+    fn room_for_a_studio_is_held_while_it_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path().join("data"), |_| {});
+        // No Studio runs in this engine, so the first opens however little is free.
+        let room = engine.room(&TargetId::lane("Lobby", "a1")).unwrap();
+        assert_eq!(engine.lock().starting, 1);
+        drop(room);
+        assert_eq!(engine.lock().starting, 0);
     }
 
     #[test]

@@ -153,6 +153,17 @@ mod platform {
         Some(own + members(pid).into_iter().filter_map(read).sum::<u64>())
     }
 
+    pub fn free_memory() -> Option<super::Free> {
+        use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        let mut info = PERFORMANCE_INFORMATION { cb, ..Default::default() };
+        // SAFETY: the struct is sized as passed.
+        unsafe { GetPerformanceInfo(&mut info, cb) }.ok()?;
+        let bytes = |pages: usize| pages as u64 * info.PageSize as u64;
+        let commit = info.CommitLimit.saturating_sub(info.CommitTotal);
+        Some(super::Free { ram: bytes(info.PhysicalAvailable), commit: bytes(commit) })
+    }
+
     /// The Studio a playtest process belongs to: the hidden Studio that started it, else itself.
     pub fn root(pid: u32) -> u32 {
         let families = families();
@@ -1243,6 +1254,22 @@ pub fn wake(pid: u32) {
     platform::wake(pid);
     #[cfg(not(windows))]
     let _ = pid;
+}
+
+/// Memory the computer can still give out, in bytes: RAM nothing uses, and what may still be
+/// committed, RAM and page file together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Free {
+    pub ram: u64,
+    pub commit: u64,
+}
+
+/// What memory is free now; None where it cannot be read (off Windows).
+pub fn free_memory() -> Option<Free> {
+    #[cfg(windows)]
+    return platform::free_memory();
+    #[cfg(not(windows))]
+    None
 }
 
 /// Memory in bytes this Studio uses, with its playtest Studios; None where it cannot be read (off

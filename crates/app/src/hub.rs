@@ -3681,7 +3681,7 @@ impl Handler for Hub {
             let _ = self.engine.set_idle_close(&lane.target, minutes);
             self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
             (self.changed)();
-            let (status, said) = self.engine.open_studio(&lane.target, hidden)?;
+            let (status, said) = self.engine.open_agent_studio(&lane.target, hidden)?;
             Ok((status.studio, said))
         })();
         let (opened, saved) = match opened {
