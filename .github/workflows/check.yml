@@ -40,26 +40,59 @@ jobs:
       - name: Lint
         run: cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 
+  # Builds the tests for Windows on Linux, where it takes less than half the time, for the job below.
+  build-tests:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-target
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Optimized dependencies are for using dev builds; here they only cost time. A failing test
+      # still names its lines.
+      - name: Build fast
+        run: |
+          printf '%s\n' '[profile.dev]' 'debug = "line-tables-only"' '[profile.dev.package."*"]' 'opt-level = 0' 'debug = false' >> ~/.cargo/config.toml
+      - name: Build the tests
+        run: |
+          cargo xwin test --workspace --locked --no-run --target x86_64-pc-windows-msvc
+          tests/pack_windows.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-tests
+          path: windows-tests.tzst
+          compression-level: 0
+          retention-days: 1
+
   windows:
+    needs: build-tests
     runs-on: windows-latest
-    # A cold cache takes about 25 minutes; anything past this is stuck, and Windows minutes bill double.
-    timeout-minutes: ${{ inputs.benchmark_base && 70 || 40 }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-tests
+      - name: Test
+        run: |
+          tar xf windows-tests.tzst
+          ./windows-tests/run.ps1
+
+  # Explicit dispatch only. Run the same generated fixtures, on this runner, with the
+  # same dependencies and test profile. The normal PR checks never run the benchmarks.
+  benchmark:
+    if: inputs.benchmark_base
+    runs-on: windows-latest
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Optimized dependencies are for using dev builds; here they only cost time, and the cache holds
-      # them unoptimized.
       - name: Leave dependencies unoptimized
         run: Add-Content "$env:USERPROFILE\.cargo\config.toml" "[profile.dev.package.'*']`nopt-level = 0"
-      - name: Test
-        run: cargo test --workspace --locked
-
-      # Explicit dispatch only. Run the same generated fixtures, on this runner, with the
-      # same dependencies and test profile. The normal PR checks never run the benchmarks.
       - name: Benchmark candidate
-        if: inputs.benchmark_base
         env:
           BASELINE: ${{ inputs.benchmark_base }}
         run: |
@@ -68,14 +101,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p hangar-mcp response_writes -- --nocapture
       - name: Check out benchmark baseline
-        if: inputs.benchmark_base
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.benchmark_base }}
           path: benchmark-base
           persist-credentials: false
       - name: Benchmark baseline
-        if: inputs.benchmark_base
         working-directory: benchmark-base
         run: |
           Copy-Item ../crates/sync/tests/perf.rs crates/sync/tests/perf.rs
