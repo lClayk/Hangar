@@ -22,8 +22,9 @@ serde_json = "1"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Thin LTO links on every core, where fat LTO keeps a release build on one for minutes.
 [profile.release]
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true
 
