@@ -128,7 +128,9 @@ mod video_read;
 #[cfg(windows)]
 mod video_sound;
 
-pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState, Unwritten};
+pub use engine::{
+    Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, STUDIO_OPEN, Status, StudioPlace, StudioState, Unwritten,
+};
 pub use hangar_core::data_dir;
 pub use hangar_server::{
     BRIDGE_PORT, Context, Divergence, Event, Keep, OutputPage, Playtest, StudioWrite, TargetId, place_file,

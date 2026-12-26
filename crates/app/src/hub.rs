@@ -32,8 +32,8 @@ use hangar_core::{
     discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
-    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, StudioPlace, StudioState, TargetId, Unwritten,
-    install, lanes,
+    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, STUDIO_OPEN, StudioPlace, StudioState, TargetId,
+    Unwritten, install, lanes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -254,6 +254,8 @@ struct Session {
 
 /// The most a lane that is opened again waits for its Studio to close (see `Hub::await_close`).
 const LANE_CLOSE: Duration = Duration::from_secs(60);
+// Both end before the agent's call to open a lane gives up, so what went wrong reaches it.
+const _: () = assert!(LANE_CLOSE.as_secs() + STUDIO_OPEN.as_secs() < hangar_control::STUDIO_OPEN_SECS);
 
 /// The least time between two background diff refreshes of a session (`Hub::refresh_diff_soon`):
 /// each runs git twice, and a busy agent makes several Studio calls a second. In a folder where one
