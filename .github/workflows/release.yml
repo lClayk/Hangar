@@ -35,18 +35,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  windows:
+  # Linking an executable is minutes of work for a single core, so the app gets a runner to itself.
+  build-windows:
+    name: build windows ${{ matrix.name }}
     if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { name: app, bins: --bin Hangar }
+          - { name: tools, bins: --bin HangarMCP --bin hangar-sync }
     env:
       # The C runtime is linked in: a fresh Windows has no VCRUNTIME140.dll.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+      # --workspace keeps every executable's dependencies built with the same features.
       - name: Build release executables
-        run: cargo build --release --locked --workspace --bins
+        run: cargo build --release --locked --workspace ${{ matrix.bins }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-windows-${{ matrix.name }}
+          path: target/release/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: build-windows-*
+          merge-multiple: true
+          path: target/release
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2
         with:
           tool: cargo-about
@@ -69,24 +97,62 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  macos:
+  # Only builds and checks the app: check.yml already runs the lint and tests over the same code.
+  # Four jobs, since a free account runs five macOS jobs at once.
+  build-macos:
+    name: build macos ${{ matrix.arch }} ${{ matrix.name }}
     runs-on: macos-latest
-    # Only builds and checks the app: macOS minutes bill tenfold, and the Windows job already runs the lint and
-    # tests over the same code. Cold, both release builds take about 15 minutes; past this it is stuck.
     timeout-minutes: 40
+    strategy:
+      matrix:
+        arch: [aarch64, x86_64]
+        name: [app, tools]
+        include:
+          - { name: app, bins: --bin Hangar }
+          - { name: tools, bins: --bin HangarMCP --bin hangar-sync }
     env:
       # As old a macOS as Info.plist's LSMinimumSystemVersion, for the C code too.
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Add the Intel target
-        run: rustup target add x86_64-apple-darwin
+      - name: Add the target
+        run: rustup target add ${{ matrix.arch }}-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: ${{ matrix.arch }}-${{ matrix.name }}
           # A failed run still keeps what it built, so the next one starts warm.
           cache-on-failure: true
       - name: Build release executables
-        run: cargo build --release --locked --workspace --bins --target aarch64-apple-darwin --target x86_64-apple-darwin
+        run: cargo build --release --locked --workspace ${{ matrix.bins }} --target ${{ matrix.arch }}-apple-darwin
+      # A tar, since artifacts drop the executable bit.
+      - name: Pack the executables
+        run: |
+          cd target/${{ matrix.arch }}-apple-darwin/release
+          tar cf "$RUNNER_TEMP/${{ matrix.arch }}-${{ matrix.name }}.tar" $(ls | grep -xE 'Hangar|HangarMCP|hangar-sync')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-macos-${{ matrix.arch }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/*.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    needs: build-macos
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: build-macos-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/built
+      - name: Unpack the executables
+        run: |
+          for tar in "$RUNNER_TEMP"/built/*.tar; do
+            out=target/$(basename "$tar" | cut -d- -f1)-apple-darwin/release
+            mkdir -p "$out" && tar xf "$tar" -C "$out"
+          done
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2
         with:
           tool: cargo-about
