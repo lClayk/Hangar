@@ -2,7 +2,8 @@
 # Builds the macOS download: a universal (Apple silicon and Intel) Hangar.app with Hangar,
 # HangarMCP and hangar-sync in Contents/MacOS, zipped the way updates.rs expects it, with
 # SHA256SUMS.txt beside it. Run on macOS after `cargo build --release --workspace --bins` for
-# aarch64-apple-darwin and x86_64-apple-darwin; needs cargo-about. release.yml shows the build.
+# aarch64-apple-darwin and x86_64-apple-darwin; release.yml shows the build. Needs cargo-about, unless
+# the first argument names the crates' licenses it already generated.
 # The app is signed ad hoc unless MACOS_SIGNING_IDENTITY names a Developer ID certificate in the
 # keychain.
 set -eu
@@ -67,7 +68,11 @@ iconutil -c icns "$iconset" -o "$resources/AppIcon.icns"
 rm -rf "$iconset"
 
 cp "$root/README.md" "$root/LICENSE" "$root/PRIVACY.md" "$resources/"
-cargo about generate --locked --workspace --manifest-path "$root/Cargo.toml" -o "$resources/licenses/rust-crates.txt" "$root/about.hbs"
+if [ -n "${1:-}" ]; then
+    cp "$1" "$resources/licenses/rust-crates.txt"
+else
+    cargo about generate --locked --workspace --manifest-path "$root/Cargo.toml" -o "$resources/licenses/rust-crates.txt" "$root/about.hbs"
+fi
 cp "$root/crates/app/assets/fonts/Inter-LICENSE.txt" "$resources/licenses/"
 # The Studio plugin's MPL-2.0 modules are embedded in the executables; ship their source alongside.
 cp -R "$root/crates/server/bridge" "$resources/licenses/bridge"
