@@ -197,11 +197,12 @@ fn all() -> Vec<(Offered, Value)> {
                 "place": {"type": "string", "description": "For open: one of the game's places, optional when it \
                     has one. Outside a game: a connected Studio's place name or ID"},
                 "separate": {"type": "boolean", "description": "For open: a Studio of your own that other \
-                    sessions do not share"},
+                    sessions do not share. It holds the same files and takes as much memory again, so only to \
+                    playtest while another agent playtests"},
                 "studio": {"type": "integer", "minimum": 1, "description": "For open: an open Studio's number, \
                     such as a baseplate's"},
-                "hidden": {"type": "boolean", "description": "For open: no window. The user's setting can \
-                    overrule it"},
+                "hidden": {"type": "boolean", "description": "For open: no window. On Windows a hidden lane \
+                    rests while idle; a shown one keeps using the CPU. The user's setting can overrule it"},
                 "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
                     mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
                 "discard": {"type": "boolean", "description": "For close: lose unsaved Studio edits on purpose"},
@@ -1352,7 +1353,10 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
     let shared = match (lane.shared, lane.picked) {
         (0, _) => String::new(),
         (n, true) => format!(" {n} other session(s) work in this Studio too."),
-        (n, false) => format!(" Shared with {n} other session(s); separate true gives you a Studio of your own."),
+        (n, false) => format!(
+            " Shared with {n} other session(s): keep working here, and pass separate true only to playtest while one \
+             of them does."
+        ),
     };
     text.push_str(&shared);
     if let Some(saved) = &lane.saved {
@@ -1361,7 +1365,7 @@ fn lane(cwd: &Path, lane: Option<Lane>) -> String {
     if lane.held && !lane.picked {
         text.push_str(
             " Your session already worked in this lane, so agents sharing your connection (subagents) share it: give \
-             each its own owner, with separate true for a Studio each.",
+             each its own owner, and separate true only to one that must playtest while another does.",
         );
     }
     if !lane.errors.is_empty() {
