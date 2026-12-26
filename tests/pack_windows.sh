@@ -1,7 +1,7 @@
-#!/bin/sh
+#!/bin/bash
 # Packs the test executables `cargo xwin test --no-run` built, with what they read and how to run
 # them, into windows-tests.tzst for check.yml's Windows job.
-set -eu
+set -euo pipefail
 out=windows-tests
 rm -rf $out
 mkdir -p $out/crates/sync/tests
