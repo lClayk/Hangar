@@ -105,10 +105,9 @@ Work that never touches the game needs no task.
 - lane open gives you a Studio for a place, where the Studio tools work. In the game folder itself that is the \
 place's own Studio, the user's; elsewhere it is your lane, a Studio synced from your working copy, shared with \
 sessions in the same copy (separate true: one of your own). Edit the files in the folder the reply names.
-- Studios are what this computer runs out of: each takes 3 to 5 GB of memory, and every client of a multiplayer \
-playtest is one more. Share a lane; pass separate only to playtest while another agent playtests the same files. Open \
-it hidden unless the user wants to watch. Close it before long work that needs no Studio, such as waiting on CI: \
-opening it again builds it from the files.
+- Studios are what a computer runs out of first: each takes one to several GB of memory, depending on the place, and \
+every client of a multiplayer playtest is one more. Share a lane; pass separate only to playtest while another agent \
+playtests the same files. Close yours once your work needs no Studio any more.
 - A lane's Studio holds only what the files hold: a map, UI or assets kept only in the published place are missing \
 unless places says its lanes start from the published place. DataStores and other services that need a published \
 place fail in a lane's playtests.
