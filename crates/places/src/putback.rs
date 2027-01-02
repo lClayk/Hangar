@@ -103,7 +103,8 @@ pub fn put(
             return Err(SILENT.to_string());
         }
         let answer = ask();
-        silent.set(answer.is_err() && (server.busy(bridge) || server.edit_bridge(id).is_err()));
+        // Asked, not told from its bridge: one that froze between two commands still counts as waiting.
+        silent.set(answer.is_err() && server.look(bridge, "inspect", json!({ "path": "Workspace" })).is_err());
         answer
     };
     let luau = |code: String| {
