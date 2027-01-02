@@ -4,6 +4,8 @@
 //! moved from there by Luau: the Studio tools refuse to add to what the files own while two-way sync
 //! is off, and this was there before. Any bridge that has those tools will do.
 
+use std::cell::Cell;
+
 use hangar_control::RunLuau;
 use hangar_server::{Context, Reference, Server, TargetId, Unsaved};
 use serde_json::{Value, json};
@@ -16,6 +18,8 @@ const STAGE: &str = "CoreGui/HangarPutBack";
 /// As much of a value as a search shows (see `handlers.search` in Tools.luau), so a path this long may
 /// be cut.
 const SHOWN: usize = 200;
+
+const SILENT: &str = "the new Studio stopped answering";
 
 const MAKE_STAGE: &str = r#"
 local gui = game:GetService("CoreGui")
@@ -83,24 +87,35 @@ pub fn nothing(found: &Unsaved) -> bool {
 
 /// Put `found` and the camera back in the Studio of `id`, which opened on the same files. Goes on past
 /// what fails, and fails with the first reason. Terrain replaces the new Studio's, so it stays out
-/// unless `terrain`. The camera is a courtesy: nothing says when it stays.
+/// unless `terrain`. The camera is a courtesy: nothing says when it stays. Once that Studio, whose
+/// bridge is `bridge`, no longer answers, nothing more is asked of it: each would wait for its own time.
 pub fn put(
     server: &Server,
-    id: &TargetId,
+    (id, bridge): (&TargetId, u64),
     found: Option<&Unsaved>,
     terrain: bool,
     camera: Option<Value>,
 ) -> Result<(), String> {
     use base64::Engine as _;
+    let silent = Cell::new(false);
+    let ask = |ask: &dyn Fn() -> Result<(), String>| {
+        if silent.get() {
+            return Err(SILENT.to_string());
+        }
+        let answer = ask();
+        silent.set(answer.is_err() && (server.busy(bridge) || server.edit_bridge(id).is_err()));
+        answer
+    };
     let luau = |code: String| {
         let call = RunLuau { code, context: Default::default(), player: None, game: false, timeout: None };
-        server.run_luau(id, &call).map(drop)
+        ask(&|| server.run_luau(id, &call).map(drop))
     };
+    let tool = |tool: &str, args: Value| ask(&|| server.studio(id, tool, args.clone(), Context::Edit).map(drop));
     // Loads `models` on their own, then runs `place` on them; none of them stays behind.
     let staged = |models: &[Vec<u8>], place: String| {
         let load = |model: &Vec<u8>| {
             let data = base64::engine::general_purpose::STANDARD.encode(model);
-            server.studio(id, "load", json!({ "parent": STAGE, "data": data }), Context::Edit).map(drop)
+            tool("load", json!({ "parent": STAGE, "data": data }))
         };
         let done = luau(MAKE_STAGE.into()).and_then(|()| models.iter().try_for_each(load)).and_then(|()| luau(place));
         let _ = luau(DROP_STAGE.into());
@@ -132,14 +147,17 @@ pub fn put(
         for Reference { from, property, to } in &found.references {
             let args = json!({ "path": from, "properties": { (property.as_str()): to } });
             let set = match to.len() < SHOWN {
-                true => server.studio(id, "set", args, Context::Edit).map(drop),
+                true => tool("set", args),
                 false => Err(String::new()),
             };
             results.push(set.map_err(|_| format!("{from}'s {property} no longer refers to {to}")));
         }
     }
     if let Some(camera) = camera {
-        let _ = server.studio(id, "set", json!({ "path": CAMERA, "properties": { "CFrame": camera } }), Context::Edit);
+        let _ = tool("set", json!({ "path": CAMERA, "properties": { "CFrame": camera } }));
+    }
+    if silent.get() {
+        return Err(SILENT.into());
     }
     results.into_iter().collect()
 }

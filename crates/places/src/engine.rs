@@ -2259,7 +2259,7 @@ impl Engine {
         let hidden = launched().is_some_and(|o| o.hidden);
         // One shown since may be worked in right now, so its Terrain stays.
         let terrain = hidden && !early;
-        let put = aimed(Some(bridge), || putback::put(&self.server, id, back, terrain, camera));
+        let put = aimed(Some(bridge), || putback::put(&self.server, (id, bridge), back, terrain, camera));
         // It loaded behind other windows, unless Windows let it come to the front by itself. Left
         // hidden when the user hid it again while it loaded.
         let _ = self.set_hidden_unless(id, false, hidden && (!held || early));
