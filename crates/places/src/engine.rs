@@ -2148,7 +2148,7 @@ impl Engine {
         }
         // The token tells the bridge which Hangar opened it, on which port.
         let (hidden, by_user) = (matches!(look, Look::Agent { hidden: true, .. }), matches!(look, Look::User { .. }));
-        self.launch(id, Some(&self.issue_token()), hidden, by_user)?;
+        self.launch(id, Some(&self.issue_token()), self.opening(id, hidden), by_user)?;
         self.wait_studio(id)?;
         done(None)
     }
@@ -2186,8 +2186,8 @@ impl Engine {
             target.starting > 0
         };
         let _reopening = Reopening(self, id);
-        let playing = || starting || self.server.status(id).is_some_and(|s| s.playtest.is_some());
-        if look != (Look::User { confirmed: true }) && playing() {
+        let playing = starting || self.server.status(id).is_some_and(|s| s.playtest.is_some());
+        if look != (Look::User { confirmed: true }) && playing {
             let way = match look {
                 Look::User { .. } => "Show it in Hangar's Studios list to agree",
                 Look::Agent { .. } => "Stop it first (playtest action=stop), then open it again with hidden false",
@@ -2206,8 +2206,12 @@ impl Engine {
             Some(said) => format!("{error} {said}"),
             None => error,
         };
-        self.launch(id, Some(&self.issue_token()), false, matches!(look, Look::User { .. })).map_err(gone)?;
-        aimed(None, || self.wait_studio(id)).map_err(gone)?;
+        let back = saved.back.as_ref().filter(|found| !putback::nothing(found));
+        // Terrain goes back by replacing the new Studio's, so it shows once that is done: no one edits
+        // there what that would erase.
+        let held = back.is_some_and(|found| !found.terrain.is_empty() || found.cleared);
+        let how = if held { Opening::Hidden } else { Opening::Shown };
+        self.launch(id, Some(&self.issue_token()), how, matches!(look, Look::User { .. })).map_err(gone)?;
         // Another Studio with this place open may report for the target too: what goes back goes into
         // the new one only. Its process is read each time, as Studio's launcher hands over to another
         // (see `follow_launcher`).
@@ -2216,22 +2220,44 @@ impl Engine {
             let pid = launched()?.pid?;
             self.bridge_of(id, pid, None).0
         };
-        self.server.wait_until(REPORT_TIMEOUT, || own().is_some() || launched().is_none());
-        let bridge = own().ok_or_else(|| gone("The Studio that opened again did not connect to Hangar.".into()))?;
-        let back = saved.back.as_ref().filter(|found| !putback::nothing(found));
-        let put = aimed(Some(bridge), || {
-            let put = putback::put(&self.server, id, back, camera);
-            // It loaded behind other windows, unless Windows let it come to the front by itself.
-            // Its own statement, so the state is not locked below.
-            let choosing = self.lock().targets.get(id).map(|t| Arc::clone(&t.choosing));
-            if let Some(choosing) = choosing {
-                let _choosing = choosing.lock().unwrap_or_else(PoisonError::into_inner);
-                let hidden = self.lock().targets.get(id).and_then(|t| t.opened).is_some_and(|o| o.hidden);
-                // Unless the user hid it again while it loaded.
-                let _ = self.set_hidden_unless(id, false, hidden);
-            }
-            put
+        let arrived = || own().is_some() || launched().is_none();
+        let (waited, early) = std::thread::scope(|scope| {
+            // One that does not connect may wait for the user, such as to sign in.
+            let early = scope.spawn(|| {
+                let late = held && !self.server.wait_until(HELD, arrived);
+                if late {
+                    let _ = self.set_hidden(id, false);
+                }
+                late
+            });
+            let waited = aimed(None, || self.wait_studio(id));
+            (waited, early.join().unwrap_or(true))
         });
+        if waited.is_ok() {
+            self.server.wait_until(REPORT_TIMEOUT, arrived);
+        }
+        let connected = waited
+            .and_then(|()| own().ok_or_else(|| "The Studio that opened again did not connect to Hangar.".to_string()));
+        let bridge = match connected {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                if held {
+                    let _ = self.set_hidden(id, false);
+                }
+                return Err(gone(error));
+            }
+        };
+        // Its own statement, so the state is not locked below. Held until it shows, so the user's
+        // choice comes before or after what goes back, never amid it.
+        let choosing = self.lock().targets.get(id).map(|t| Arc::clone(&t.choosing)).unwrap_or_default();
+        let _choosing = choosing.lock().unwrap_or_else(PoisonError::into_inner);
+        let hidden = launched().is_some_and(|o| o.hidden);
+        // One shown since may have been worked in, and keeps the Terrain it has then.
+        let terrain = (hidden && !early) || self.server.edited(bridge) == Ok(false);
+        let put = aimed(Some(bridge), || putback::put(&self.server, id, back, terrain, camera));
+        // It loaded behind other windows, unless Windows let it come to the front by itself. Left
+        // hidden when the user hid it again while it loaded.
+        let _ = self.set_hidden_unless(id, false, hidden && (!held || early));
         let what = match (back, put) {
             // Only where its camera was, which is back.
             (None, _) if saved.back.is_some() => rest,
@@ -2248,7 +2274,8 @@ impl Engine {
                 ))
             }
         };
-        Ok([Some(REOPENED.to_string()), what].into_iter().flatten().collect::<Vec<_>>().join(" "))
+        let ended = playing.then(|| "That ended a playtest there.".to_string());
+        Ok([Some(REOPENED.to_string()), ended, what].into_iter().flatten().collect::<Vec<_>>().join(" "))
     }
 
     /// Wait for the bridge in the target's Studio to report, so the Studio tools reach it: 3 minutes
@@ -2335,20 +2362,37 @@ impl Engine {
         if self.studio_open(id) {
             return self.set_hidden(id, false);
         }
-        self.launch(id, None, false, true)
+        self.launch(id, None, Opening::Shown, true)
+    }
+
+    /// How a new Studio of the target opens. Hangar cannot tell what lives only in one a custom command
+    /// syncs, so that one stays where it can be shown as it is.
+    fn opening(&self, id: &TargetId, hidden: bool) -> Opening {
+        let state = self.lock();
+        let custom = state.targets.get(id).is_some_and(|t| matches!(t.mode, SyncMode::Custom { .. }));
+        match (hidden, state.hidden_desktop && !custom) {
+            (false, _) => Opening::Shown,
+            (true, false) => Opening::Hidden,
+            (true, true) => Opening::Unseen,
+        }
     }
 
     /// Launch Studio on the target's place and record it as opened. A local place's file is built
     /// first, with `token` for its bridge to activate with when given. Callers hold the target's
     /// `opening` lock. `by_user` notes who chose whether it shows (see `Opened`).
-    fn launch(self: &Arc<Self>, id: &TargetId, token: Option<&str>, hidden: bool, by_user: bool) -> Result<(), String> {
-        let (place, custom) = {
+    fn launch(
+        self: &Arc<Self>,
+        id: &TargetId,
+        token: Option<&str>,
+        opening: Opening,
+        by_user: bool,
+    ) -> Result<(), String> {
+        let place = {
             let mut state = self.lock();
             if state.quitting {
                 return Err("Hangar is closing".into());
             }
-            let target = state.target(id)?;
-            (target.place.clone(), matches!(target.mode, SyncMode::Custom { .. }))
+            state.target(id)?.place.clone()
         };
         let link = match &place {
             StudioPlace::Published { place_id, universe_id } => launch_uri(*place_id, *universe_id),
@@ -2361,19 +2405,13 @@ impl Engine {
                 path.to_string_lossy().into_owned()
             }
         };
-        // Hangar cannot tell what lives only in a Studio a custom command syncs, so that one stays
-        // where it can be shown as it is.
-        let opening = match (hidden, self.lock().hidden_desktop && !custom) {
-            (false, _) => Opening::Shown,
-            (true, false) => Opening::Hidden,
-            (true, true) => Opening::Unseen,
-        };
         let pid = studio_process::open(&link, opening).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 "Roblox Studio is not installed. Install it from create.roblox.com, then try again.".to_string()
             }
             _ => format!("Could not open Roblox Studio: {e}"),
         })?;
+        let hidden = opening != Opening::Shown;
         let opened = Opened { pid, hidden, unseen: opening == Opening::Unseen, by_user, ..Opened::default() };
         let recorded = self.lock().target(id).map(|target| target.opened = Some(opened));
         if let Err(error) = recorded {
@@ -2758,8 +2796,8 @@ impl Engine {
                 (Unwritten::Copy | Unwritten::Refuse, Some(bridge), _) => {
                     Ok(Saved::said(format!("Saved {}.", all(bridge)?)))
                 }
-                (Unwritten::Copy, None, Silent::Stopped) => Err(STOPPED.into()),
-                (Unwritten::Copy, None, Silent::Unheard) => Err(UNHEARD.into()),
+                (Unwritten::Copy | Unwritten::Refuse, None, Silent::Stopped) => Err(STOPPED.into()),
+                (Unwritten::Copy | Unwritten::Refuse, None, Silent::Unheard) => Err(UNHEARD.into()),
                 _ => Ok(Saved::said(CUSTOM.into())),
             };
         }
@@ -3759,8 +3797,11 @@ const KEPT_EDITING: &str = "It kept being edited while Hangar saved what lives o
                             edits it.";
 
 /// What showing an `unseen` Studio did (see `Engine::open_studio`).
-const REOPENED: &str =
-    "Its Studio ran on a hidden desktop, so Hangar opened it again to show it; a playtest there ended.";
+const REOPENED: &str = "Its Studio ran on a hidden desktop, so Hangar opened it again to show it.";
+
+/// How long a Studio that opens again to show stays hidden for its Terrain to go back (see
+/// `Engine::reopen`) while it does not connect: one that waits for the user must show.
+const HELD: Duration = Duration::from_secs(30);
 
 /// Why an agent's call did not run (see `Engine::attend`).
 fn reopening(id: &TargetId) -> String {
@@ -4255,7 +4296,7 @@ mod tests {
         assert_eq!(save(&SyncMode::Hangar, Silent::Unheard), Err(UNHEARD.into()), "it stays open");
         assert_eq!(save(&SyncMode::Rojo, Silent::Unheard), Err(UNHEARD.into()), "a Rojo lane tells as well");
         let custom = SyncMode::Custom { command: "sync {project}".into() };
-        assert_eq!(save(&custom, Silent::Unheard), Ok(Some(CUSTOM.into())), "only a custom command cannot tell");
+        assert_eq!(save(&custom, Silent::Unheard), Err(UNHEARD.into()), "nor does one a custom command syncs");
     }
 
     #[test]

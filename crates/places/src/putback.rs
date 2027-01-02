@@ -78,8 +78,15 @@ pub fn nothing(found: &Unsaved) -> bool {
 }
 
 /// Put `found` and the camera back in the Studio of `id`, which opened on the same files. Goes on past
-/// what fails, and fails with the first reason. The camera is a courtesy: nothing says when it stays.
-pub fn put(server: &Server, id: &TargetId, found: Option<&Unsaved>, camera: Option<Value>) -> Result<(), String> {
+/// what fails, and fails with the first reason. Terrain replaces the new Studio's, so it stays out
+/// unless `terrain`. The camera is a courtesy: nothing says when it stays.
+pub fn put(
+    server: &Server,
+    id: &TargetId,
+    found: Option<&Unsaved>,
+    terrain: bool,
+    camera: Option<Value>,
+) -> Result<(), String> {
     use base64::Engine as _;
     let luau = |code: String| {
         let call = RunLuau { code, context: Default::default(), player: None, game: false, timeout: None };
@@ -97,7 +104,9 @@ pub fn put(server: &Server, id: &TargetId, found: Option<&Unsaved>, camera: Opti
     };
     let mut results = Vec::new();
     if let Some(found) = found {
-        if !found.terrain.is_empty() {
+        if !terrain && (!found.terrain.is_empty() || found.cleared) {
+            results.push(Err("the new Studio may have been worked in before its Terrain could go back".into()));
+        } else if !found.terrain.is_empty() {
             results.push(staged(&found.terrain, TERRAIN.replace("COUNT", &found.terrain.len().to_string())));
         } else if found.cleared {
             results.push(luau("workspace.Terrain:Clear()".into()));
@@ -110,6 +119,7 @@ pub fn put(server: &Server, id: &TargetId, found: Option<&Unsaved>, camera: Opti
                         results.push(placed.map_err(|error| format!("{parent}: {error}")));
                     }
                     results.extend(parts.changed.into_iter().map(|what| Err(format!("{what} was changed there"))));
+                    results.extend(parts.apart.into_iter().map(|what| Err(format!("{what} lost its reference"))));
                 }
                 Err(error) => results.push(Err(error)),
             }

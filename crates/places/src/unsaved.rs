@@ -4,6 +4,7 @@
 //! again in Studio, and a changed Terrain as TerrainRegions there, one per tile (see `terrain_files`),
 //! which `PASTE` puts back where they were, unless the newest save there holds that Terrain already.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -218,26 +219,33 @@ pub fn studios_own(model: &UnsavedModel) -> bool {
 }
 
 /// A model as what to load where in a Studio that opened anew.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Parts {
     /// Each parent's path, and the model to load there.
     pub models: Vec<(String, Vec<u8>)>,
     /// What of Studio's own has a changed property, which loading cannot put back: the new Studio has
     /// its own of these, one each.
     pub changed: Vec<String>,
+    /// What refers to an instance that loads apart from it, which loading cannot put back either.
+    pub apart: Vec<String>,
 }
 
 /// `model` as `Parts`: what someone put in one of Studio's own goes into the new Studio's.
 pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
     let dom = hangar_sync::read_binary(&model.model).map_err(|e| format!("A model for {}: {e}", model.parent))?;
-    let (mut work, mut parts) = (Vec::new(), Parts { models: Vec::new(), changed: Vec::new() });
+    let (mut work, mut parts) = (Vec::new(), Parts::default());
     let write = |parent: &str, roots: &[Ref]| {
         let mut data = Vec::new();
         rbx_binary::to_writer(&mut data, &dom, roots).map_err(|e| format!("A model for {parent}: {e}"))?;
         Ok::<_, String>((parent.to_string(), data))
     };
-    for root in dom.root().children() {
+    // Which model each instance loads in; one of Studio's own loads in none.
+    let mut loads: HashMap<Ref, usize> = HashMap::new();
+    for (index, root) in dom.root().children().iter().enumerate() {
         let kind = root_kind(&dom, model, *root);
+        let own = !matches!(kind, Root::Work);
+        let inside = dom.descendants_of(*root).map(Instance::referent).filter(|of| !own || of != root);
+        loads.extend(inside.map(|of| (of, if own { index + 1 } else { 0 })));
         let (Root::Own | Root::Moved | Root::Changed(_), Some(own)) = (&kind, dom.get_by_ref(*root)) else {
             work.push(*root);
             continue;
@@ -250,6 +258,14 @@ pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
             parts.changed.push(format!("{path}'s {property}"));
         }
     }
+    for (of, at) in &loads {
+        let Some(instance) = dom.get_by_ref(*of) else { continue };
+        let apart = instance.properties.iter().filter(|(_, value)| {
+            matches!(value, Variant::Ref(to) if dom.get_by_ref(*to).is_some() && loads.get(to) != Some(at))
+        });
+        parts.apart.extend(apart.map(|(name, _)| format!("{}/{}'s {name}", model.parent, instance.name)));
+    }
+    parts.apart.sort();
     if work.len() == dom.root().children().len() {
         parts.models.push((model.parent.clone(), model.model.clone()));
     } else if !work.is_empty() {
@@ -464,7 +480,7 @@ mod tests {
         let untouched = STUDIOS_OWN.map(|(parent, model)| of(parent, model.to_vec()));
         for model in &untouched {
             assert!(studios_own(model), "{}", model.parent);
-            assert_eq!(parts(model).unwrap(), Parts { models: Vec::new(), changed: Vec::new() }, "{}", model.parent);
+            assert_eq!(parts(model).unwrap(), Parts::default(), "{}", model.parent);
         }
         let changed = |from: &UnsavedModel, class: &str, property: &str, value: Variant| {
             let mut dom = hangar_sync::read_binary(&from.model).unwrap();
@@ -500,6 +516,17 @@ mod tests {
         let back = parts(&inside).unwrap().models;
         assert_eq!(back[0].0, "StarterPlayer/StarterPlayerScripts");
         assert_eq!(names(&back[0].1), ["Hud"]);
+        // What points to something that loads apart from it cannot keep that, which is said.
+        let mut dom = hangar_sync::read_binary(&mixed.model).unwrap();
+        let roots = dom.root().children().to_vec();
+        let pointer =
+            |to: Ref| rbx_dom_weak::InstanceBuilder::new("ObjectValue").with_name("Look").with_property("Value", to);
+        dom.insert(roots[0], pointer(roots[1]));
+        dom.insert(roots[1], pointer(roots[1]));
+        let mut pointing = model("Workspace", &[]);
+        pointing.model.clear();
+        rbx_binary::to_writer(&mut pointing.model, &dom, &roots).unwrap();
+        assert_eq!(parts(&pointing).unwrap().apart, ["Workspace/Look's Value"]);
         let only = model("Workspace", &[("Map", "Folder", None)]);
         assert_eq!(parts(&only).unwrap().models, [("Workspace".to_string(), only.model.clone())], "as Studio sent it");
     }
