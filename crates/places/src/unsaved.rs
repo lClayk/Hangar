@@ -93,7 +93,7 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     if models.is_empty() {
         return Ok(Some(format!("Saved its changed Terrain in {}, {terrain}.", saved.display())));
     }
-    let count: u64 = models.iter().map(|m| m.count).sum();
+    let count: u64 = models.iter().map(|model| work(model)).sum();
     let said = format!(
         "Saved {count} instance(s) that lived only in its Studio, which no file holds, as models in {}: one per \
          parent, named after it.",
@@ -125,13 +125,19 @@ fn is_studios_own(dom: &WeakDom, instance: Ref) -> bool {
     dom.get_by_ref(instance).is_some_and(|i| STUDIOS_OWN.contains(&i.class.as_str()) && i.name == i.class.as_str())
 }
 
-/// Whether `model` holds only what Studio makes in every place by itself, so nobody's work.
-pub fn studios_own(model: &UnsavedModel) -> bool {
-    let Ok(dom) = hangar_sync::read_binary(&model.model) else { return false };
+/// How many of the instances in `model` are someone's work, not what Studio makes in every place by
+/// itself. All of them when it cannot be read.
+fn work(model: &UnsavedModel) -> u64 {
+    let Ok(dom) = hangar_sync::read_binary(&model.model) else { return model.count.max(1) };
     let bare = |root: &Ref| {
         is_studios_own(&dom, *root) && dom.get_by_ref(*root).is_some_and(|instance| instance.children().is_empty())
     };
-    !dom.root().children().is_empty() && dom.root().children().iter().all(bare)
+    dom.root().children().iter().filter(|root| !bare(root)).count() as u64
+}
+
+/// Whether `model` holds only what Studio makes in every place by itself, so nobody's work.
+pub fn studios_own(model: &UnsavedModel) -> bool {
+    work(model) == 0
 }
 
 /// `model` as what to load into which parent, where a Studio that opened anew has its own of what
@@ -327,7 +333,8 @@ mod tests {
         assert!(!dir.path().join(".hangar").exists());
         let mut models = bare();
         models.push(model("Lighting", &[("Mine", "Folder", None)]));
-        assert!(save(models).unwrap().starts_with("Saved 1 instance(s)"));
+        models.push(model("Workspace", &[("Camera", "Camera", None), ("Map", "Folder", None)]));
+        assert!(save(models).unwrap().starts_with("Saved 2 instance(s)"), "the Camera beside Map is not counted");
         assert!(!studios_own(&model("Workspace", &[("Cutscene", "Camera", None)])), "a camera someone named");
         assert!(!studios_own(&model(
             "StarterPlayer",
