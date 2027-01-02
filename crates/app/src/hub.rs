@@ -6252,7 +6252,6 @@ mod tests {
 
     use super::*;
 
-    /// A hub over the demo account, its games' folders in a temp folder; the engine runs nothing.
     #[test]
     fn an_open_studio_changes_only_as_an_agent_asks() {
         let asked = |setting, hidden| match look(setting, hidden) {
@@ -6265,6 +6264,7 @@ mod tests {
         assert_eq!(look(NewStudios::Hidden, Some(false)), Look::Agent { hidden: true, asked: Some(false) });
     }
 
+    /// A hub over the demo account, its games' folders in a temp folder; the engine runs nothing.
     fn hub() -> (tempfile::TempDir, Arc<Hub>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));
