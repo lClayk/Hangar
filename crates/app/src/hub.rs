@@ -26,14 +26,14 @@ use hangar_control::{
 use hangar_core::app_tool::Touches;
 use hangar_core::{
     Account, Agent, AgentId, Applied, ApprovalState, Ask, BridgeStatus, ChangeOp, Command, Decision, Env, Event,
-    EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, Notify, OpenStudio, OutputLine, Phase, PlaceIds,
-    PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Saver, Settings, SkillScope, Snapshot, Store,
-    Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace, WorkspaceId,
-    discover, pick_key, pick_key_for, skills,
+    EventKind, Finish, IdleClose, Keep, Key, LaneStudio, Level, NewStudios, Notify, OpenStudio, OutputLine, Phase,
+    PlaceIds, PlaceStudio, RojoAction, RojoDone, RojoPlugin, RojoPluginState, Rule, Saver, Settings, SkillScope,
+    Snapshot, Store, Studio, StudioChange, SyncMode, SyncState, SyncStatus, Unanswered, Upload, UploadKind, Workspace,
+    WorkspaceId, discover, pick_key, pick_key_for, skills,
 };
 use hangar_places::{
-    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, StudioPlace, StudioState, TargetId, Unwritten,
-    install, lanes,
+    Barrier, Engine, Event as EngineEvent, FilePreview, LANE_GRACE, Look, StudioPlace, StudioState, TargetId,
+    Unwritten, install, lanes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -785,6 +785,7 @@ impl Hub {
                     studio,
                     sync: sync_status(status),
                     playtest,
+                    reopens: self.engine.unseen(&lane.target),
                 });
             }
         }
@@ -1700,7 +1701,7 @@ impl Hub {
                 self.engine.launch_studio(&id)?;
                 return Err(format!("{name}: {missing}"));
             }
-            None if syncing && local == Some(true) => self.engine.open_studio(&id, false).map(drop)?,
+            None if syncing && local == Some(true) => self.engine.open_studio(&id, Look::User).map(drop)?,
             None => self.engine.launch_studio(&id)?,
         }
         Ok(id)
@@ -1802,10 +1803,12 @@ impl Hub {
         if lane == 0 {
             let result = match studio {
                 Studio::Shown => self.place_studio(workspace, place).map(drop),
-                Studio::Hidden => self.place_target(workspace, place).and_then(|id| self.engine.set_hidden(&id, true)),
+                Studio::Hidden => {
+                    self.place_target(workspace, place).and_then(|id| self.engine.set_hidden_by_user(&id, true))
+                }
                 Studio::Closed => {
                     let id = self.place_target(workspace, place);
-                    id.and_then(|id| self.engine.close_studio(&id, Unwritten::Copy)).map(|said| {
+                    id.and_then(|id| self.engine.close_for_user(&id)).map(|said| {
                         if let Some(said) = said {
                             self.notice(format!("{place}: {said}"));
                         }
@@ -1822,23 +1825,23 @@ impl Hub {
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
-            Studio::Closed => self.engine.close_studio(&target, Unwritten::Copy).map(|said| {
+            Studio::Closed => self.engine.close_for_user(&target).map(|said| {
                 if let Some(said) = said {
                     self.notice(format!("{place} lane {lane}: {said}"));
                     self.lane_saved(&target, &said);
                 }
             }),
-            Studio::Shown if open && !self.engine.unseen(&target) => self.engine.set_hidden(&target, false),
-            // One on Hangar's own desktop opens again to show, once what lives only there is saved.
+            Studio::Shown if open && !self.engine.unseen(&target) => self.engine.set_hidden_by_user(&target, false),
+            // One on Hangar's own desktop opens again to show, with what lived only there put back.
             Studio::Shown => match Self::bridge_missing().filter(|_| !open) {
                 Some(missing) => Err(missing.to_string()),
-                None => self.engine.open_studio(&target, false).map(|(_, said)| {
+                None => self.engine.open_studio(&target, Look::User).map(|(_, said)| {
                     if let Some(said) = said {
                         self.notice(format!("{place} lane {lane}: {said}"));
                     }
                 }),
             },
-            Studio::Hidden => self.engine.set_hidden(&target, true),
+            Studio::Hidden => self.engine.set_hidden_by_user(&target, true),
         };
         match result {
             Ok(()) => (self.changed)(),
@@ -3567,7 +3570,7 @@ impl Handler for Hub {
                 (place, hidden, keep_cursor, separate)
             }
         };
-        let (lane, previous, hidden, minutes, (mode, project), (two_way, playtest_sync), (instead, built, open_own)) = {
+        let (lane, previous, look, minutes, (mode, project), (two_way, playtest_sync), (instead, built, open_own)) = {
             let mut state = self.lock();
             let workspace = self.in_game(&mut state, session)?;
             let s = Self::session(&state, session)?;
@@ -3629,7 +3632,7 @@ impl Handler for Hub {
             let mode = (found.mode.clone(), found.project.clone());
             let flags = (found.two_way, found.playtest_sync && state.settings.playtest_sync);
             let lane = SessionLane { place: place.clone(), number, folder, target, bridge: None };
-            let hidden = state.settings.new_studios.hidden(hidden);
+            let look = look(state.settings.new_studios, hidden);
             let minutes = idle_minutes(state.settings.idle_close);
             // A lane on another place (or working copy) replaces the owner's old one once it opens;
             // until then the session and its agent show the new one, so its Studio's state reaches them.
@@ -3644,7 +3647,7 @@ impl Handler for Hub {
             (
                 lane,
                 (before, was, workspace, agent, held),
-                hidden,
+                look,
                 minutes,
                 mode,
                 flags,
@@ -3681,7 +3684,7 @@ impl Handler for Hub {
             let _ = self.engine.set_idle_close(&lane.target, minutes);
             self.engine.set_agent_keep_cursor(&lane.target, keep_cursor)?;
             (self.changed)();
-            let (status, said) = self.engine.open_studio(&lane.target, hidden)?;
+            let (status, said) = self.engine.open_studio(&lane.target, look)?;
             Ok((status.studio, said))
         })();
         let (opened, saved) = match opened {
@@ -4972,6 +4975,14 @@ fn studio_server(settings: &Settings) -> Option<hangar_control::StudioServer> {
     Some(hangar_control::StudioServer { name: hangar_core::Choice::label(tools).into(), argv })
 }
 
+/// How an agent's Studio looks when it asked for `hidden`: the user's setting decides for a new one.
+/// One already open goes by what the agent asks, such as to show the user a sign-in, but never hides
+/// where new ones always show.
+fn look(setting: NewStudios, hidden: Option<bool>) -> Look {
+    let asked = hidden.filter(|hidden| !(*hidden && setting == NewStudios::Shown));
+    Look::Agent { hidden: setting.hidden(hidden), asked }
+}
+
 fn idle_minutes(idle: IdleClose) -> Option<u32> {
     match idle {
         IdleClose::Minutes10 => Some(10),
@@ -6242,6 +6253,18 @@ mod tests {
     use super::*;
 
     /// A hub over the demo account, its games' folders in a temp folder; the engine runs nothing.
+    #[test]
+    fn an_open_studio_changes_only_as_an_agent_asks() {
+        let asked = |setting, hidden| match look(setting, hidden) {
+            Look::Agent { asked, .. } => asked,
+            Look::User => unreachable!("an agent asked"),
+        };
+        assert_eq!(asked(NewStudios::Hidden, None), None, "opening a lane again leaves its window alone");
+        assert_eq!(asked(NewStudios::Hidden, Some(false)), Some(false), "the user must see something there");
+        assert_eq!(asked(NewStudios::Shown, Some(true)), None, "the user wants them shown");
+        assert_eq!(look(NewStudios::Hidden, Some(false)), Look::Agent { hidden: true, asked: Some(false) });
+    }
+
     fn hub() -> (tempfile::TempDir, Arc<Hub>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("data"));

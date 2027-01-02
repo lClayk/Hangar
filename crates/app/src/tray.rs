@@ -368,6 +368,7 @@ mod win {
     use tray_icon::TrayIcon;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::Win32::System::Shutdown::ShutdownBlockReasonCreate;
     use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
     use windows::Win32::UI::Shell::{
         DefSubclassProc, NIF_GUID, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW,
@@ -403,7 +404,7 @@ mod win {
 
     /// Watches tray-icon's window for clicks on a notification, which it does not report itself, for
     /// the taskbar switching between light and dark, and for Windows ending the session, which ends
-    /// the process right after (logged as a clean exit).
+    /// the process right after (logged as a clean exit): its Studios are saved as on Quit first.
     unsafe extern "system" fn clicks(
         hwnd: HWND,
         message: u32,
@@ -423,6 +424,11 @@ mod win {
             host::post(Msg::TaskbarTheme);
         }
         if message == WM_ENDSESSION && wparam.0 != 0 {
+            // Windows waits for this to return, longer with a reason to show, and only then asks the
+            // Studios to close (see `platform::init`).
+            // SAFETY: a plain call for this thread's own window.
+            let _ = unsafe { ShutdownBlockReasonCreate(hwnd, w!("Saving the Studios it has open")) };
+            host::end_session();
             crate::log::exit("Windows is ending the session");
         }
         // SAFETY: passes the message on to tray-icon's own procedure.

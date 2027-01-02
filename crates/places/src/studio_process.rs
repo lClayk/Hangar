@@ -60,10 +60,11 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
-        QS_ALLINPUT, SW_HIDE, SW_SHOW, SetForegroundWindow, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+        QS_ALLINPUT, RemovePropW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW, ShowWindow,
+        ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS,
+        WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
@@ -72,8 +73,9 @@ mod platform {
     /// a multiplayer playtest's server and clients, runs there too.
     const DESKTOP: PCWSTR = w!("HangarStudios");
 
-    /// The windows `hide` hid, by process, so `show` brings back the same ones.
-    static HIDDEN: Mutex<Option<HashMap<u32, Vec<isize>>>> = Mutex::new(None);
+    /// Set on each window `hide` hid, so `show` brings back the same ones. Windows keeps it with the
+    /// window, so a Hangar that restarted meanwhile finds them too.
+    const HIDDEN: PCWSTR = w!("HangarHidden");
     /// Processes opened hidden that are still starting, each with when its hiding ends. `show` takes
     /// one out to end its hiding, and windows are only hidden under this lock, so a show is never undone.
     static STARTING: Mutex<Starting> = Mutex::new(Starting { processes: Vec::new(), hooked: false });
@@ -436,14 +438,12 @@ mod platform {
         }
     }
 
-    /// Drop what was kept of a process that exited: the windows `hide` remembered, its main window,
-    /// and the job it rested in.
+    /// Drop what was kept of a process that exited: its main window, and the job it rested in.
     fn forget_process(pid: u32) {
         if let Some(job) = RESTS.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|jobs| jobs.remove(&pid)) {
             // SAFETY: the handle came from `rest_job` and is closed once.
             let _ = unsafe { CloseHandle(HANDLE(job as *mut _)) };
         }
-        HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|hidden| hidden.remove(&pid));
         MAIN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(|main| main.remove(&pid));
     }
 
@@ -648,18 +648,16 @@ mod platform {
     /// busy then, so all its windows are asked at once.
     pub fn hide(pid: u32, remember: bool) {
         let shown: Vec<HWND> = windows_of(pid).into_iter().filter(|window| visible(*window)).collect();
-        for window in &shown {
-            // SAFETY: plain calls; a window closed meanwhile is ignored.
-            let _ = unsafe {
-                match remember {
-                    true => ShowWindow(*window, SW_HIDE),
-                    false => ShowWindowAsync(*window, SW_HIDE),
+        for window in shown {
+            // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
+            unsafe {
+                if remember {
+                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(1 as *mut _)));
+                    let _ = ShowWindow(window, SW_HIDE);
+                } else {
+                    let _ = ShowWindowAsync(window, SW_HIDE);
                 }
-            };
-        }
-        if remember && !shown.is_empty() {
-            let mut hidden = HIDDEN.lock().unwrap_or_else(|p| p.into_inner());
-            hidden.get_or_insert_default().entry(pid).or_default().extend(shown.iter().map(|w| w.0 as isize));
+            }
         }
     }
 
@@ -698,18 +696,34 @@ mod platform {
         wake(pid);
         let mut front = None;
         for member in members(pid).into_iter().chain([pid]) {
-            starting().processes.retain(|(starting, _)| *starting != member);
-            let remembered = HIDDEN.lock().unwrap_or_else(|p| p.into_inner()).as_mut().and_then(|h| h.remove(&member));
-            let remembered = remembered.unwrap_or_default().into_iter().map(|window| HWND(window as *mut _));
+            let was_starting = {
+                let mut starting = starting();
+                let before = starting.processes.len();
+                starting.processes.retain(|(starting, _)| *starting != member);
+                starting.processes.len() != before
+            };
+            // SAFETY: a plain call; a closed window has no mark.
+            let marked = |window: &HWND| unsafe { RemovePropW(*window, HIDDEN) }.is_ok_and(|mark| !mark.is_invalid());
+            let remembered: Vec<HWND> = windows_of(member).into_iter().filter(marked).collect();
             let main = main_window(member);
             let started = if main.is_none() { startup_windows(member) } else { Vec::new() };
             // Hidden while Studio started, which is not remembered, or opened by a hidden window.
             let dialogs = waiting_dialogs(member);
             front = dialogs.last().copied().or(main).or(started.last().copied());
-            for window in remembered.chain(main).chain(started).chain(dialogs) {
+            for window in remembered.into_iter().chain(main).chain(started).chain(dialogs) {
                 // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
-                if unsafe { IsWindow(Some(window)) }.as_bool() && owner(window) == member {
-                    let _ = unsafe { ShowWindow(window, SW_SHOW) };
+                unsafe {
+                    if !IsWindow(Some(window)).as_bool() || owner(window) != member {
+                        continue;
+                    }
+                    // One minimized before it was hidden would come back as a taskbar button only.
+                    let how = if IsIconic(window).as_bool() { SW_RESTORE } else { SW_SHOW };
+                    // Hides a starting Studio was too busy for still wait in its queue, and would undo a
+                    // show that did not queue behind them.
+                    let _ = match was_starting {
+                        true => ShowWindowAsync(window, how),
+                        false => ShowWindow(window, how),
+                    };
                 }
             }
         }
@@ -727,10 +741,13 @@ mod platform {
         unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 
-    /// Runs `check` while this process has a window called `title` on `DESKTOP`, as a Studio opened
-    /// `Unseen` has. Its thread handles messages meanwhile, as reading a title in one's own process asks.
+    /// Runs `check` while this process has a window called `title`, on `DESKTOP` with `unseen`, as a
+    /// Studio opened `Unseen` has. Its thread handles messages meanwhile, as reading a title in one's
+    /// own process asks. One at a time, as a Studio has one main window.
     #[cfg(test)]
-    pub(super) fn with_unseen_window(title: &str, check: impl FnOnce() + Send) {
+    pub(super) fn with_window(title: &str, unseen: bool, check: impl FnOnce(HWND)) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
         use windows::Win32::System::StationsAndDesktops::SetThreadDesktop;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -743,11 +760,13 @@ mod platform {
                 // SAFETY: a new thread, so it has no windows to keep it from changing desktops; the
                 // window is destroyed by the thread that made it.
                 unsafe {
-                    SetThreadDesktop(desktop(true).unwrap()).unwrap();
+                    if unseen {
+                        SetThreadDesktop(desktop(true).unwrap()).unwrap();
+                    }
                     let (extended, class) = (WINDOW_EX_STYLE(0), w!("Static"));
                     let window =
                         CreateWindowExW(extended, class, &title, style, 0, 0, 200, 100, None, None, None, None);
-                    made.send(()).unwrap();
+                    made.send(window.as_ref().unwrap().0 as isize).unwrap();
                     let mut message = MSG::default();
                     while is_checked.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
                         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -758,8 +777,7 @@ mod platform {
                     DestroyWindow(window.unwrap()).unwrap();
                 }
             });
-            is_made.recv().unwrap();
-            check();
+            check(HWND(is_made.recv().unwrap() as *mut _));
             drop(checked);
         });
     }
@@ -1264,7 +1282,7 @@ mod tests {
     #[test]
     fn a_studio_opened_unseen_is_found_but_never_shown() {
         let pid = std::process::id();
-        platform::with_unseen_window("Lobby - Roblox Studio", || {
+        platform::with_window("Lobby - Roblox Studio", true, |_| {
             assert_eq!(hidden(pid), Some(true), "its window shows, but where nobody sees it");
             assert!(unseen(pid));
             assert_eq!(window_place(pid).as_deref(), Some("Lobby"));
@@ -1272,6 +1290,30 @@ mod tests {
             assert_eq!(hidden(pid), Some(true), "nothing can show it");
         });
         assert!(!unseen(pid));
+    }
+
+    #[test]
+    fn a_hidden_studio_comes_back_whole() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_MINIMIZE, ShowWindow};
+        let pid = std::process::id();
+        platform::with_window("Lobby - Roblox Studio", false, |window| {
+            // SAFETY: plain calls on a window that lives until this returns, here and below.
+            let visible = || unsafe { IsWindowVisible(window) }.as_bool();
+            let minimized = || unsafe { IsIconic(window) }.as_bool();
+            platform::hide(pid, true);
+            assert!(!visible());
+            platform::show(pid);
+            assert!(visible());
+            let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+            platform::hide(pid, true);
+            platform::show(pid);
+            assert!(visible() && !minimized(), "not as a taskbar button only");
+            // Starting, its hides wait in its queue: the show comes after them.
+            platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+            platform::show(pid);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(visible(), "a show is never undone");
+        });
     }
 
     #[test]

@@ -726,9 +726,9 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
             let label = if studio == Studio::Hidden { "Show" } else { "Hide" };
             match view.studio_pending(workspace.id, &place, number) {
                 true => button_sm(eid("lane-toggle", key), label, Tone::Off),
-                false => button_sm(eid("lane-toggle", key), label, Tone::Secondary).on_click(
-                    cx.listener(move |this, _, _, cx| this.set_studio(place.clone(), number, studio.toggled(), cx)),
-                ),
+                false => button_sm(eid("lane-toggle", key), label, Tone::Secondary).on_click(cx.listener(
+                    move |this, _, window, cx| this.set_studio(place.clone(), number, studio.toggled(), window, cx),
+                )),
             }
         })
         .child(
@@ -1038,7 +1038,7 @@ impl Hangar {
         let Some(place) = self.workspace().places.get(index) else { return };
         let place = place.name.clone();
         let toast = format!("Opening {place} in Studio");
-        self.set_studio(place, 0, Studio::Shown, cx);
+        self.studio_to(self.workspace_id(), place, 0, Studio::Shown, cx);
         self.toast(toast, cx);
     }
 

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use hangar_server::Unsaved;
+use hangar_server::{Unsaved, UnsavedModel};
 use hangar_sync::ImportRoot;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{UstrMap, WeakDom};
@@ -63,7 +63,7 @@ fn ignore(folder: &Path) {
 /// sentence, how to clear Terrain again when it was cleared, and where its Terrain was saved before
 /// when the newest save holds it as it is now; None when there was nothing to say.
 pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<String>, String> {
-    let models = &unsaved.models;
+    let models: Vec<&UnsavedModel> = unsaved.models.iter().filter(|model| !studios_own(model)).collect();
     let saves = folder.join(".hangar").join("unsaved");
     // A close that stayed open, tried again, would otherwise save the same Terrain each time.
     let before = saved_before(&saves, &unsaved.terrain)
@@ -105,6 +105,55 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
         (true, None, true) => format!("{said} {CLEARED}"),
         (true, None, false) => said,
     }))
+}
+
+/// What Studio makes in every place by itself, one of each. It can do so just after Hangar noted what
+/// the place opened with, which then counts them as made there.
+const STUDIOS_OWN: [&str; 8] = [
+    "Camera",
+    "Terrain",
+    "StarterPlayerScripts",
+    "StarterCharacterScripts",
+    "ChatWindowConfiguration",
+    "ChatInputBarConfiguration",
+    "BubbleChatConfiguration",
+    "ChannelTabsConfiguration",
+];
+
+fn is_studios_own(dom: &WeakDom, instance: Ref) -> bool {
+    // A Camera of another name is someone's.
+    dom.get_by_ref(instance).is_some_and(|i| STUDIOS_OWN.contains(&i.class.as_str()) && i.name == i.class.as_str())
+}
+
+/// Whether `model` holds only what Studio makes in every place by itself, so nobody's work.
+pub fn studios_own(model: &UnsavedModel) -> bool {
+    let Ok(dom) = hangar_sync::read_binary(&model.model) else { return false };
+    let bare = |root: &Ref| {
+        is_studios_own(&dom, *root) && dom.get_by_ref(*root).is_some_and(|instance| instance.children().is_empty())
+    };
+    !dom.root().children().is_empty() && dom.root().children().iter().all(bare)
+}
+
+/// `model` as what to load into which parent, where a Studio that opened anew has its own of what
+/// Studio makes by itself: what someone put in one of those goes into the new one.
+pub fn parts(model: &UnsavedModel) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let dom = hangar_sync::read_binary(&model.model).map_err(|e| format!("A model for {}: {e}", model.parent))?;
+    let roots = dom.root().children();
+    if !roots.iter().any(|root| is_studios_own(&dom, *root)) {
+        return Ok(vec![(model.parent.clone(), model.model.clone())]);
+    }
+    let (mut parts, mut left) = (Vec::new(), vec![(model.parent.clone(), roots.to_vec())]);
+    while let Some((parent, children)) = left.pop() {
+        let (own, work): (Vec<Ref>, Vec<Ref>) = children.into_iter().partition(|child| is_studios_own(&dom, *child));
+        if !work.is_empty() {
+            let mut data = Vec::new();
+            rbx_binary::to_writer(&mut data, &dom, &work).map_err(|e| format!("A model for {parent}: {e}"))?;
+            parts.push((parent.clone(), data));
+        }
+        let inside = own.into_iter().filter_map(|own| dom.get_by_ref(own));
+        left.extend(inside.map(|own| (format!("{parent}/{}", own.name), own.children().to_vec())));
+    }
+    Ok(parts)
 }
 
 /// The newest save in `saves` (`.hangar/unsaved`) that holds a Terrain, when that Terrain is `tiles`
@@ -249,6 +298,59 @@ mod tests {
         let said = save(dir.path(), &tiled, again).unwrap().unwrap();
         assert!(said.contains(&folder.display().to_string()) && said.contains("not saved again"), "{said}");
         assert!(!dir.path().join(".hangar").join("unsaved").join(hangar_sync::stamp(again)).exists());
+    }
+
+    /// `classes` under `parent`, as [name, class, the name of a Folder inside].
+    fn model(parent: &str, instances: &[(&str, &str, Option<&str>)]) -> UnsavedModel {
+        use rbx_dom_weak::InstanceBuilder;
+        let built = instances.iter().map(|(name, class, inside)| {
+            let inside = inside.map(|name| InstanceBuilder::new("Folder").with_name(name));
+            InstanceBuilder::new(*class).with_name(*name).with_children(inside)
+        });
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children(built));
+        let json = serde_json::json!({ "parent": parent, "count": instances.len() });
+        let mut model: UnsavedModel = serde_json::from_value(json).unwrap();
+        rbx_binary::to_writer(&mut model.model, &dom, dom.root().children()).unwrap();
+        model
+    }
+
+    #[test]
+    fn what_studio_makes_by_itself_is_nobodys_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = || {
+            let workspace = model("Workspace", &[("Camera", "Camera", None), ("Terrain", "Terrain", None)]);
+            vec![workspace, model("StarterPlayer", &[("StarterPlayerScripts", "StarterPlayerScripts", None)])]
+        };
+        let save =
+            |models| save(dir.path(), &Unsaved { models, ..Unsaved::default() }, SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(save(bare()), None);
+        assert!(!dir.path().join(".hangar").exists());
+        let mut models = bare();
+        models.push(model("Lighting", &[("Mine", "Folder", None)]));
+        assert!(save(models).unwrap().starts_with("Saved 1 instance(s)"));
+        assert!(!studios_own(&model("Workspace", &[("Cutscene", "Camera", None)])), "a camera someone named");
+        assert!(!studios_own(&model(
+            "StarterPlayer",
+            &[("StarterPlayerScripts", "StarterPlayerScripts", Some("Hud"))]
+        )));
+    }
+
+    #[test]
+    fn work_goes_back_beside_what_the_new_studio_made_by_itself() {
+        let names = |data: &[u8]| {
+            let dom = hangar_sync::read_binary(data).unwrap();
+            dom.root().children().iter().map(|r| dom.get_by_ref(*r).unwrap().name.clone()).collect::<Vec<_>>()
+        };
+        let mixed = model("Workspace", &[("Camera", "Camera", None), ("Map", "Folder", Some("Door"))]);
+        let back = parts(&mixed).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0.as_str(), names(&back[0].1)), ("Workspace", vec!["Map".to_string()]));
+        let inside = model("StarterPlayer", &[("StarterPlayerScripts", "StarterPlayerScripts", Some("Hud"))]);
+        let back = parts(&inside).unwrap();
+        assert_eq!(back[0].0, "StarterPlayer/StarterPlayerScripts");
+        assert_eq!(names(&back[0].1), ["Hud"]);
+        let only = model("Workspace", &[("Map", "Folder", None)]);
+        assert_eq!(parts(&only).unwrap(), [("Workspace".to_string(), only.model.clone())], "as Studio sent it");
     }
 
     #[test]

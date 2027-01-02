@@ -92,6 +92,16 @@ enum Exit {
     Restart(&'static str),
 }
 
+/// Windows ends the session, and this process once it returns: what lives only in the Studios
+/// Hangar opened is saved as on Quit, before Windows ends them too. On the main thread.
+#[cfg(windows)]
+pub fn end_session() {
+    let hub = HOST.with(|host| host.try_borrow().ok()?.as_ref().map(|host| Arc::clone(&host.hub)));
+    if let Some(hub) = hub {
+        hub.shutdown(true);
+    }
+}
+
 /// On the main thread, after `post`: handle the queued messages, and quit when one says so.
 fn on_wake() {
     let Some(exit) = HOST.with(|host| host.borrow_mut().as_mut().and_then(Host::drain)) else { return };

@@ -250,6 +250,8 @@ pub enum Confirm {
     RemovePicture(usize),
     /// Close a hidden lane Studio, or with None every hidden one.
     CloseStudio(Option<crate::hidden::LaneRef>),
+    /// Show a lane Studio, or with None every hidden one, though that ends a playtest there.
+    ShowStudio(Option<crate::hidden::LaneRef>),
     /// Restart into the update while agents use Hangar (`Updates::working`).
     Update,
 }
@@ -1257,6 +1259,8 @@ impl Hangar {
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
             Confirm::CloseStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Closed, cx),
             Confirm::CloseStudio(None) => self.set_all_hidden(hangar_core::Studio::Closed, cx),
+            Confirm::ShowStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Shown, cx),
+            Confirm::ShowStudio(None) => self.set_all_hidden(hangar_core::Studio::Shown, cx),
             Confirm::Update => self.install_update(true, cx),
             _ => {}
         }
@@ -1971,6 +1975,18 @@ impl Hangar {
                 "Every hidden lane Studio closes, each first saving what no file holds there to .hangar/unsaved."
                     .into(),
                 "Close all",
+            ),
+            Confirm::ShowStudio(lane) => (
+                "Show Studio",
+                match lane {
+                    Some(_) => "A playtest runs in it. It runs on a desktop of its own, so showing it opens it again, \
+                                which ends the playtest."
+                        .into(),
+                    None => "A playtest runs in one or more of them. Those on a desktop of their own open again to \
+                             show, which ends it."
+                        .into(),
+                },
+                "Show",
             ),
             Confirm::Update => {
                 let mut names = self.updates.working.clone();

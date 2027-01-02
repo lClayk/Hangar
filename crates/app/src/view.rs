@@ -20,6 +20,7 @@ use crate::ipc::{Link, Open, ToHost, ToWindow};
 use crate::menu::{MenuKind, OpenMenu};
 use crate::motion::{Before, Motion, SyncKey, diff};
 use crate::overview::{self, Filter, by_attention_in};
+use crate::platform::allow_foreground;
 use crate::sources::SourceCheck;
 use crate::theme;
 use crate::theme::rgb;
@@ -1218,8 +1219,11 @@ impl Hangar {
     }
 
     /// Shows, hides or closes the Studio of lane `lane` of `place` in this game (see `studio_to`).
-    pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, cx: &mut Context<Self>) {
-        self.studio_to(self.workspace_id(), place, lane, studio, cx);
+    pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, window: &mut Window, cx: &mut Context<Self>) {
+        match self.place_ref(self.workspace_id(), &place, lane) {
+            Some(lane) => self.set_lane_studio_or_ask(lane, studio, window, cx),
+            None => self.studio_to(self.workspace_id(), place, lane, studio, cx),
+        }
     }
 
     /// Shows, hides or closes a Studio of game `workspace`; the host's engine does it, and the
@@ -1234,6 +1238,13 @@ impl Hangar {
         cx: &mut Context<Self>,
     ) {
         let key = (workspace, place.clone(), lane);
+        if studio == Studio::Shown {
+            // The host brings it to the front.
+            allow_foreground();
+            if self.studio_at(workspace, &place, lane).is_some_and(|s| s.reopens) {
+                self.toast(format!("Opening {place} lane {lane} again to show it"), cx);
+            }
+        }
         self.run(Command::Studio { workspace, place, lane, studio });
         cx.notify();
         if lane == 0 {

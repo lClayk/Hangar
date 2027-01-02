@@ -83,7 +83,7 @@ impl Hangar {
         self.place_ref(studio.workspace, &studio.place, studio.lane)
     }
 
-    fn place_ref(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Option<LaneRef> {
+    pub fn place_ref(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Option<LaneRef> {
         let game = self.account.workspaces.iter().find(|w| w.id == workspace)?;
         let place = game.places.iter().position(|p| p.name == place)?;
         Some(LaneRef { workspace, place, lane })
@@ -101,6 +101,26 @@ impl Hangar {
         self.studio_to(lane.workspace, place, lane.lane, studio, cx);
     }
 
+    /// The open lane Studio numbered `lane` of a game's place.
+    pub fn studio_at(&self, workspace: WorkspaceId, place: &str, lane: u8) -> Option<&LaneStudio> {
+        self.studios.iter().find(|s| s.workspace == workspace && s.place == place && s.lane == lane)
+    }
+
+    /// `set_lane_studio`, asking first when showing it would end a playtest there.
+    pub fn set_lane_studio_or_ask(
+        &mut self,
+        lane: LaneRef,
+        studio: Studio,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ends = self.studios.iter().any(|s| ends_playtest(s) && self.lane_ref(s) == Some(lane));
+        match ends && studio == Studio::Shown {
+            true => self.confirm(Confirm::ShowStudio(Some(lane)), window, cx),
+            false => self.set_lane_studio(lane, studio, cx),
+        }
+    }
+
     /// Shows or closes every hidden lane Studio.
     pub fn set_all_hidden(&mut self, studio: Studio, cx: &mut Context<Self>) {
         let lanes: Vec<LaneRef> = self.hidden_studios().into_iter().filter_map(|s| self.lane_ref(s)).collect();
@@ -108,6 +128,11 @@ impl Hangar {
             self.set_lane_studio(lane, studio, cx);
         }
     }
+}
+
+/// Whether showing this Studio ends a playtest there (see `LaneStudio::reopens`).
+fn ends_playtest(studio: &LaneStudio) -> bool {
+    studio.reopens && studio.playtest.is_some()
 }
 
 /// The title bar's Studios button: how many Studios are open, and how many of them are hidden,
@@ -193,8 +218,9 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                 .children(memory.map(|bytes| mono(memory_text(bytes)).text_color(rgb(c().muted))))
                 .child(match view.studio_pending(studio.workspace, &studio.place, studio.lane) {
                     true => button_sm(eid("hidden-show", index), toggle, Tone::Off),
-                    false => button_sm(eid("hidden-show", index), toggle, Tone::Secondary)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx))),
+                    false => button_sm(eid("hidden-show", index), toggle, Tone::Secondary).on_click(
+                        cx.listener(move |this, _, window, cx| this.set_lane_studio_or_ask(lane, to, window, cx)),
+                    ),
                 })
                 .child(button_sm(eid("hidden-close", index), "Close", Tone::Secondary).on_click(
                     cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
@@ -265,10 +291,15 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
             .py(px(12.))
             .border_t_1()
             .border_color(rgb(c().divider))
-            .child(
-                button_sm("hidden-show-all", "Show hidden", Tone::Secondary)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_all_hidden(Studio::Shown, cx))),
-            )
+            .child(button_sm("hidden-show-all", "Show hidden", Tone::Secondary).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let ends = this.hidden_studios().into_iter().any(ends_playtest);
+                    match ends {
+                        true => this.confirm(Confirm::ShowStudio(None), window, cx),
+                        false => this.set_all_hidden(Studio::Shown, cx),
+                    }
+                },
+            )))
             .child(
                 button_sm("hidden-close-all", "Close hidden", Tone::Secondary)
                     .on_click(cx.listener(|this, _, window, cx| this.confirm(Confirm::CloseStudio(None), window, cx))),

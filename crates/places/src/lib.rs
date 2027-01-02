@@ -57,7 +57,7 @@
 //! engine.storyboard(folder, &Render { video: Some(VideoAsk::Saved(file)), .. })?; // a saved video's span
 //!
 //! // Studio (blocking)
-//! engine.open_studio(&id, hidden)?;                    // syncs first; waits for the bridge, never for sync;
+//! engine.open_studio(&id, Look::User)?;                // syncs first; waits for the bridge, never for sync;
 //!                                                      // one on its own desktop opens again to show
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
 //! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)
@@ -114,6 +114,7 @@ pub mod lanes;
 mod output;
 mod procs;
 mod pull;
+mod putback;
 mod studio_mcp;
 /// Roblox's Studio MCP program, for agents whose Studio tools it gives (Settings > Agents).
 pub use studio_mcp::exe as studio_mcp_exe;
@@ -128,7 +129,9 @@ mod video_read;
 #[cfg(windows)]
 mod video_sound;
 
-pub use engine::{Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Status, StudioPlace, StudioState, Unwritten};
+pub use engine::{
+    Barrier, BridgeUpdate, Engine, FilePreview, LANE_GRACE, Look, Status, StudioPlace, StudioState, Unwritten,
+};
 pub use hangar_core::data_dir;
 pub use hangar_server::{
     BRIDGE_PORT, Context, Divergence, Event, Keep, OutputPage, Playtest, StudioWrite, TargetId, place_file,

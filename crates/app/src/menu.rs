@@ -497,7 +497,7 @@ impl Hangar {
             MenuAction::ToggleStudio(agent) => {
                 if let Some(a) = self.workspace().agents.get(agent) {
                     let (place, lane, studio) = (a.place.clone(), a.lane, a.studio.toggled());
-                    self.set_studio(place, lane, studio, cx);
+                    self.set_studio(place, lane, studio, window, cx);
                 }
             }
             MenuAction::OpenFolder(agent) => {
