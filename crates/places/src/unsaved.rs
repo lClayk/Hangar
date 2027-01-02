@@ -283,8 +283,9 @@ pub struct Outward {
     dom: WeakDom,
     /// The path all of it is under.
     pub parent: String,
-    /// Each property that lacks one somewhere, with the class that has it when only one here does.
-    pub properties: BTreeMap<String, Option<String>>,
+    /// Each property that lacks one somewhere, with the class that has it when only one here does. Those
+    /// lacking the fewest come first: a large GUI lacks some in every instance, hardly ever set.
+    pub properties: Vec<(String, Option<String>)>,
     /// The path and property of each.
     lacks: HashSet<(String, String)>,
     /// The instances above each, and its own, by property.
@@ -303,7 +304,7 @@ impl Outward {
             let inside = dom.descendants_of(*root).map(Instance::referent).filter(|of| !own || of != root);
             parts.extend(inside.map(|of| (of, if own { index + 1 } else { 0 })));
         }
-        let (mut properties, mut lacks, mut leads) = (BTreeMap::new(), HashSet::new(), HashSet::new());
+        let (mut counted, mut lacks, mut leads) = (BTreeMap::new(), HashSet::new(), HashSet::new());
         let mut left: Vec<(Ref, String)> = dom.root().children().iter().map(|of| (*of, model.parent.clone())).collect();
         while let Some((of, above)) = left.pop() {
             let instance = dom.get_by_ref(of)?;
@@ -321,7 +322,8 @@ impl Outward {
                     continue;
                 }
                 let (name, class) = (name.to_string(), instance.class.to_string());
-                let known = properties.entry(name.clone()).or_insert_with(|| Some(class.clone()));
+                let (known, count) = counted.entry(name.clone()).or_insert_with(|| (Some(class.clone()), 0));
+                *count += 1;
                 if known.as_ref() != Some(&class) {
                     *known = None;
                 }
@@ -332,6 +334,9 @@ impl Outward {
                 lacks.insert((path.clone(), name));
             }
         }
+        let mut counted: Vec<(String, (Option<String>, usize))> = counted.into_iter().collect();
+        counted.sort_by_key(|(_, (_, count))| *count);
+        let properties = counted.into_iter().map(|(name, (class, _))| (name, class)).collect();
         Some(Outward { dom, parent: model.parent.clone(), properties, lacks, leads })
     }
 
@@ -636,7 +641,7 @@ mod tests {
         model.model.clear();
         rbx_binary::to_writer(&mut model.model, &dom, dom.root().children()).unwrap();
         let outward = Outward::of(&model).unwrap();
-        assert_eq!(outward.properties.get("Value"), Some(&Some("ObjectValue".to_string())));
+        assert_eq!(outward.properties, [("Value".to_string(), Some("ObjectValue".to_string()))]);
         assert!(outward.lacks(r"Workspace/HP\/MP/Look", "Value"), "written as none");
         assert!(outward.lacks("Workspace/Camera/Inside", "Value"), "to what loads apart");
         assert!(!outward.lacks(r"Workspace/HP\/MP/Held", "Value"), "the model holds that");
