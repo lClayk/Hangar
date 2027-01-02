@@ -384,6 +384,8 @@ pub struct Unsaved {
     pub terrain: Vec<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
+    /// What its models refer to outside themselves, when that was asked for (see `Server::look`).
+    pub references: Vec<Reference>,
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
@@ -396,6 +398,15 @@ pub struct Unsaved {
     /// How many edits the Studio had made when this capture began, to ask again with just before it
     /// ends (see `Server::studio_only`); None from an older build of bridge 21, which cannot say.
     pub stamp: Option<u64>,
+}
+
+/// A reference no model holds, as it leads out of its own: the property `property` of the instance at
+/// `from` is the one at `to`, each a path as the Studio tools write it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Reference {
+    pub from: String,
+    pub property: String,
+    pub to: String,
 }
 
 /// What an older build of bridge 21 cannot check as its lane closes (see `Unsaved::unchecked`): it
@@ -446,6 +457,10 @@ pub struct UnsavedModel {
     /// The parent's path, as the Studio tools name it.
     pub parent: String,
     pub count: u64,
+    /// How many Cameras are right under the parent, for Workspace's: with one, a Camera here is the one
+    /// Studio makes by itself.
+    #[serde(default, skip_deserializing)]
+    pub cameras: usize,
     /// `model` as Studio sent it.
     #[serde(default)]
     data: String,
@@ -2913,8 +2928,43 @@ impl Server {
     /// The containers of the place open in the Studio of `bridge`, with every child Studio can
     /// serialize and each service's own properties, all but Terrain.
     pub fn export(&self, bridge: u64) -> Result<Vec<ImportRoot>, String> {
+        self.export_all(bridge).map(|(roots, _)| roots)
+    }
+
+    /// `export`, with the full names of the children Studio could not serialize, which are missing.
+    pub fn export_all(&self, bridge: u64) -> Result<(Vec<ImportRoot>, Vec<String>), String> {
         self.require(bridge, PLAYTEST_BRIDGE, "Import place")?;
-        export_roots(&self.run_for_upload(bridge, "export", json!({}))?)
+        let (reply, mut uploads) = self.link.run_uploading(bridge, "export", json!({}), EXPORT_TIMEOUT)?;
+        let export = uploads.pop().ok_or("Studio did not send its result")?;
+        let skipped = reply.get("skipped").and_then(Value::as_array);
+        let skipped = skipped.into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        Ok((export_roots(&export)?, skipped))
+    }
+
+    /// What `export` leaves out of Workspace in the Studio of `bridge`, as a model of one Folder: all of
+    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, and the Cameras;
+    /// None without any. Fails when that is over 22 MB.
+    pub fn terrain_and_cameras(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
+        use base64::Engine as _;
+        let luau = |code: &str| self.link.run(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
+        let copied = luau(COPY_REST)?;
+        if copied.get("returnValue") != Some(&Value::Bool(true)) {
+            return Ok(None);
+        }
+        let args = json!({ "tool": "save", "paths": [format!("CoreGui/{COPIED_REST}")] });
+        let saved = self.run_for_upload(bridge, "tool", args);
+        let _ = luau(&format!("game.CoreGui.{COPIED_REST}:Destroy()"));
+        let saved = saved.map_err(|error| self.unknown_to_old(bridge, error))?;
+        let data = saved.get("data").and_then(Value::as_str).ok_or("Studio did not send its Terrain")?;
+        let model = base64::engine::general_purpose::STANDARD.decode(data);
+        model.map(Some).map_err(|e| format!("Studio sent a damaged Terrain: {e}"))
+    }
+
+    /// Run `tool`, a Studio tool that only reads, in the Studio of `bridge` as it is, waiting for no sync.
+    pub fn look(&self, bridge: u64, tool: &str, mut args: Value) -> Result<Value, String> {
+        args["tool"] = json!(tool);
+        let reply = self.link.run(bridge, "tool", args, COMMAND_TIMEOUT);
+        reply.map_err(|error| self.unknown_to_old(bridge, error))
     }
 
     /// Ask the Rojo in the target's Studio for something (see `actions` in HangarRojo.luau).
@@ -3013,6 +3063,14 @@ impl Server {
             }
             StudioOnly::Unknown | StudioOnly::Unchanged => true,
         })
+    }
+
+    /// How many Cameras are right under Workspace in the Studio of `bridge`; more than one when it
+    /// cannot say. Only reads, so it is no edit.
+    fn cameras(&self, bridge: u64) -> usize {
+        let args = json!({ "tool": "search", "class": "Camera", "under": "Workspace", "limit": 50 });
+        let found = self.link.run(bridge, "tool", args, COMMAND_TIMEOUT).ok();
+        cameras_of(found.as_ref()).unwrap_or(usize::MAX)
     }
 
     /// `studio_only`, and whether the reply counted any model or Terrain. With `check`, a bridge of
@@ -3116,8 +3174,16 @@ impl Server {
         }
         // A build before tiles said `terrain` as true or false.
         let any = |key: &str| counted(key).is_some_and(|n| n > 0) || reply.get(key) == Some(&Value::Bool(true));
+        let camera = |model: &UnsavedModel| {
+            let Ok(dom) = hangar_sync::read_binary(&model.model) else { return false };
+            let mut roots = dom.root().children().iter().filter_map(|root| dom.get_by_ref(*root));
+            roots.any(|root| root.class.as_str() == "Camera")
+        };
+        if let Some(workspace) = models.iter_mut().find(|model| model.parent == "Workspace" && camera(model)) {
+            workspace.cameras = self.cameras(bridge);
+        }
         let stamp = reply.get("stamp").and_then(Value::as_u64);
-        let known = Unsaved { models, terrain, cleared, published, edited, unchecked, stamp };
+        let known = Unsaved { models, terrain, cleared, references: Vec::new(), published, edited, unchecked, stamp };
         Ok((StudioOnly::Known(known), any("groups") || any("terrain")))
     }
 
@@ -4100,6 +4166,51 @@ fn file_error(folder: &Path, path: &Path, message: &str) -> String {
 fn relative_to(folder: &Path, path: &Path) -> String {
     path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
+
+/// The direct children of Workspace among what search found; None when it did not list all it found.
+fn cameras_of(found: Option<&Value>) -> Option<usize> {
+    let found = found?;
+    let listed = found.get("results").and_then(Value::as_array)?;
+    if found.get("total").and_then(Value::as_u64)? > listed.len() as u64 {
+        return None;
+    }
+    // A "/" in a name is escaped.
+    let direct = |path: &str| path.replace(r"\\", "").replace(r"\/", "").matches('/').count() == 1;
+    let paths = listed.iter().filter_map(|each| each.get("path").and_then(Value::as_str));
+    Some(paths.filter(|path| direct(path)).count())
+}
+
+/// Where `Server::terrain_and_cameras` keeps its copy meanwhile: in no service a place saves or Hangar
+/// syncs.
+const COPIED_REST: &str = "HangarCopied";
+const COPY_REST: &str = r#"
+local gui = game:GetService("CoreGui")
+local old = gui:FindFirstChild("HangarCopied")
+if old then
+	old:Destroy()
+end
+local folder = Instance.new("Folder")
+folder.Name = "HangarCopied"
+local land = workspace.Terrain
+if land:CountCells() > 0 then
+	local extents = land.MaxExtents
+	local region = land:CopyRegion(extents)
+	region.Name = "SavedTerrain"
+	region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
+	region.Parent = folder
+end
+for _, camera in workspace:GetChildren() do
+	if camera:IsA("Camera") then
+		local copy = assert(camera:Clone(), `{camera:GetFullName()} cannot be copied`)
+		copy.Parent = folder
+	end
+end
+if #folder:GetChildren() == 0 then
+	return false
+end
+folder.Parent = gui
+return true
+"#;
 
 /// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
 /// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).

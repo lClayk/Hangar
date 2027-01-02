@@ -92,6 +92,19 @@ enum Exit {
     Restart(&'static str),
 }
 
+/// Windows ends the session, and this process once it returns: what lives only in the Studios
+/// Hangar opened is saved as on Quit, before Windows ends them too. On the main thread.
+#[cfg(windows)]
+pub fn end_session() {
+    if let Some(hub) = HUB.get() {
+        hub.shutdown(true);
+    }
+}
+
+/// The hub for `end_session`, which can come while the host handles something else.
+#[cfg(windows)]
+static HUB: OnceLock<Arc<Hub>> = OnceLock::new();
+
 /// On the main thread, after `post`: handle the queued messages, and quit when one says so.
 fn on_wake() {
     let Some(exit) = HOST.with(|host| host.borrow_mut().as_mut().and_then(Host::drain)) else { return };
@@ -171,11 +184,16 @@ impl Host {
                     let hidden = self.hub.hidden_lanes().into_iter().enumerate();
                     let picked = hidden.filter(|(at, _)| index.is_none_or(|index| index == *at));
                     for (_, (workspace, place, lane, _)) in picked {
+                        // The tray cannot ask; the window then says where to agree.
+                        if self.hub.show_ends_playtest(workspace, &place, lane) {
+                            self.show(None);
+                        }
                         self.hub.command(hangar_core::Command::Studio {
                             workspace,
                             place,
                             lane,
                             studio: hangar_core::Studio::Shown,
+                            confirmed: false,
                         });
                     }
                 }
@@ -641,6 +659,8 @@ pub fn run() {
         notified: None,
         noticed: None,
     };
+    #[cfg(windows)]
+    let _ = HUB.set(Arc::clone(&host.hub));
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
     if !background {
         post(Msg::Show(None));

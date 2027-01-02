@@ -1065,7 +1065,8 @@ on a timer; a notice and that row say once it went in.
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a lane a custom command syncs, whose files Hangar cannot read, says it
-  cannot tell and closes saving nothing, after a restart too. A hidden
+  cannot tell and closes with a copy of the whole place (`place/`, below), after a restart too, and
+  stays open while its bridge does not answer. A hidden
   Studio kept open that no session holds is shown.
 - **Studios on Hangar's own desktop.** With Open hidden Studios on their own desktop on (Settings >
   Labs, Windows), one opened hidden runs on a desktop called `HangarStudios`, which nothing can
@@ -1073,10 +1074,24 @@ on a timer; a notice and that row say once it went in.
   window, idle close, a session ending, a restart's leftovers, quitting) saves the edits above that
   would keep it open as a copy of the whole place, `place/` beside the models: the containers an
   Import place exports, each one's children as `<container>.rbxm`, and the services' own properties
-  in `properties.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
-  names the edit and leaves the Studio open, as it can write it to the files. Showing one closes it
-  so and opens it again. One whose bridge does not answer stays open, and the error names its
-  process.
+  in `properties.json`, with all Studio shows of each, its attributes and tags too, in
+  `services.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
+  names the edit and leaves the Studio open, as it can write it to the files. Showing one
+  (`Engine::reopen`) closes it so, opens it again shown, and puts back what was saved (`putback.rs`):
+  each model is loaded into a folder in CoreGui and moved to its parent by Luau, as the `load` tool
+  refuses a parent the files own while two-way sync is off; Terrain is cleared only once all its tiles
+  loaded there, in a Studio that stays hidden until then (one that does not connect within HELD shows, and keeps the
+  Terrain it opened with); then the camera. A model holds no
+  reference out of itself, so before it closes Studio's `search` tells where those of the saved models
+  lead (`Engine::references`, kept in `references.json`), and they are set again at the end. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
+  the Camera, Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is
+  taken and so arrive as a model. Compared with copies from an untouched place, one that is unchanged
+  is not saved, a Camera that only moved is saved but goes back as where the camera is, what someone put inside goes into the new Studio's, and a changed property is saved
+  and named, as it cannot go back by itself. Agents' calls wait for that up to ATTEND, less than their
+  own side waits (`Engine::attend`). While a playtest runs it takes the user's word
+  (`Command::Studio`'s `confirmed`). One Hangar could not save stays open (`Target::kept`,
+  `LaneStudio::stuck`), and ends only once the user agrees to lose that (`Engine::close_for_user`).
+  A lane a custom command syncs is hidden the plain way instead.
 - **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
   (each edit to a synced instance, two-way sync on or off, each new instance in a synced service,
   each undo step but Hangar's sync steps, each undo and redo; never batching or sending an edit

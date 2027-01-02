@@ -604,7 +604,9 @@ fn panel(view: &Hangar, index: usize, cx: &mut Context<Hangar>) -> Div {
                 d.child(match pending {
                     true => button_sm("toggle-studio", label, Tone::Off),
                     false => button_sm("toggle-studio", label, Tone::Secondary).on_click(cx.listener(
-                        move |this, _, _, cx| this.set_studio(place_name.clone(), lane, studio.toggled(), cx),
+                        move |this, _, window, cx| {
+                            this.set_studio(place_name.clone(), lane, studio.toggled(), window, cx)
+                        },
                     )),
                 })
             }),

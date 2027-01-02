@@ -465,10 +465,8 @@ mod tests {
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(&path, permissions).unwrap();
-        let started = std::time::Instant::now();
-        assert!(write_atomic(&path, b"{\"keys\": []}").is_err());
-        // Well under the second retries take, with room for a slow disk.
-        assert!(started.elapsed() < Duration::from_millis(700), "{:?}", started.elapsed());
+        let error = write_atomic(&path, b"{\"keys\": []}").unwrap_err();
+        assert!(!busy(&error, &path), "not tried again: {error}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "the temp file goes");
     }
 

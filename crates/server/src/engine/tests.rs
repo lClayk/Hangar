@@ -2100,3 +2100,16 @@ fn kept_patches_stay_under_their_byte_budget() {
     assert!(!target.covers(7, 4));
     assert!(target.covers(7, 5));
 }
+
+#[test]
+fn only_cameras_right_under_workspace_count() {
+    let found = |paths: &[&str], total: u64| {
+        let results: Vec<Value> = paths.iter().map(|path| json!({ "path": path, "class": "Camera" })).collect();
+        cameras_of(Some(&json!({ "results": results, "total": total })))
+    };
+    assert_eq!(found(&["Workspace/Camera", "Workspace/Map/Camera"], 2), Some(1));
+    assert_eq!(found(&["Workspace/Camera", "Workspace/Camera"], 2), Some(2), "a copy keeps the name");
+    assert_eq!(found(&[r"Workspace/A\/B", "Workspace/Camera"], 2), Some(2), "a slash in a name");
+    assert_eq!(found(&["Workspace/Camera"], 60), None, "not all were listed");
+    assert_eq!(cameras_of(None), None);
+}

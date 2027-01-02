@@ -4,7 +4,9 @@
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetProcessShutdownParameters, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow,
     GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -37,6 +39,10 @@ pub fn init(on_wake: fn()) {
         )
     };
     let hwnd = hwnd.expect("the message window can be created");
+    // As Windows shuts down or signs out, it ends the highest level first, and applications start at
+    // 0x280: Hangar saves what lives only in its Studios while they still run (`host::end_session`).
+    // SAFETY: a plain call.
+    let _ = unsafe { SetProcessShutdownParameters(0x3FF, 0) };
     let _ = LOOP.set((hwnd.0 as usize, on_wake));
 }
 

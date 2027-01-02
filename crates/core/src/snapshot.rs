@@ -204,6 +204,13 @@ pub struct LaneStudio {
     pub sync: SyncStatus,
     /// The players of a playtest running in its Studio (0 for a server-only Run).
     pub playtest: Option<u8>,
+    /// It runs on Hangar's own desktop, so showing it opens it again, which ends its playtest.
+    #[serde(default)]
+    pub reopens: bool,
+    /// The user closed it, and Hangar could not save what lives only there: closing it again ends it
+    /// anyway, once they agree.
+    #[serde(default)]
+    pub stuck: bool,
 }
 
 #[derive(Serialize)]
@@ -412,6 +419,8 @@ mod tests {
             studio: Studio::Hidden,
             sync: connected(),
             playtest: Some(2),
+            reopens: true,
+            stuck: true,
         };
         let bridge = BridgeStatus { installed: true, version: Some(2), bundled: 3, ..BridgeStatus::default() };
         let open = OpenStudio { bridge: 7, place_id: 0, universe_id: 0, name: "Lobby.rbxl".into(), syncs: None };

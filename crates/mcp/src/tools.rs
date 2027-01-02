@@ -202,7 +202,9 @@ fn all() -> Vec<(Offered, Value)> {
                 "studio": {"type": "integer", "minimum": 1, "description": "For open: an open Studio's number, \
                     such as a baseplate's"},
                 "hidden": {"type": "boolean", "description": "For open: no window. On Windows a hidden lane \
-                    rests while idle; a shown one keeps using the CPU. The user's setting can overrule it"},
+                    rests while idle; a shown one keeps using the CPU. The user's setting \
+                    decides for a new Studio; false on an open one shows it, for when the user must see or answer \
+                    something there. One the user showed or hid stays so"},
                 "keep_cursor": {"type": "boolean", "description": "For open: playtests never take the user's \
                     mouse, even in a shown Studio (a hidden one never does). The user's setting can overrule it"},
                 "discard": {"type": "boolean", "description": "For close: lose unsaved Studio edits on purpose"},
