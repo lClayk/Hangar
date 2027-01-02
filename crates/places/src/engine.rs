@@ -2911,7 +2911,9 @@ impl Engine {
             value: String,
         }
         let (mut references, mut all) = (BTreeSet::new(), true);
-        let started = Instant::now();
+        // The models are saved after this, and Windows gives little time as it ends the session.
+        let most = if self.lock().quitting { Duration::from_secs(1) } else { REFERENCES };
+        let until = Instant::now() + most;
         for model in found.models.iter().filter(|model| !unsaved::studios_own(model)) {
             let Some(outward) = Outward::of(model) else {
                 all = false;
@@ -2920,7 +2922,7 @@ impl Engine {
             for (property, class) in &outward.properties {
                 // Every instance with that property under `under`, or none when Studio does not say.
                 let look = |under: &str| -> Option<Results> {
-                    if started.elapsed() > REFERENCES {
+                    if Instant::now() > until {
                         return None;
                     }
                     let args = json!({ "under": under, "class": class, "property": property, "limit": 200 });
