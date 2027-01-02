@@ -793,6 +793,8 @@ struct Saved {
     back: Option<Unsaved>,
     /// The part of `said` about the edits that are not in `back`.
     rest: Option<String>,
+    /// The part of `said` about the references in `back` Hangar could not check.
+    unsure: Option<String>,
 }
 
 impl Saved {
@@ -2272,7 +2274,7 @@ impl Engine {
                     true => "Hangar put back what no file holds; a copy is in .hangar/unsaved in the lane's folder.",
                     false => "Hangar put back what no file holds.",
                 };
-                Some([Some(copy.to_string()), rest].into_iter().flatten().collect::<Vec<_>>().join(" "))
+                Some([Some(copy.to_string()), rest, saved.unsure].into_iter().flatten().collect::<Vec<_>>().join(" "))
             }
             (Some(_), Err(why)) => {
                 let said = saved.said.unwrap_or_default();
@@ -2885,10 +2887,11 @@ impl Engine {
                 let parts: Vec<String> = parts.into_iter().flatten().collect();
                 (!parts.is_empty()).then(|| parts.join(" "))
             };
-            let rest = joined([copied, lost, unchecked, unsure]);
+            let rest = joined([copied, lost, unchecked, None]);
             // An older build of bridge 21 reports no stamp, so its one capture is all there is.
             let stamp = found.stamp;
-            done = Saved { said: joined([saved, rest.clone(), None, None]), back: Some(found), rest };
+            let said = joined([saved, rest.clone(), unsure.clone(), None]);
+            done = Saved { said, back: Some(found), rest, unsure };
             let Some(stamp) = stamp else { return Ok(done) };
             since = Some(stamp);
         }

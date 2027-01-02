@@ -4167,9 +4167,6 @@ fn relative_to(folder: &Path, path: &Path) -> String {
     path.strip_prefix(folder).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
-/// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
-/// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
-/// Untrusted: it came over the bridge port.
 /// The direct children of Workspace among what search found; None when it did not list all it found.
 fn cameras_of(found: Option<&Value>) -> Option<usize> {
     let found = found?;
@@ -4215,6 +4212,9 @@ folder.Parent = gui
 return true
 "#;
 
+/// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
+/// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
+/// Untrusted: it came over the bridge port.
 fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
     use base64::Engine as _;
     let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;
