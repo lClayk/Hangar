@@ -137,13 +137,14 @@ const STUDIOS_OWN: [(&str, &[u8]); 3] = [
     ("TextChatService", include_bytes!("studios_own/TextChatService.rbxm")),
 ];
 
-/// What may differ in them all the same: ids, where the camera is, and Terrain's voxels, which are
-/// saved on their own.
-const DIFFERING: [&str; 9] = [
+/// Where a Camera is. One that moved may be Studio's or someone's shot, so it is saved, but goes back
+/// only as where the new Studio's camera is (see `putback`).
+const MOVED: [&str; 2] = ["CFrame", "Focus"];
+
+/// What may differ in them all the same: ids, and Terrain's voxels, which are saved on their own.
+const DIFFERING: [&str; 7] = [
     "UniqueId",
     "HistoryId",
-    "CFrame",
-    "Focus",
     "SmoothGrid",
     "PhysicsGrid",
     "AcquisitionMethod",
@@ -167,6 +168,8 @@ fn made_by_studio(parent: &str, class: &str) -> Option<&'static Instance> {
 enum Root {
     /// Studio's own, as Studio makes it. What is inside may be someone's.
     Own,
+    /// A Camera that only moved (see MOVED).
+    Moved,
     /// Studio's own, with this property or attribute changed.
     Changed(String),
     /// Someone's.
@@ -190,9 +193,11 @@ fn root_kind(dom: &WeakDom, model: &UnsavedModel, root: Ref) -> Root {
     let changed = instance.properties.iter().filter(|(name, value)| {
         !DIFFERING.contains(&name.as_str()) && own.properties.get(name).is_some_and(|made| made != *value)
     });
-    match changed.map(|(name, _)| name.as_str()).min() {
+    let changed: Vec<&str> = changed.map(|(name, _)| name.as_str()).collect();
+    match changed.iter().filter(|name| !MOVED.contains(name)).min() {
         Some(name) => Root::Changed(name.to_string()),
-        None => Root::Own,
+        None if changed.is_empty() => Root::Own,
+        None => Root::Moved,
     }
 }
 
@@ -233,7 +238,7 @@ pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
     };
     for root in dom.root().children() {
         let kind = root_kind(&dom, model, *root);
-        let (Root::Own | Root::Changed(_), Some(own)) = (&kind, dom.get_by_ref(*root)) else {
+        let (Root::Own | Root::Moved | Root::Changed(_), Some(own)) = (&kind, dom.get_by_ref(*root)) else {
             work.push(*root);
             continue;
         };
@@ -476,7 +481,9 @@ mod tests {
         let chat = changed(&untouched[2], "BubbleChatConfiguration", "MaxDistance", Variant::Float32(5.));
         assert!(!studios_own(&chat));
         let looking = changed(&untouched[0], "Camera", "CFrame", Variant::CFrame(CFrame::new(at, Matrix3::identity())));
-        assert!(studios_own(&looking), "where the camera is, is no work");
+        assert!(!studios_own(&looking), "it may be someone's shot, so it is saved");
+        let parts = parts(&looking).unwrap();
+        assert!(parts.models.is_empty() && parts.changed.is_empty(), "the new Studio has its own");
     }
 
     #[test]

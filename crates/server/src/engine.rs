@@ -2931,8 +2931,8 @@ impl Server {
     }
 
     /// What `export` leaves out of Workspace in the Studio of `bridge`, as a model of one Folder: all of
-    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, and the Cameras
-    /// but Studio's own; None without any. Fails when that is over 22 MB.
+    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, and the Cameras;
+    /// None without any. Fails when that is over 22 MB.
     pub fn terrain_and_cameras(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
         use base64::Engine as _;
         let luau = |code: &str| self.link.run(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
@@ -4185,7 +4185,7 @@ if land:CountCells() > 0 then
 	region.Parent = folder
 end
 for _, camera in workspace:GetChildren() do
-	if camera:IsA("Camera") and (camera ~= workspace.CurrentCamera or #camera:GetChildren() > 0) then
+	if camera:IsA("Camera") then
 		local copy = assert(camera:Clone(), `{camera:GetFullName()} cannot be copied`)
 		copy.Parent = folder
 	end

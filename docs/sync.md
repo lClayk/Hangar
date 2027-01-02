@@ -1082,7 +1082,7 @@ on a timer; a notice and that row say once it went in.
   loaded there; then the camera. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
   the Camera, Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is
   taken and so arrive as a model. Compared with copies from an untouched place, one that is unchanged
-  is not saved, what someone put inside goes into the new Studio's, and a changed property is saved
+  is not saved, a Camera that only moved is saved but goes back as where the camera is, what someone put inside goes into the new Studio's, and a changed property is saved
   and named, as it cannot go back by itself. Agents' calls wait for that up to ATTEND, less than their
   own side waits (`Engine::attend`). While a playtest runs it takes the user's word
   (`Command::Studio`'s `confirmed`). One Hangar could not save stays open (`Target::kept`,

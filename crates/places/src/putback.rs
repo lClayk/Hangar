@@ -73,7 +73,8 @@ pub fn camera(server: &Server, id: &TargetId) -> Option<Value> {
 
 /// Whether `found` holds nothing to put back.
 pub fn nothing(found: &Unsaved) -> bool {
-    found.models.iter().all(unsaved::studios_own) && found.terrain.is_empty() && !found.cleared
+    let none = |model| unsaved::parts(model).is_ok_and(|parts| parts.models.is_empty() && parts.changed.is_empty());
+    found.models.iter().all(none) && found.terrain.is_empty() && !found.cleared
 }
 
 /// Put `found` and the camera back in the Studio of `id`, which opened on the same files. Goes on past

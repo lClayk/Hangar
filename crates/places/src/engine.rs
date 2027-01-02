@@ -2207,18 +2207,24 @@ impl Engine {
             None => error,
         };
         self.launch(id, Some(&self.issue_token()), false, matches!(look, Look::User { .. })).map_err(gone)?;
-        let opened = self.lock().target(id).map_err(gone)?.opened.and_then(|o| o.pid);
         aimed(None, || self.wait_studio(id)).map_err(gone)?;
         // Another Studio with this place open may report for the target too: what goes back goes into
-        // the new one only.
-        let own = || opened.and_then(|pid| self.bridge_of(id, pid, None).0);
-        self.server.wait_until(REPORT_TIMEOUT, || own().is_some());
+        // the new one only. Its process is read each time, as Studio's launcher hands over to another
+        // (see `follow_launcher`).
+        let launched = || self.lock().targets.get(id).and_then(|t| t.opened);
+        let own = || {
+            let pid = launched()?.pid?;
+            self.bridge_of(id, pid, None).0
+        };
+        self.server.wait_until(REPORT_TIMEOUT, || own().is_some() || launched().is_none());
         let bridge = own().ok_or_else(|| gone("The Studio that opened again did not connect to Hangar.".into()))?;
         let back = saved.back.as_ref().filter(|found| !putback::nothing(found));
         let put = aimed(Some(bridge), || {
             let put = putback::put(&self.server, id, back, camera);
             // It loaded behind other windows, unless Windows let it come to the front by itself.
-            if let Ok(choosing) = self.lock().target(id).map(|t| Arc::clone(&t.choosing)) {
+            // Its own statement, so the state is not locked below.
+            let choosing = self.lock().targets.get(id).map(|t| Arc::clone(&t.choosing));
+            if let Some(choosing) = choosing {
                 let _choosing = choosing.lock().unwrap_or_else(PoisonError::into_inner);
                 let hidden = self.lock().targets.get(id).and_then(|t| t.opened).is_some_and(|o| o.hidden);
                 // Unless the user hid it again while it loaded.
@@ -2227,6 +2233,8 @@ impl Engine {
             put
         });
         let what = match (back, put) {
+            // Only where its camera was, which is back.
+            (None, _) if saved.back.is_some() => rest,
             (None, _) => saved.said.map(|said| format!("{said} That is not put back.")),
             (Some(_), Ok(())) => {
                 let copy = "Hangar put back what no file holds; a copy is in .hangar/unsaved in the lane's folder.";
@@ -2636,6 +2644,8 @@ impl Engine {
         };
         let edits = match edits {
             Unwritten::Copy if !unseen => Unwritten::Refuse,
+            // Nobody could look after one left open there, and nothing tells what it holds.
+            Unwritten::Refuse if unseen && matches!(mode, SyncMode::Custom { .. }) => Unwritten::Copy,
             edits => edits,
         };
         let saved = match Ending::of(id, &place, &mode) {
