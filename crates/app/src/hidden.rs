@@ -94,11 +94,11 @@ impl Hangar {
         self.place_studios.iter().find(|p| p.bridge == studio.bridge)
     }
 
-    /// Shows, hides or closes a lane Studio of any game.
-    pub fn set_lane_studio(&mut self, lane: LaneRef, studio: Studio, cx: &mut Context<Self>) {
+    /// Shows, hides or closes a lane Studio of any game. `confirmed`: see `Command::Studio`.
+    pub fn set_lane_studio(&mut self, lane: LaneRef, studio: Studio, confirmed: bool, cx: &mut Context<Self>) {
         let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
         let Some(place) = game.and_then(|g| g.places.get(lane.place)).map(|p| p.name.clone()) else { return };
-        self.studio_to(lane.workspace, place, lane.lane, studio, cx);
+        self.studio_to(lane.workspace, place, lane.lane, studio, confirmed, cx);
     }
 
     /// The open lane Studio numbered `lane` of a game's place.
@@ -117,15 +117,22 @@ impl Hangar {
         let ends = self.studios.iter().any(|s| ends_playtest(s) && self.lane_ref(s) == Some(lane));
         match ends && studio == Studio::Shown {
             true => self.confirm(Confirm::ShowStudio(Some(lane)), window, cx),
-            false => self.set_lane_studio(lane, studio, cx),
+            false => self.set_lane_studio(lane, studio, false, cx),
         }
     }
 
-    /// Shows or closes every hidden lane Studio.
-    pub fn set_all_hidden(&mut self, studio: Studio, cx: &mut Context<Self>) {
+    /// Asks before closing a lane Studio, or ending one Hangar could not save.
+    pub fn ask_to_close(&mut self, lane: LaneRef, window: &mut Window, cx: &mut Context<Self>) {
+        let stuck = self.studios.iter().any(|s| s.stuck && self.lane_ref(s) == Some(lane));
+        let ask = if stuck { Confirm::EndStudio(lane) } else { Confirm::CloseStudio(Some(lane)) };
+        self.confirm(ask, window, cx);
+    }
+
+    /// Shows or closes every hidden lane Studio. `confirmed`: see `Command::Studio`.
+    pub fn set_all_hidden(&mut self, studio: Studio, confirmed: bool, cx: &mut Context<Self>) {
         let lanes: Vec<LaneRef> = self.hidden_studios().into_iter().filter_map(|s| self.lane_ref(s)).collect();
         for lane in lanes {
-            self.set_lane_studio(lane, studio, cx);
+            self.set_lane_studio(lane, studio, confirmed, cx);
         }
     }
 }
@@ -222,9 +229,11 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                         cx.listener(move |this, _, window, cx| this.set_lane_studio_or_ask(lane, to, window, cx)),
                     ),
                 })
-                .child(button_sm(eid("hidden-close", index), "Close", Tone::Secondary).on_click(
-                    cx.listener(move |this, _, window, cx| this.confirm(Confirm::CloseStudio(Some(lane)), window, cx)),
-                )),
+                .child(match view.studio_pending(studio.workspace, &studio.place, studio.lane) {
+                    true => button_sm(eid("hidden-close", index), "Close", Tone::Off),
+                    false => button_sm(eid("hidden-close", index), "Close", Tone::Secondary)
+                        .on_click(cx.listener(move |this, _, window, cx| this.ask_to_close(lane, window, cx))),
+                }),
         )
     });
     let mut rows: Vec<Div> = rows.collect();
@@ -256,7 +265,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
         let toggle = lane.filter(|_| hidden || opened).map(|lane| {
             let (label, to) = if hidden { ("Show", Studio::Shown) } else { ("Hide", Studio::Hidden) };
             button_sm(eid("own-show", index), label, Tone::Secondary)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_lane_studio(lane, to, false, cx)))
         });
         let (bridge, ours) = (studio.bridge, lane.filter(|_| opened));
         let close = button_sm(eid("own-close", index), "Close", Tone::Secondary).on_click(cx.listener(
@@ -296,7 +305,7 @@ pub fn sheet(view: &Hangar, cx: &mut Context<Hangar>) -> Div {
                     let ends = this.hidden_studios().into_iter().any(ends_playtest);
                     match ends {
                         true => this.confirm(Confirm::ShowStudio(None), window, cx),
-                        false => this.set_all_hidden(Studio::Shown, cx),
+                        false => this.set_all_hidden(Studio::Shown, false, cx),
                     }
                 },
             )))

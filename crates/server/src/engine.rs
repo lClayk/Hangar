@@ -2913,8 +2913,35 @@ impl Server {
     /// The containers of the place open in the Studio of `bridge`, with every child Studio can
     /// serialize and each service's own properties, all but Terrain.
     pub fn export(&self, bridge: u64) -> Result<Vec<ImportRoot>, String> {
+        self.export_all(bridge).map(|(roots, _)| roots)
+    }
+
+    /// `export`, with the full names of the children Studio could not serialize, which are missing.
+    pub fn export_all(&self, bridge: u64) -> Result<(Vec<ImportRoot>, Vec<String>), String> {
         self.require(bridge, PLAYTEST_BRIDGE, "Import place")?;
-        export_roots(&self.run_for_upload(bridge, "export", json!({}))?)
+        let (reply, mut uploads) = self.link.run_uploading(bridge, "export", json!({}), EXPORT_TIMEOUT)?;
+        let export = uploads.pop().ok_or("Studio did not send its result")?;
+        let skipped = reply.get("skipped").and_then(Value::as_array);
+        let skipped = skipped.into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        Ok((export_roots(&export)?, skipped))
+    }
+
+    /// All of Terrain in the Studio of `bridge`, as a model of one TerrainRegion with its Corner, as
+    /// `studio_only` saves a changed one; None when it is empty. Fails when that is over 22 MB.
+    pub fn terrain(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
+        use base64::Engine as _;
+        let luau = |code: &str| self.link.run(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
+        let copied = luau(COPY_TERRAIN)?;
+        if copied.get("returnValue") != Some(&Value::Bool(true)) {
+            return Ok(None);
+        }
+        let args = json!({ "tool": "save", "paths": [format!("CoreGui/{COPIED_TERRAIN}/SavedTerrain")] });
+        let saved = self.run_for_upload(bridge, "tool", args);
+        let _ = luau(&format!("game.CoreGui.{COPIED_TERRAIN}:Destroy()"));
+        let saved = saved.map_err(|error| self.unknown_to_old(bridge, error))?;
+        let data = saved.get("data").and_then(Value::as_str).ok_or("Studio did not send its Terrain")?;
+        let model = base64::engine::general_purpose::STANDARD.decode(data);
+        model.map(Some).map_err(|e| format!("Studio sent a damaged Terrain: {e}"))
     }
 
     /// Ask the Rojo in the target's Studio for something (see `actions` in HangarRojo.luau).
@@ -4104,6 +4131,29 @@ fn relative_to(folder: &Path, path: &Path) -> String {
 /// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
 /// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
 /// Untrusted: it came over the bridge port.
+/// Where `Server::terrain` keeps its copy meanwhile: in no service a place saves or Hangar syncs.
+const COPIED_TERRAIN: &str = "HangarCopiedTerrain";
+const COPY_TERRAIN: &str = r#"
+local gui = game:GetService("CoreGui")
+local old = gui:FindFirstChild("HangarCopiedTerrain")
+if old then
+	old:Destroy()
+end
+local land = workspace.Terrain
+if land:CountCells() == 0 then
+	return false
+end
+local extents = land.MaxExtents
+local region = land:CopyRegion(extents)
+region.Name = "SavedTerrain"
+region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
+local folder = Instance.new("Folder")
+folder.Name = "HangarCopiedTerrain"
+region.Parent = folder
+folder.Parent = gui
+return true
+"#;
+
 fn export_roots(export: &Value) -> Result<Vec<ImportRoot>, String> {
     use base64::Engine as _;
     let roots = export.get("roots").and_then(Value::as_array).ok_or("Studio's export has no roots")?;

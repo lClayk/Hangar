@@ -57,7 +57,7 @@
 //! engine.storyboard(folder, &Render { video: Some(VideoAsk::Saved(file)), .. })?; // a saved video's span
 //!
 //! // Studio (blocking)
-//! engine.open_studio(&id, Look::User)?;                // syncs first; waits for the bridge, never for sync;
+//! engine.open_studio(&id, Look::User { confirmed: false })?;             // syncs first; waits for the bridge, never for sync;
 //!                                                      // one on its own desktop opens again to show
 //! engine.launch_studio(&id)?;                          // shown, as it is: no sync, no wait
 //! engine.wait_studio(&id)?;                            // until its bridge reports (3 min at most, or it closes)

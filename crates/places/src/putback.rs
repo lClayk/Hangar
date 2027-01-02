@@ -1,6 +1,8 @@
 //! Putting back what lived only in a Studio that opens again so it can show (see `Engine::reopen`):
 //! the models and Terrain Hangar saved as it closed (see `unsaved`), and where its camera was. Each
-//! goes through the Studio tools, as an agent's own changes do, so any bridge that has them will do.
+//! model is loaded into a folder of its own in CoreGui, which no place saves and nothing syncs, and
+//! moved from there by Luau: the Studio tools refuse to add to what the files own while two-way sync
+//! is off, and this was there before. Any bridge that has those tools will do.
 
 use hangar_control::RunLuau;
 use hangar_server::{Context, Server, TargetId, Unsaved};
@@ -9,28 +11,57 @@ use serde_json::{Value, json};
 use crate::unsaved;
 
 const CAMERA: &str = "Workspace/Camera";
+const STAGE: &str = "CoreGui/HangarPutBack";
 
-/// Replaces Terrain with the tiles just put in Workspace (see `terrainTiles` in HangarBridge.luau),
-/// all of it or none, and takes them out again.
+const MAKE_STAGE: &str = r#"
+local gui = game:GetService("CoreGui")
+local old = gui:FindFirstChild("HangarPutBack")
+if old then
+	old:Destroy()
+end
+local stage = Instance.new("Folder")
+stage.Name = "HangarPutBack"
+stage.Parent = gui
+"#;
+
+const DROP_STAGE: &str = r#"
+local stage = game:GetService("CoreGui"):FindFirstChild("HangarPutBack")
+if stage then
+	stage:Destroy()
+end
+"#;
+
+/// Moves what was loaded to the parent NAMES lead to from the DataModel, as the bridge wrote its path.
+/// One several siblings could be is left alone, rather than guessed.
+const MOVE: &str = r#"
+local at = game
+for _, name in { NAMES } do
+	local found = {}
+	for _, child in at:GetChildren() do
+		if child.Name == name then
+			table.insert(found, child)
+		end
+	end
+	assert(#found == 1, `{#found} instances are at {at:GetFullName()}.{name}, where it was`)
+	at = found[1]
+end
+for _, instance in game:GetService("CoreGui").HangarPutBack:GetChildren() do
+	instance.Parent = at
+end
+"#;
+
+/// Replaces Terrain with the COUNT tiles that were loaded (see `terrainTiles` in HangarBridge.luau).
 const TERRAIN: &str = r#"
-local tiles = {}
-for _, tile in workspace:GetChildren() do
-	if tile:IsA("TerrainRegion") and tile.Name == "SavedTerrain" and typeof(tile:GetAttribute("Corner")) == "Vector3" then
-		table.insert(tiles, tile)
-	end
-end
-local whole = #tiles == COUNT
-if whole then
-	workspace.Terrain:Clear()
-	for _, tile in tiles do
-		local corner = tile:GetAttribute("Corner")
-		workspace.Terrain:PasteRegion(tile, Vector3int16.new(corner.X, corner.Y, corner.Z), true)
-	end
-end
+local tiles = game:GetService("CoreGui").HangarPutBack:GetChildren()
+assert(#tiles == COUNT, "not all of Terrain loaded")
 for _, tile in tiles do
-	tile:Destroy()
+	assert(tile:IsA("TerrainRegion") and typeof(tile:GetAttribute("Corner")) == "Vector3", "Terrain loaded damaged")
 end
-assert(whole, "not all of Terrain came back")
+workspace.Terrain:Clear()
+for _, tile in tiles do
+	local corner = tile:GetAttribute("Corner")
+	workspace.Terrain:PasteRegion(tile, Vector3int16.new(corner.X, corner.Y, corner.Z), true)
+end
 "#;
 
 /// Where the camera of the Studio of `id` is, for `put`; None when it does not say.
@@ -49,27 +80,36 @@ pub fn nothing(found: &Unsaved) -> bool {
 /// what fails, and fails with the first reason. The camera is a courtesy: nothing says when it stays.
 pub fn put(server: &Server, id: &TargetId, found: Option<&Unsaved>, camera: Option<Value>) -> Result<(), String> {
     use base64::Engine as _;
-    let load = |parent: &str, model: &[u8]| {
-        let data = base64::engine::general_purpose::STANDARD.encode(model);
-        server.studio(id, "load", json!({ "parent": parent, "data": data }), Context::Edit).map(drop)
-    };
     let luau = |code: String| {
         let call = RunLuau { code, context: Default::default(), player: None, game: false, timeout: None };
         server.run_luau(id, &call).map(drop)
     };
+    // Loads `models` on their own, then runs `place` on them; none of them stays behind.
+    let staged = |models: &[Vec<u8>], place: String| {
+        let load = |model: &Vec<u8>| {
+            let data = base64::engine::general_purpose::STANDARD.encode(model);
+            server.studio(id, "load", json!({ "parent": STAGE, "data": data }), Context::Edit).map(drop)
+        };
+        let done = luau(MAKE_STAGE.into()).and_then(|()| models.iter().try_for_each(load)).and_then(|()| luau(place));
+        let _ = luau(DROP_STAGE.into());
+        done
+    };
     let mut results = Vec::new();
     if let Some(found) = found {
-        // First, while the tiles are the only ones there.
         if !found.terrain.is_empty() {
-            let loaded: Result<(), String> = found.terrain.iter().try_for_each(|tile| load("Workspace", tile));
-            let pasted = luau(TERRAIN.replace("COUNT", &found.terrain.len().to_string()));
-            results.push(loaded.and(pasted));
+            results.push(staged(&found.terrain, TERRAIN.replace("COUNT", &found.terrain.len().to_string())));
         } else if found.cleared {
             results.push(luau("workspace.Terrain:Clear()".into()));
         }
         for model in &found.models {
             match unsaved::parts(model) {
-                Ok(parts) => results.extend(parts.iter().map(|(parent, model)| load(parent, model))),
+                Ok(parts) => {
+                    for (parent, model) in parts.models {
+                        let placed = staged(&[model], MOVE.replace("NAMES", &names(&parent)));
+                        results.push(placed.map_err(|error| format!("{parent}: {error}")));
+                    }
+                    results.extend(parts.changed.into_iter().map(|what| Err(format!("{what} was changed there"))));
+                }
                 Err(error) => results.push(Err(error)),
             }
         }
@@ -78,4 +118,35 @@ pub fn put(server: &Server, id: &TargetId, found: Option<&Unsaved>, camera: Opti
         let _ = server.studio(id, "set", json!({ "path": CAMERA, "properties": { "CFrame": camera } }), Context::Edit);
     }
     results.into_iter().collect()
+}
+
+/// The names in a path as the bridge writes it ("/" and "\" in a name escaped by "\", see `pathOf` in
+/// Tools.luau), as Luau strings. Every byte is a number there, so no name can end its string.
+fn names(path: &str) -> String {
+    let (mut names, mut escaped) = (vec![String::new()], false);
+    for char in path.chars() {
+        match char {
+            '\\' if !escaped => escaped = true,
+            '/' if !escaped => names.push(String::new()),
+            _ => {
+                escaped = false;
+                names.last_mut().expect("starts with one").push(char);
+            }
+        }
+    }
+    let quoted = |name: &String| format!("\"{}\"", name.bytes().map(|byte| format!("\\{byte:03}")).collect::<String>());
+    names.iter().map(quoted).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names;
+
+    #[test]
+    fn a_path_becomes_names_luau_cannot_misread() {
+        assert_eq!(names("A/B"), r#""\065", "\066""#);
+        assert_eq!(names(r"A\/B"), r#""\065\047\066""#, "one name with a slash");
+        assert_eq!(names(r"\\"), r#""\092""#);
+        assert_eq!(names("\"]"), r#""\034\093""#, "a quote does not end it");
+    }
 }

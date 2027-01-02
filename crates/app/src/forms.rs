@@ -250,6 +250,8 @@ pub enum Confirm {
     RemovePicture(usize),
     /// Close a hidden lane Studio, or with None every hidden one.
     CloseStudio(Option<crate::hidden::LaneRef>),
+    /// End a lane Studio Hangar could not save, losing what lives only there (`LaneStudio::stuck`).
+    EndStudio(crate::hidden::LaneRef),
     /// Show a lane Studio, or with None every hidden one, though that ends a playtest there.
     ShowStudio(Option<crate::hidden::LaneRef>),
     /// Restart into the update while agents use Hangar (`Updates::working`).
@@ -1257,10 +1259,11 @@ impl Hangar {
             }
             Confirm::ReplaceRojoManager => self.install_rojo_plugin(true, cx),
             Confirm::RemovePicture(index) => self.remove_picture(index, cx),
-            Confirm::CloseStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Closed, cx),
-            Confirm::CloseStudio(None) => self.set_all_hidden(hangar_core::Studio::Closed, cx),
-            Confirm::ShowStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Shown, cx),
-            Confirm::ShowStudio(None) => self.set_all_hidden(hangar_core::Studio::Shown, cx),
+            Confirm::CloseStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Closed, false, cx),
+            Confirm::CloseStudio(None) => self.set_all_hidden(hangar_core::Studio::Closed, false, cx),
+            Confirm::EndStudio(lane) => self.set_lane_studio(lane, hangar_core::Studio::Closed, true, cx),
+            Confirm::ShowStudio(Some(lane)) => self.set_lane_studio(lane, hangar_core::Studio::Shown, true, cx),
+            Confirm::ShowStudio(None) => self.set_all_hidden(hangar_core::Studio::Shown, true, cx),
             Confirm::Update => self.install_update(true, cx),
             _ => {}
         }
@@ -1976,6 +1979,16 @@ impl Hangar {
                     .into(),
                 "Close all",
             ),
+            Confirm::EndStudio(lane) => {
+                let game = self.account.workspaces.iter().find(|w| w.id == lane.workspace);
+                let place = name(game.and_then(|g| g.places.get(lane.place)).map(|p| &p.name));
+                let text = format!(
+                    "Hangar could not save everything in {place} lane {}'s Studio. Ending it loses what no file holds: \
+                     instances there, Terrain edits.",
+                    lane.lane
+                );
+                ("End Studio", text, "End")
+            }
             Confirm::ShowStudio(lane) => (
                 "Show Studio",
                 match lane {

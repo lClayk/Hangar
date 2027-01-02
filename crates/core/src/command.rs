@@ -172,12 +172,15 @@ pub enum Command {
         message: String,
     },
     /// Shows, hides or closes a lane's Studio; lane 0 shown opens the place's own. The host's engine
-    /// only.
+    /// only. `confirmed`: the user agreed to what that loses, a playtest its Studio opening again
+    /// ends, or what Hangar could not save there as it last closed (see `LaneStudio`).
     Studio {
         workspace: WorkspaceId,
         place: String,
         lane: u8,
         studio: Studio,
+        #[serde(default)]
+        confirmed: bool,
     },
     /// Asks the Studio whose bridge is `studio` (see `Snapshot::open`) to close as its own close
     /// button does, whoever opened it. The host's engine only.

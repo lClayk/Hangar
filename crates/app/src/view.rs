@@ -1222,19 +1222,21 @@ impl Hangar {
     pub fn set_studio(&mut self, place: String, lane: u8, studio: Studio, window: &mut Window, cx: &mut Context<Self>) {
         match self.place_ref(self.workspace_id(), &place, lane) {
             Some(lane) => self.set_lane_studio_or_ask(lane, studio, window, cx),
-            None => self.studio_to(self.workspace_id(), place, lane, studio, cx),
+            None => self.studio_to(self.workspace_id(), place, lane, studio, false, cx),
         }
     }
 
     /// Shows, hides or closes a Studio of game `workspace`; the host's engine does it, and the
     /// change comes back in a snapshot. A lane's buttons wait until one shows it so (or
     /// `STUDIO_PENDING` passes); lane 0 is the user's own Studio, which may never report back.
+    /// `confirmed`: see `Command::Studio`.
     pub fn studio_to(
         &mut self,
         workspace: WorkspaceId,
         place: String,
         lane: u8,
         studio: Studio,
+        confirmed: bool,
         cx: &mut Context<Self>,
     ) {
         let key = (workspace, place.clone(), lane);
@@ -1245,7 +1247,7 @@ impl Hangar {
                 self.toast(format!("Opening {place} lane {lane} again to show it"), cx);
             }
         }
-        self.run(Command::Studio { workspace, place, lane, studio });
+        self.run(Command::Studio { workspace, place, lane, studio, confirmed });
         cx.notify();
         if lane == 0 {
             return;

@@ -1075,14 +1075,18 @@ on a timer; a notice and that row say once it went in.
   Import place exports, each one's children as `<container>.rbxm`, and the services' own properties
   in `properties.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
   names the edit and leaves the Studio open, as it can write it to the files. Showing one
-  (`Engine::reopen`) closes it so, opens it again shown, and puts back what was saved with the Studio
-  tools' `load` (`putback.rs`): each model under its parent, then Terrain cleared and its tiles pasted,
-  and the camera. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`: the Camera,
-  Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is taken and so
-  arrive as a model; on its own it is not saved, and what someone put inside goes into the new
-  Studio's. Agents' calls wait on the target's `opening` lock meanwhile (`Engine::attend`). One whose
-  bridge does not answer stays open, and the error names its process; the user's second close within
-  CLOSE_AGAIN ends it (`Engine::close_for_user`).
+  (`Engine::reopen`) closes it so, opens it again shown, and puts back what was saved (`putback.rs`):
+  each model is loaded into a folder in CoreGui and moved to its parent by Luau, as the `load` tool
+  refuses a parent the files own while two-way sync is off; Terrain is cleared only once all its tiles
+  loaded there; then the camera. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
+  the Camera, Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is
+  taken and so arrive as a model. Compared with copies from an untouched place, one that is unchanged
+  is not saved, what someone put inside goes into the new Studio's, and a changed property is saved
+  and named, as it cannot go back by itself. Agents' calls wait for that up to ATTEND, less than their
+  own side waits (`Engine::attend`). While a playtest runs it takes the user's word
+  (`Command::Studio`'s `confirmed`). One Hangar could not save stays open (`Target::kept`,
+  `LaneStudio::stuck`), and ends only once the user agrees to lose that (`Engine::close_for_user`).
+  A lane a custom command syncs is hidden the plain way instead.
 - **Close handshake.** `unsaved` reads `Sync.edits()` first, a count of the edits the Studio made
   (each edit to a synced instance, two-way sync on or off, each new instance in a synced service,
   each undo step but Hangar's sync steps, each undo and redo; never batching or sending an edit

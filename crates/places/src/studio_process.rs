@@ -73,9 +73,12 @@ mod platform {
     /// a multiplayer playtest's server and clients, runs there too.
     const DESKTOP: PCWSTR = w!("HangarStudios");
 
-    /// Set on each window `hide` hid, so `show` brings back the same ones. Windows keeps it with the
-    /// window, so a Hangar that restarted meanwhile finds them too.
+    /// Set on each window `hide` hid, so `show` brings back the same ones: REMEMBERED, or ASKED for
+    /// one asked to hide while its Studio started, which may still have that in its queue. Windows
+    /// keeps it with the window, so a Hangar that restarted meanwhile finds them too.
     const HIDDEN: PCWSTR = w!("HangarHidden");
+    const REMEMBERED: usize = 1;
+    const ASKED: usize = 2;
     /// Processes opened hidden that are still starting, each with when its hiding ends. `show` takes
     /// one out to end its hiding, and windows are only hidden under this lock, so a show is never undone.
     static STARTING: Mutex<Starting> = Mutex::new(Starting { processes: Vec::new(), hooked: false });
@@ -651,12 +654,12 @@ mod platform {
         for window in shown {
             // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
             unsafe {
-                if remember {
-                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(1))));
-                    let _ = ShowWindow(window, SW_HIDE);
-                } else {
-                    let _ = ShowWindowAsync(window, SW_HIDE);
-                }
+                let mark = if remember { REMEMBERED } else { ASKED };
+                let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(mark))));
+                let _ = match remember {
+                    true => ShowWindow(window, SW_HIDE),
+                    false => ShowWindowAsync(window, SW_HIDE),
+                };
             }
         }
     }
@@ -702,9 +705,14 @@ mod platform {
                 starting.processes.retain(|(starting, _)| *starting != member);
                 starting.processes.len() != before
             };
-            // SAFETY: a plain call; a closed window has no mark.
-            let marked = |window: &HWND| unsafe { RemovePropW(*window, HIDDEN) }.is_ok_and(|mark| !mark.is_invalid());
-            let remembered: Vec<HWND> = windows_of(member).into_iter().filter(marked).collect();
+            // One asked to hide that still shows has not got to it yet; one that did, Studio may have
+            // hidden itself since.
+            let ours = |window: &HWND| {
+                // SAFETY: a plain call; a closed window has no mark.
+                let mark = unsafe { RemovePropW(*window, HIDDEN) }.map_or(0, |mark| mark.0.addr());
+                mark == REMEMBERED || mark == ASKED && visible(*window)
+            };
+            let remembered: Vec<HWND> = windows_of(member).into_iter().filter(ours).collect();
             let main = main_window(member);
             let started = if main.is_none() { startup_windows(member) } else { Vec::new() };
             // Hidden while Studio started, which is not remembered, or opened by a hidden window.
@@ -1313,6 +1321,15 @@ mod tests {
             platform::show(pid);
             std::thread::sleep(std::time::Duration::from_millis(300));
             assert!(visible(), "a show is never undone");
+        });
+        // A sign-in window, before there is a main one.
+        platform::with_window("Sign in", false, |window| {
+            // SAFETY: as above.
+            let visible = || unsafe { IsWindowVisible(window) }.as_bool();
+            platform::hide_while_starting(pid, std::time::Instant::now() + STARTUP);
+            platform::show(pid);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(visible(), "nor that of a window Studio starts with");
         });
     }
 

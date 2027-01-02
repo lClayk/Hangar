@@ -731,16 +731,17 @@ fn lane_rows(view: &Hangar, w: usize, lane: &LaneStudio, mode: &SyncMode, cx: &m
                 )),
             }
         })
-        .child(
-            // Closing asks first, as in the Studios sheet.
-            button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(cx.listener(
+        // Closing asks first, as in the Studios sheet.
+        .child(match view.studio_pending(workspace.id, &lane.place, number) {
+            true => button_sm(eid("lane-close", key), "Close", Tone::Off),
+            false => button_sm(eid("lane-close", key), "Close", Tone::Secondary).on_click(cx.listener(
                 move |this, _, window, cx| {
                     if let Some(lane) = close {
-                        this.confirm(Confirm::CloseStudio(Some(lane)), window, cx);
+                        this.ask_to_close(lane, window, cx);
                     }
                 },
             )),
-        );
+        });
     let mut rows = vec![row.into_any_element()];
     let old = old_bridge(view, &lane.sync, eid("lane-bridge", key), cx);
     if let Some(problem) = shown_problem(&lane.sync, old.is_some()) {
@@ -1038,7 +1039,7 @@ impl Hangar {
         let Some(place) = self.workspace().places.get(index) else { return };
         let place = place.name.clone();
         let toast = format!("Opening {place} in Studio");
-        self.studio_to(self.workspace_id(), place, 0, Studio::Shown, cx);
+        self.studio_to(self.workspace_id(), place, 0, Studio::Shown, false, cx);
         self.toast(toast, cx);
     }
 

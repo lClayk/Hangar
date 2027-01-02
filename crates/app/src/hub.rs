@@ -786,6 +786,7 @@ impl Hub {
                     sync: sync_status(status),
                     playtest,
                     reopens: self.engine.unseen(&lane.target),
+                    stuck: self.engine.kept(&lane.target),
                 });
             }
         }
@@ -851,6 +852,14 @@ impl Hub {
                 (workspace, place, lane, label)
             })
             .collect()
+    }
+
+    /// Whether showing this lane's Studio would end a playtest there, which takes the user's word.
+    pub fn show_ends_playtest(&self, workspace: WorkspaceId, place: &str, lane: u8) -> bool {
+        let target = self.lock().lane_target(workspace, place, lane);
+        target.is_some_and(|target| {
+            self.engine.unseen(&target) && self.engine.status(&target).is_some_and(|s| s.playtest.is_some())
+        })
     }
 
     /// Every game's places for the tray's Sync submenu, with whether each syncs and needs the user.
@@ -1204,10 +1213,11 @@ impl Hub {
                 }
                 return;
             }
-            Command::Studio { workspace, place, lane, studio } => {
-                let (workspace, place, lane, studio) = (*workspace, place.clone(), *lane, *studio);
+            Command::Studio { workspace, place, lane, studio, confirmed } => {
+                let (workspace, place, lane) = (*workspace, place.clone(), *lane);
+                let (studio, confirmed) = (*studio, *confirmed);
                 self.in_order(place_key(workspace, &place), move |hub| {
-                    hub.lane_studio(workspace, &place, lane, studio)
+                    hub.lane_studio(workspace, &place, lane, studio, confirmed)
                 });
                 return;
             }
@@ -1701,7 +1711,9 @@ impl Hub {
                 self.engine.launch_studio(&id)?;
                 return Err(format!("{name}: {missing}"));
             }
-            None if syncing && local == Some(true) => self.engine.open_studio(&id, Look::User).map(drop)?,
+            None if syncing && local == Some(true) => {
+                self.engine.open_studio(&id, Look::User { confirmed: false }).map(drop)?
+            }
             None => self.engine.launch_studio(&id)?,
         }
         Ok(id)
@@ -1797,8 +1809,9 @@ impl Hub {
 
     /// Shows, hides or closes a lane's Studio from the window; showing a closed one opens it. Lane 0
     /// is the place's own Studio (see `place_studio`), which the Studios list hides or closes only
-    /// when Hangar opened it. Closing either says what it did with what lived only there.
-    fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio) {
+    /// when Hangar opened it. Closing either says what it did with what lived only there. `confirmed`:
+    /// see `Command::Studio`.
+    fn lane_studio(&self, workspace: WorkspaceId, place: &str, lane: u8, studio: Studio, confirmed: bool) {
         self.retry();
         if lane == 0 {
             let result = match studio {
@@ -1808,7 +1821,7 @@ impl Hub {
                 }
                 Studio::Closed => {
                     let id = self.place_target(workspace, place);
-                    id.and_then(|id| self.engine.close_for_user(&id)).map(|said| {
+                    id.and_then(|id| self.engine.close_for_user(&id, confirmed)).map(|said| {
                         if let Some(said) = said {
                             self.notice(format!("{place}: {said}"));
                         }
@@ -1825,7 +1838,7 @@ impl Hub {
         let open = self.engine.status(&target).is_some_and(|s| s.studio != StudioState::Closed);
         let result = match studio {
             // What lives only there is saved first; the user hears what it did.
-            Studio::Closed => self.engine.close_for_user(&target).map(|said| {
+            Studio::Closed => self.engine.close_for_user(&target, confirmed).map(|said| {
                 if let Some(said) = said {
                     self.notice(format!("{place} lane {lane}: {said}"));
                     self.lane_saved(&target, &said);
@@ -1835,7 +1848,7 @@ impl Hub {
             // One on Hangar's own desktop opens again to show, with what lived only there put back.
             Studio::Shown => match Self::bridge_missing().filter(|_| !open) {
                 Some(missing) => Err(missing.to_string()),
-                None => self.engine.open_studio(&target, Look::User).map(|(_, said)| {
+                None => self.engine.open_studio(&target, Look::User { confirmed }).map(|(_, said)| {
                     if let Some(said) = said {
                         self.notice(format!("{place} lane {lane}: {said}"));
                     }
@@ -6256,7 +6269,7 @@ mod tests {
     fn an_open_studio_changes_only_as_an_agent_asks() {
         let asked = |setting, hidden| match look(setting, hidden) {
             Look::Agent { asked, .. } => asked,
-            Look::User => unreachable!("an agent asked"),
+            Look::User { .. } => unreachable!("an agent asked"),
         };
         assert_eq!(asked(NewStudios::Hidden, None), None, "opening a lane again leaves its window alone");
         assert_eq!(asked(NewStudios::Hidden, Some(false)), Some(false), "the user must see something there");
