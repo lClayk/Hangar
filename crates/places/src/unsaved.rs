@@ -425,7 +425,9 @@ mod tests {
         use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
         let of = |parent: &str, model: Vec<u8>| {
             let json = serde_json::json!({ "parent": parent, "count": 1 });
-            UnsavedModel { model, ..serde_json::from_value(json).unwrap() }
+            let mut of: UnsavedModel = serde_json::from_value(json).unwrap();
+            of.model = model;
+            of
         };
         let untouched = STUDIOS_OWN.map(|(parent, model)| of(parent, model.to_vec()));
         for model in &untouched {
