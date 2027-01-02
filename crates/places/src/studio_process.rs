@@ -652,7 +652,7 @@ mod platform {
             // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
             unsafe {
                 if remember {
-                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(1 as *mut _)));
+                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(1))));
                     let _ = ShowWindow(window, SW_HIDE);
                 } else {
                     let _ = ShowWindowAsync(window, SW_HIDE);
