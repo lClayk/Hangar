@@ -2257,8 +2257,8 @@ impl Engine {
         let choosing = self.lock().targets.get(id).map(|t| Arc::clone(&t.choosing)).unwrap_or_default();
         let _choosing = choosing.lock().unwrap_or_else(PoisonError::into_inner);
         let hidden = launched().is_some_and(|o| o.hidden);
-        // One shown since may have been worked in, and keeps the Terrain it has then.
-        let terrain = (hidden && !early) || self.server.edited(bridge) == Ok(false);
+        // One shown since may be worked in right now, so its Terrain stays.
+        let terrain = hidden && !early;
         let put = aimed(Some(bridge), || putback::put(&self.server, id, back, terrain, camera));
         // It loaded behind other windows, unless Windows let it come to the front by itself. Left
         // hidden when the user hid it again while it loaded.
@@ -2926,16 +2926,23 @@ impl Engine {
                     let args = json!({ "under": under, "class": class, "property": property, "limit": 200 });
                     serde_json::from_value(self.server.look(bridge, "search", args).ok()?).ok()
                 };
-                let whole = |found: &Results| found.results.len() == found.total && found.ambiguous.is_none();
-                let looked = match look(outward.parent()) {
-                    Some(found) if !whole(&found) => outward.roots().map(|root| look(root)).collect(),
-                    found => vec![found],
-                };
-                for found in looked {
-                    all &= found.as_ref().is_some_and(whole) || !Outward::matters(property);
-                    for Shown { path, value } in found.into_iter().flat_map(|found| found.results) {
+                let mut left = vec![(None, outward.parent.clone())];
+                while let Some((at, under)) = left.pop() {
+                    let Some(found) = look(&under) else {
+                        all = false;
+                        continue;
+                    };
+                    all &= found.ambiguous.is_none();
+                    // It shows the first of them, the instance itself before those inside.
+                    if found.results.len() < found.total {
+                        left.extend(
+                            outward.inside(at, &under, property).into_iter().map(|(of, path)| (Some(of), path)),
+                        );
+                    }
+                    for Shown { path, value } in found.results {
                         // One to what was removed from the place is none once it opens again.
-                        if value != "nil" && !value.starts_with("(not in the place)") && outward.loses(&path, &value) {
+                        let set = value != "nil" && !value.starts_with("(not in the place)");
+                        if set && outward.lacks(&path, property) {
                             references.insert(Reference { from: path, property: property.clone(), to: value });
                         }
                     }
@@ -2959,7 +2966,7 @@ impl Engine {
             let path = root.path.join("/");
             let mut shown = self.server.look(bridge, "inspect", json!({ "path": path }))?;
             if let Some(attributes) = shown.get_mut("attributes").and_then(Value::as_object_mut) {
-                attributes.retain(|name, _| !name.starts_with("Hangar"));
+                attributes.retain(|name, _| !BRIDGE_MARKERS.contains(&name.as_str()));
             }
             let kept = ["properties", "attributes", "tags"].map(|key| (key.to_string(), shown[key].take()));
             services.insert(path, kept.into_iter().filter(|(_, value)| !value.is_null()).collect());
@@ -2968,7 +2975,7 @@ impl Engine {
         let saved = unsaved::save_place(folder, &roots, &services, rest.as_deref(), SystemTime::now())?;
         Ok(format!(
             "a copy of its whole place in {}: a model of each service's children{}, and the services' own properties, \
-             attributes and tags in services.json",
+             attributes and tags in services.json (no reference from one service into another is kept)",
             saved.display(),
             if rest.is_some() { ", Terrain as a TerrainRegion with Workspace's Cameras" } else { "" }
         ))
@@ -3875,6 +3882,10 @@ const KEPT_EDITING: &str = "It kept being edited while Hangar saved what lives o
 const UNSURE: &str =
     "Hangar could not check all that those refer to elsewhere in the place, so some references may be lost.";
 
+/// What the bridge itself keeps as attributes on ServerStorage (see BRIDGE_MARKERS in Sync.luau).
+const BRIDGE_MARKERS: [&str; 6] =
+    ["HangarId", "HangarToken", "HangarActive", "HangarPort", "HangarPlace", "HangarBase"];
+
 /// How long looking for those may take in all.
 const REFERENCES: Duration = Duration::from_secs(20);
 
@@ -3883,7 +3894,7 @@ const REOPENED: &str = "Its Studio ran on a hidden desktop, so Hangar opened it 
 
 /// How long a Studio that opens again to show stays hidden for its Terrain to go back (see
 /// `Engine::reopen`) while it does not connect: one that waits for the user must show.
-const HELD: Duration = Duration::from_secs(30);
+const HELD: Duration = Duration::from_secs(60);
 
 /// Why an agent's call did not run (see `Engine::attend`).
 fn reopening(id: &TargetId) -> String {

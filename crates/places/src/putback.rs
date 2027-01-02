@@ -109,7 +109,8 @@ pub fn put(
     let mut results = Vec::new();
     if let Some(found) = found {
         if !terrain && (!found.terrain.is_empty() || found.cleared) {
-            results.push(Err("the new Studio may have been worked in before its Terrain could go back".into()));
+            results
+                .push(Err("the new Studio showed before its Terrain could go back, so that stays as it opened".into()));
         } else if !found.terrain.is_empty() {
             results.push(staged(&found.terrain, TERRAIN.replace("COUNT", &found.terrain.len().to_string())));
         } else if found.cleared {

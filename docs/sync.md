@@ -1080,8 +1080,8 @@ on a timer; a notice and that row say once it went in.
   (`Engine::reopen`) closes it so, opens it again shown, and puts back what was saved (`putback.rs`):
   each model is loaded into a folder in CoreGui and moved to its parent by Luau, as the `load` tool
   refuses a parent the files own while two-way sync is off; Terrain is cleared only once all its tiles
-  loaded there, in a Studio that stays hidden until then (up to HELD when it does not connect) or was
-  not edited since it opened; then the camera. A model holds no
+  loaded there, in a Studio that stays hidden until then (one that does not connect within HELD shows, and keeps the
+  Terrain it opened with); then the camera. A model holds no
   reference out of itself, so before it closes Studio's `search` tells where those of the saved models
   lead (`Engine::references`, kept in `references.json`), and they are set again at the end. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
   the Camera, Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is

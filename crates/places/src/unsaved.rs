@@ -4,7 +4,7 @@
 //! again in Studio, and a changed Terrain as TerrainRegions there, one per tile (see `terrain_files`),
 //! which `PASTE` puts back where they were, unless the newest save there holds that Terrain already.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -276,90 +276,98 @@ pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
     Ok(parts)
 }
 
-/// Gamepad and localization references every GuiObject has, hardly ever set: with too many to look
-/// through, nobody is told.
-const RARELY_SET: [&str; 6] = [
-    "NextSelectionDown",
-    "NextSelectionLeft",
-    "NextSelectionRight",
-    "NextSelectionUp",
-    "RootLocalizationTable",
-    "SelectionImageObject",
-];
-
-/// Where a model may refer to something outside itself, or outside the part of it that loads on its
-/// own (see `Parts`): Studio writes such a reference as none, so only Studio can say (see
-/// `Engine::references`).
+/// Where a model lacks a reference: Studio writes one to an instance outside it as none, and one
+/// between its parts that load on their own (see `Parts`) goes too. Only Studio can say which of them
+/// it has (see `Engine::references`).
 pub struct Outward {
-    parent: String,
-    /// Each property that may hold one, with the class that has it when only one here does.
+    dom: WeakDom,
+    /// The path all of it is under.
+    pub parent: String,
+    /// Each property that lacks one somewhere, with the class that has it when only one here does.
     pub properties: BTreeMap<String, Option<String>>,
-    /// Each root's path, which part it loads in, and whether only what is inside it does.
-    roots: HashMap<String, (usize, bool)>,
+    /// The path and property of each.
+    lacks: HashSet<(String, String)>,
+    /// The instances above each, and its own, by property.
+    leads: HashSet<(Ref, String)>,
 }
 
 impl Outward {
     /// Of `model`; None when it cannot be read.
     pub fn of(model: &UnsavedModel) -> Option<Outward> {
         let dom = hangar_sync::read_binary(&model.model).ok()?;
-        let (mut properties, mut roots) = (BTreeMap::new(), HashMap::new());
-        let own = |root: &Ref| !matches!(root_kind(&dom, model, *root), Root::Work);
-        let apart = dom.root().children().iter().any(own);
+        // Which part each instance loads in; one of Studio's own stays behind.
+        let (mut parts, mut apart) = (HashMap::new(), false);
         for (index, root) in dom.root().children().iter().enumerate() {
-            let own = own(root);
-            let name = dom.get_by_ref(*root)?.name.replace('\\', r"\\").replace('/', r"\/");
-            roots.insert(format!("{}/{name}", model.parent), (if own { index + 1 } else { 0 }, own));
-            for instance in dom.descendants_of(*root) {
-                let refers = |value: &Variant| {
-                    let Variant::Ref(to) = value else { return false };
-                    apart || dom.get_by_ref(*to).is_none()
-                };
+            let own = !matches!(root_kind(&dom, model, *root), Root::Work);
+            apart |= own;
+            let inside = dom.descendants_of(*root).map(Instance::referent).filter(|of| !own || of != root);
+            parts.extend(inside.map(|of| (of, if own { index + 1 } else { 0 })));
+        }
+        let (mut properties, mut lacks, mut leads) = (BTreeMap::new(), HashSet::new(), HashSet::new());
+        let mut left: Vec<(Ref, String)> = dom.root().children().iter().map(|of| (*of, model.parent.clone())).collect();
+        while let Some((of, above)) = left.pop() {
+            let instance = dom.get_by_ref(of)?;
+            let path = format!("{above}/{}", escaped(&instance.name));
+            left.extend(instance.children().iter().map(|child| (*child, path.clone())));
+            let Some(part) = parts.get(&of) else { continue };
+            for (name, value) in &instance.properties {
                 // A PrimaryPart is always inside its Model.
-                let names =
-                    instance.properties.iter().filter(|(name, value)| name.as_str() != "PrimaryPart" && refers(value));
-                for (name, _) in names {
-                    let class = instance.class.to_string();
-                    let known = properties.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
-                    if known.as_ref() != Some(&class) {
-                        *known = None;
-                    }
+                let lost = match value {
+                    Variant::Ref(_) if name.as_str() == "PrimaryPart" => false,
+                    Variant::Ref(to) => dom.get_by_ref(*to).is_none() || apart && parts.get(to) != Some(part),
+                    _ => false,
+                };
+                if !lost {
+                    continue;
                 }
+                let (name, class) = (name.to_string(), instance.class.to_string());
+                let known = properties.entry(name.clone()).or_insert_with(|| Some(class.clone()));
+                if known.as_ref() != Some(&class) {
+                    *known = None;
+                }
+                let mut at = of;
+                while at != dom.root_ref() && leads.insert((at, name.clone())) {
+                    at = dom.get_by_ref(at)?.parent();
+                }
+                lacks.insert((path.clone(), name));
             }
         }
-        Some(Outward { parent: model.parent.clone(), properties, roots })
+        Some(Outward { dom, parent: model.parent.clone(), properties, lacks, leads })
     }
 
-    /// The path all of it is under.
-    pub fn parent(&self) -> &str {
-        &self.parent
+    /// Whether the model lacks the `property` of an instance at `path`.
+    pub fn lacks(&self, path: &str, property: &str) -> bool {
+        self.lacks.contains(&(path.to_string(), property.to_string()))
     }
 
-    /// The paths of what is right under `parent`.
-    pub fn roots(&self) -> impl Iterator<Item = &String> {
-        self.roots.keys()
+    /// What is right inside the instance `at` whose path is `path` (None: right under `parent`) and
+    /// lacks a `property` somewhere, each with its path. Same-named siblings are told apart by their
+    /// order, but not right under `parent`, where others may be that the model does not hold.
+    pub fn inside(&self, at: Option<Ref>, path: &str, property: &str) -> Vec<(Ref, String)> {
+        let Some(instance) = self.dom.get_by_ref(at.unwrap_or(self.dom.root_ref())) else { return Vec::new() };
+        let children: Vec<&Instance> = instance.children().iter().filter_map(|of| self.dom.get_by_ref(*of)).collect();
+        let (mut named, mut counted) = (HashMap::new(), HashMap::new());
+        for child in &children {
+            *named.entry(child.name.as_str()).or_insert(0) += 1;
+        }
+        let mut found = Vec::new();
+        for child in children {
+            let nth = counted.entry(child.name.as_str()).and_modify(|n| *n += 1).or_insert(1);
+            let mut path = format!("{path}/{}", escaped(&child.name));
+            if at.is_some() && named[child.name.as_str()] > 1 {
+                path = format!("{path}[{nth}]");
+            }
+            if self.leads.contains(&(child.referent(), property.to_string())) {
+                found.push((child.referent(), path));
+            }
+        }
+        found
     }
+}
 
-    /// Whether too many of `property` to look through is worth saying.
-    pub fn matters(property: &str) -> bool {
-        !RARELY_SET.contains(&property)
-    }
-
-    /// Whether the model loses a reference from the instance at `from` to the one at `to`.
-    pub fn loses(&self, from: &str, to: &str) -> bool {
-        let part = |path: &str| {
-            let inside = path.strip_prefix(&self.parent)?.strip_prefix('/')?;
-            let mut escaped = false;
-            let end = inside.find(|char: char| {
-                let ends = char == '/' && !escaped;
-                escaped = char == '\\' && !escaped;
-                ends
-            });
-            let root = self.parent.len() + 1 + end.unwrap_or(inside.len());
-            let (part, own) = self.roots.get(&path[..root])?;
-            (!own || end.is_some()).then_some(*part)
-        };
-        part(from).is_some_and(|from| part(to) != Some(from))
-    }
+/// A name as a path of the Studio tools writes it (see `escaped` in Tools.luau).
+fn escaped(name: &str) -> String {
+    name.replace('\\', r"\\").replace('/', r"\/")
 }
 
 /// The newest save in `saves` (`.hangar/unsaved`) that holds a Terrain, when that Terrain is `tiles`
@@ -619,21 +627,25 @@ mod tests {
         let look = |name: &str| {
             InstanceBuilder::new("ObjectValue").with_name(name).with_property("Value", Variant::Ref(Ref::none()))
         };
-        let map = InstanceBuilder::new("Folder").with_name("HP/MP").with_child(look("Look"));
-        let camera = InstanceBuilder::new("Camera").with_name("Camera").with_child(look("Inside"));
-        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([map, camera]));
+        let map = InstanceBuilder::new("Folder").with_name("HP/MP").with_children([look("Look"), look("Look")]);
+        let inside = InstanceBuilder::new("ObjectValue").with_name("Inside").with_property("Value", map.referent());
+        let held = InstanceBuilder::new("ObjectValue").with_name("Held").with_property("Value", map.referent());
+        let camera = InstanceBuilder::new("Camera").with_name("Camera").with_child(inside);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([map.with_child(held), camera]));
         let mut model = model("Workspace", &[("Map", "Folder", None)]);
         model.model.clear();
         rbx_binary::to_writer(&mut model.model, &dom, dom.root().children()).unwrap();
         let outward = Outward::of(&model).unwrap();
         assert_eq!(outward.properties.get("Value"), Some(&Some("ObjectValue".to_string())));
-        let from = r"Workspace/HP\/MP/Look";
-        assert!(outward.loses(from, "ReplicatedStorage/Door"), "under another parent");
-        assert!(outward.loses(from, "Workspace/Ground"), "a sibling the files hold");
-        assert!(outward.loses(from, "Workspace/Camera"), "Studio's own, which stays behind");
-        assert!(outward.loses("Workspace/Camera/Inside", from), "what loads apart");
-        assert!(!outward.loses(from, r"Workspace/HP\/MP"), "the model holds that");
-        assert!(!outward.loses("Workspace/Ground/Look", "ReplicatedStorage/Door"), "not in the model");
+        assert!(outward.lacks(r"Workspace/HP\/MP/Look", "Value"), "written as none");
+        assert!(outward.lacks("Workspace/Camera/Inside", "Value"), "to what loads apart");
+        assert!(!outward.lacks(r"Workspace/HP\/MP/Held", "Value"), "the model holds that");
+        assert!(!outward.lacks("Workspace/Ground/Look", "Value"), "not in the model");
+        let under = |at, path: &str| outward.inside(at, path, "Value");
+        let roots = under(None, "Workspace");
+        let map = roots.iter().find(|(_, path)| path == r"Workspace/HP\/MP").unwrap();
+        let looks: Vec<String> = under(Some(map.0), &map.1).into_iter().map(|(_, path)| path).collect();
+        assert_eq!(looks, [r"Workspace/HP\/MP/Look[1]", r"Workspace/HP\/MP/Look[2]"], "each, and not what has one");
     }
 
     #[test]

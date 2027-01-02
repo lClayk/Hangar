@@ -62,9 +62,9 @@ mod platform {
         CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_SHOW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
         GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostMessageW,
-        QS_ALLINPUT, RemovePropW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageTimeoutW,
-        SetForegroundWindow, SetPropW, ShowWindow, ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-        WM_CLOSE, WM_KILLFOCUS, WM_NULL, WM_SETFOCUS, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+        QS_ALLINPUT, RemovePropW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetPropW, ShowWindowAsync,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS, WS_CAPTION, WS_CHILD,
+        WS_EX_TOOLWINDOW,
     };
     use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
@@ -651,28 +651,31 @@ mod platform {
     /// is not waited for, as it is busy then, so all its windows are asked at once.
     pub fn hide(pid: u32, remember: bool) {
         let shown: Vec<HWND> = windows_of(pid).into_iter().filter(|window| visible(*window)).collect();
-        let waits = remember && shown.first().is_some_and(|window| answers(*window));
-        for window in shown {
+        for window in &shown {
             // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
             unsafe {
                 if remember {
-                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(REMEMBERED))));
-                    let _ = match waits {
-                        true => ShowWindow(window, SW_HIDE),
-                        false => ShowWindowAsync(window, SW_HIDE),
-                    };
+                    let _ = SetPropW(*window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(REMEMBERED))));
+                    let _ = ShowWindowAsync(*window, SW_HIDE);
                 } else {
-                    ask_to_hide(window);
+                    ask_to_hide(*window);
                 }
             }
         }
+        if remember {
+            settle(&shown, false);
+        }
     }
 
-    /// Whether the window's thread handles messages within a second. `ShowWindow` waits for it to, for
-    /// good when it is frozen.
-    fn answers(window: HWND) -> bool {
-        // SAFETY: a plain call that sends nothing to act on; a window closed meanwhile does not answer.
-        unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None) }.0 != 0
+    /// Wait until `windows`, asked to show or hide, have: a second at most, as a frozen one never does.
+    /// `ShowWindow` would wait for that one for good.
+    fn settle(windows: &[HWND], shown: bool) {
+        let until = Instant::now() + Duration::from_secs(1);
+        // SAFETY: a plain query; a window closed meanwhile is not waited for.
+        let waits = |window: &HWND| visible(*window) != shown && unsafe { IsWindow(Some(*window)) }.as_bool();
+        while windows.iter().any(waits) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Ask a window of a starting Studio to hide, without waiting for it (see ASKED).
@@ -739,10 +742,7 @@ mod platform {
             let dialogs = waiting_dialogs(member);
             front = dialogs.last().copied().or(main).or(started.last().copied());
             let windows: Vec<HWND> = remembered.into_iter().chain(main).chain(started).chain(dialogs).collect();
-            // Hides a starting Studio was too busy for still wait in its queue, and would undo a show that
-            // did not queue behind them.
-            let waits = !was_starting && windows.first().is_some_and(|window| answers(*window));
-            for window in windows {
+            for window in windows.iter().copied() {
                 // SAFETY: plain calls; a window that is gone or belongs to another process now is skipped.
                 unsafe {
                     if !IsWindow(Some(window)).as_bool() || owner(window) != member {
@@ -750,11 +750,13 @@ mod platform {
                     }
                     // One minimized before it was hidden would come back as a taskbar button only.
                     let how = if IsIconic(window).as_bool() { SW_RESTORE } else { SW_SHOW };
-                    let _ = match waits {
-                        true => ShowWindow(window, how),
-                        false => ShowWindowAsync(window, how),
-                    };
+                    // Queued behind any hide the window has not got to yet, which would undo it.
+                    let _ = ShowWindowAsync(window, how);
                 }
+            }
+            // Only a window that shows can come to the front. A starting one is too busy to wait for.
+            if !was_starting {
+                settle(&windows, true);
             }
         }
         if let Some(front) = front {
