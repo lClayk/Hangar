@@ -147,7 +147,9 @@ pub fn put(
         // Once all of it is there to refer to.
         for Reference { from, property, to } in &found.references {
             let args = json!({ "path": from, "properties": { (property.as_str()): to } });
-            let set = match to.len() < SHOWN {
+            // The Studio tools skip an empty name, which would end at its parent.
+            let named = |path: &str| split(path).iter().all(|name| !name.is_empty());
+            let set = match to.len() < SHOWN && named(from) && named(to) {
                 true => tool("set", args),
                 false => Err(String::new()),
             };
@@ -164,8 +166,8 @@ pub fn put(
 }
 
 /// The names in a path as the bridge writes it ("/" and "\" in a name escaped by "\", see `pathOf` in
-/// Tools.luau), as Luau strings. Every byte is a number there, so no name can end its string.
-fn names(path: &str) -> String {
+/// Tools.luau).
+fn split(path: &str) -> Vec<String> {
     let (mut names, mut escaped) = (vec![String::new()], false);
     for char in path.chars() {
         match char {
@@ -177,13 +179,19 @@ fn names(path: &str) -> String {
             }
         }
     }
+    names
+}
+
+/// The names in a path (see `split`) as Luau strings. Every byte is a number there, so no name can end
+/// its string.
+fn names(path: &str) -> String {
     let quoted = |name: &String| format!("\"{}\"", name.bytes().map(|byte| format!("\\{byte:03}")).collect::<String>());
-    names.iter().map(quoted).collect::<Vec<_>>().join(", ")
+    split(path).iter().map(quoted).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::names;
+    use super::{names, split};
 
     #[test]
     fn a_path_becomes_names_luau_cannot_misread() {
@@ -191,5 +199,6 @@ mod tests {
         assert_eq!(names(r"A\/B"), r#""\065\047\066""#, "one name with a slash");
         assert_eq!(names(r"\\"), r#""\092""#);
         assert_eq!(names("\"]"), r#""\034\093""#, "a quote does not end it");
+        assert_eq!(split("Workspace/"), ["Workspace", ""], "an instance with no name");
     }
 }

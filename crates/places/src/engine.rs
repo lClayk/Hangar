@@ -2259,8 +2259,9 @@ impl Engine {
         let choosing = self.lock().targets.get(id).map(|t| Arc::clone(&t.choosing)).unwrap_or_default();
         let _choosing = choosing.lock().unwrap_or_else(PoisonError::into_inner);
         let hidden = launched().is_some_and(|o| o.hidden);
-        // One shown since may be worked in right now, so its Terrain stays.
-        let terrain = hidden && !early;
+        // One shown since, by itself too, may be worked in right now, so its Terrain stays.
+        let visible = launched().and_then(|o| o.pid).and_then(studio_process::hidden) == Some(false);
+        let terrain = hidden && !early && !visible;
         let put = aimed(Some(bridge), || putback::put(&self.server, (id, bridge), back, terrain, camera));
         // It loaded behind other windows, unless Windows let it come to the front by itself. Left
         // hidden when the user hid it again while it loaded.
@@ -2982,7 +2983,11 @@ impl Engine {
             "a copy of its whole place in {}: a model of each service's children{}, and the services' own properties, \
              attributes and tags in services.json (no reference from one service into another is kept)",
             saved.display(),
-            if rest.is_some() { ", Terrain as a TerrainRegion with Workspace's Cameras" } else { "" }
+            if rest.is_some() {
+                ", Terrain as a TerrainRegion with what is inside it and Workspace's Cameras"
+            } else {
+                ""
+            }
         ))
     }
 
@@ -3898,8 +3903,9 @@ const REFERENCES: Duration = Duration::from_secs(20);
 const REOPENED: &str = "Its Studio ran on a hidden desktop, so Hangar opened it again to show it.";
 
 /// How long a Studio that opens again to show stays hidden for its Terrain to go back (see
-/// `Engine::reopen`) while it does not connect: one that waits for the user must show.
-const HELD: Duration = Duration::from_secs(60);
+/// `Engine::reopen`) while it does not connect: one that waits for the user must show, and its new
+/// windows are not hidden any longer.
+const HELD: Duration = studio_process::STARTUP;
 
 /// Why an agent's call did not run (see `Engine::attend`).
 fn reopening(id: &TargetId) -> String {
@@ -3989,7 +3995,7 @@ fn edited(changed: &Edited, mode: &SyncMode) -> String {
 fn kept_open(id: &TargetId, pid: u32, error: &str) -> String {
     let way_out = match studio_process::unseen(pid) {
         true => format!(
-            "It runs on a hidden desktop, so no window shows it (process {pid}). To let that go, close it again in Hangar's Studios list."
+            "It runs on a hidden desktop, so no window shows it (process {pid}). To let that go, close it again in Hangar's Studios list, or end that process once it is not listed."
         ),
         false => "To let that go, close it in Studio.".to_string(),
     };

@@ -2942,7 +2942,8 @@ impl Server {
     }
 
     /// What `export` leaves out of Workspace in the Studio of `bridge`, as a model of one Folder: all of
-    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, and the Cameras;
+    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, what is inside
+    /// Terrain, and the Cameras;
     /// None without any. Fails when that is over 22 MB.
     pub fn terrain_and_cameras(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
         use base64::Engine as _;
@@ -4198,6 +4199,17 @@ if land:CountCells() > 0 then
 	region.Name = "SavedTerrain"
 	region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
 	region.Parent = folder
+end
+local inside = Instance.new("Folder")
+inside.Name = "In Terrain"
+for _, child in land:GetChildren() do
+	if child.Archivable then
+		local copy = assert(child:Clone(), `{child:GetFullName()} cannot be copied`)
+		copy.Parent = inside
+	end
+end
+if #inside:GetChildren() > 0 then
+	inside.Parent = folder
 end
 for _, camera in workspace:GetChildren() do
 	if camera:IsA("Camera") then
