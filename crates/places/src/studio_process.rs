@@ -18,7 +18,7 @@
 use std::io;
 
 /// How long a Studio opened hidden has its new windows hidden: its splash and startup dialogs.
-const STARTUP: std::time::Duration = std::time::Duration::from_secs(45);
+pub const STARTUP: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[cfg(target_os = "macos")]
 #[path = "studio_process_macos.rs"]
