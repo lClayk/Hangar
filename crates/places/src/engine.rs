@@ -2499,14 +2499,14 @@ impl Engine {
 
     /// `close_studio` as the user asked. A Studio nothing can show that Hangar could not close (it is
     /// stuck, or holds more than Hangar can save) has no window to close it in, so asked again within
-    /// CLOSE_AGAIN, it ends anyway: the error said so.
+    /// CLOSE_AGAIN, it ends anyway: the error said so. At once when it still has not answered.
     pub fn close_for_user(&self, id: &TargetId) -> Result<Option<String>, String> {
         let pid = self.studio(id)?.1.filter(|_| self.unseen(id));
-        let kept = self.lock().target(id)?.kept.take();
+        let kept = self.lock().target(id)?.kept;
         let again = pid.is_some() && kept.is_some_and(|(kept, at)| Some(kept) == pid && at.elapsed() < CLOSE_AGAIN);
         let result = self.close_studio(id, if again { Unwritten::Lose } else { Unwritten::Copy });
-        if let (Err(_), Some(pid)) = (&result, pid) {
-            self.lock().target(id)?.kept = Some((pid, Instant::now()));
+        if let Some(target) = self.lock().targets.get_mut(id) {
+            target.kept = pid.filter(|_| result.is_err()).map(|pid| (pid, Instant::now()));
         }
         result
     }
@@ -2527,14 +2527,18 @@ impl Engine {
             let error = format!("{id}'s Studio was not opened by Hangar, so it stays open. Close it in Studio.");
             return Err(NotClosed { error, until: Until::ClosedInStudio });
         }
+        // It did not answer the last close either (see `close_for_user`), so nothing more is asked of it.
+        let kept = self.lock().targets.get(id).and_then(|t| t.kept).is_some_and(|(kept, _)| kept == pid);
+        let silenced = kept && edits == Unwritten::Lose && bridge.is_some_and(|bridge| self.server.busy(bridge));
         // A playtest stops first, so its server and client Studios end with it. One that cannot stop
         // (its server is stuck) has them closed with the Studio below.
-        if self.server.status(id).is_some_and(|s| s.playtest.is_some()) {
+        if !silenced && self.server.status(id).is_some_and(|s| s.playtest.is_some()) {
             let _ = self.server.stop_playtest(id);
         }
         let found = self.lock().targets.get(id).map(|t| (t.folder.clone(), t.mode.clone(), t.opened, t.place.clone()));
         let (folder, mode, opened, place) = found.ok_or_else(|| missing(id))?;
         let (bridge, silent) = match bridge {
+            _ if silenced => (None, Silent::Stopped),
             Some(bridge) => (Some(bridge), Silent::Stopped),
             None => self.bridge_of(id, pid, opened),
         };
@@ -2663,7 +2667,9 @@ impl Engine {
         // up to CAPTURES of them. The last is asked about like the rest.
         let (mut since, mut done) = (None, Saved::default());
         for capture in 0..=CAPTURES {
-            let found = match self.server.studio_only(bridge, since, dialect(mode))? {
+            // The Studio tools' own words for a command that gets no answer are for the agent that ran it.
+            let unanswered = |error| if self.server.busy(bridge) { BUSY.to_string() } else { error };
+            let found = match self.server.studio_only(bridge, since, dialect(mode)).map_err(unanswered)? {
                 StudioOnly::Unknown if edits == Unwritten::Copy => {
                     return Ok(Saved::said(format!(
                         "Hangar could not tell what lived only there, so it saved {}.",
@@ -3586,6 +3592,9 @@ impl Target {
 
 /// Why a lane's Studio cannot say what lives only there: its bridge stopped answering.
 const STOPPED: &str = "Its Hangar bridge stopped answering, so it cannot say what lives only there.";
+
+/// Why a lane's Studio cannot say what lives only there: it runs something else, or hangs.
+const BUSY: &str = "Studio is busy or frozen, so it cannot say what lives only there.";
 
 /// Why a lane's Studio cannot say what lives only there: no bridge has answered from it, while it
 /// may hold work (see `Silent::Unheard`).
