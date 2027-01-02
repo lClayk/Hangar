@@ -1074,14 +1074,16 @@ on a timer; a notice and that row say once it went in.
   window, idle close, a session ending, a restart's leftovers, quitting) saves the edits above that
   would keep it open as a copy of the whole place, `place/` beside the models: the containers an
   Import place exports, each one's children as `<container>.rbxm`, and the services' own properties
-  in `properties.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
+  in `properties.json`, with all Studio shows of each, its attributes and tags too, in
+  `services.json` (`Unwritten::Copy`, `unsaved::save_place`). An agent's `lane close` still
   names the edit and leaves the Studio open, as it can write it to the files. Showing one
   (`Engine::reopen`) closes it so, opens it again shown, and puts back what was saved (`putback.rs`):
   each model is loaded into a folder in CoreGui and moved to its parent by Luau, as the `load` tool
   refuses a parent the files own while two-way sync is off; Terrain is cleared only once all its tiles
   loaded there, in a Studio that stays hidden until then (up to HELD when it does not connect) or was
-  not edited since it opened; then the camera. What a reference loses as its model loads in parts is
-  named. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
+  not edited since it opened; then the camera. A model holds no
+  reference out of itself, so before it closes Studio's `search` tells where those of the saved models
+  lead (`Engine::references`, kept in `references.json`), and they are set again at the end. What Studio makes in every place by itself (`unsaved::STUDIOS_OWN`:
   the Camera, Terrain, the chat settings, the StarterPlayer folders) can come after the baseline is
   taken and so arrive as a model. Compared with copies from an untouched place, one that is unchanged
   is not saved, a Camera that only moved is saved but goes back as where the camera is, what someone put inside goes into the new Studio's, and a changed property is saved

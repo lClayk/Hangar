@@ -26,16 +26,17 @@ use hangar_core::{
 };
 use hangar_server::{
     BRIDGE_PORT, BRIDGE_TTL, Connection, Context, Edited, Event, Exit, Host, Keep, LogLine, MAX_PLACE_NAME,
-    OutputBatch, OutputPage, Playtest, Poll, Removed, RenderError, RojoLink, RojoOffer, RojoState, Route, SYNC_TIMEOUT,
-    Server, Sourcemap, StudioOnly, SyncTool, TargetId, Unchecked, Unsaved, aimed, dialect, file_stem, project_file,
-    short_hash,
+    OutputBatch, OutputPage, Playtest, Poll, Reference, Removed, RenderError, RojoLink, RojoOffer, RojoState, Route,
+    SYNC_TIMEOUT, Server, Sourcemap, StudioOnly, SyncTool, TargetId, Unchecked, Unsaved, aimed, dialect, file_stem,
+    project_file, short_hash,
 };
 use hangar_sync::Dialect;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::procs::{self, Job};
 use crate::studio_process::Opening;
+use crate::unsaved::Outward;
 use crate::{backups, install, pull, putback, studio_mcp, studio_process, unsaved};
 
 /// Tool servers take the first free port from here. Rojo Manager numbers its projects up from 34872.
@@ -2210,6 +2211,10 @@ impl Engine {
         // Terrain goes back by replacing the new Studio's, so it shows once that is done: no one edits
         // there what that would erase.
         let held = back.is_some_and(|found| !found.terrain.is_empty() || found.cleared);
+        // A Terrain cleared of every cell leaves nothing to copy.
+        let copied = back.is_some_and(|found| {
+            !found.terrain.is_empty() || found.models.iter().any(|model| !unsaved::studios_own(model))
+        });
         let how = if held { Opening::Hidden } else { Opening::Shown };
         self.launch(id, Some(&self.issue_token()), how, matches!(look, Look::User { .. })).map_err(gone)?;
         // Another Studio with this place open may report for the target too: what goes back goes into
@@ -2263,7 +2268,10 @@ impl Engine {
             (None, _) if saved.back.is_some() => rest,
             (None, _) => saved.said.map(|said| format!("{said} That is not put back.")),
             (Some(_), Ok(())) => {
-                let copy = "Hangar put back what no file holds; a copy is in .hangar/unsaved in the lane's folder.";
+                let copy = match copied {
+                    true => "Hangar put back what no file holds; a copy is in .hangar/unsaved in the lane's folder.",
+                    false => "Hangar put back what no file holds.",
+                };
                 Some([Some(copy.to_string()), rest].into_iter().flatten().collect::<Vec<_>>().join(" "))
             }
             (Some(_), Err(why)) => {
@@ -2815,7 +2823,7 @@ impl Engine {
         for capture in 0..=CAPTURES {
             // The Studio tools' own words for a command that gets no answer are for the agent that ran it.
             let unanswered = |error| if self.server.busy(bridge) { BUSY.to_string() } else { error };
-            let found = match self.server.studio_only(bridge, since, dialect(mode)).map_err(unanswered)? {
+            let mut found = match self.server.studio_only(bridge, since, dialect(mode)).map_err(unanswered)? {
                 StudioOnly::Unknown if edits == Unwritten::Copy => {
                     return Ok(Saved::said(format!(
                         "Hangar could not tell what lived only there, so it saved {}.",
@@ -2831,6 +2839,12 @@ impl Engine {
             if let Some(changed) = found.edited.as_ref().filter(|_| edits == Unwritten::Refuse) {
                 let until = if *changed == Edited::Older { Until::Updated } else { Until::Acted };
                 return Err(NotClosed { error: edited(changed, mode), until });
+            }
+            let mut unsure = None;
+            if edits == Unwritten::Copy {
+                let (references, all) = self.references(bridge, &found);
+                found.references = references;
+                unsure = (!all).then(|| UNSURE.to_string());
             }
             let saved = unsaved::save(folder, &found, SystemTime::now())?;
             let copied = match found.edited.as_ref().filter(|_| edits == Unwritten::Copy) {
@@ -2871,7 +2885,7 @@ impl Engine {
                 let parts: Vec<String> = parts.into_iter().flatten().collect();
                 (!parts.is_empty()).then(|| parts.join(" "))
             };
-            let rest = joined([copied, lost, unchecked, None]);
+            let rest = joined([copied, lost, unchecked, unsure]);
             // An older build of bridge 21 reports no stamp, so its one capture is all there is.
             let stamp = found.stamp;
             done = Saved { said: joined([saved, rest.clone(), None, None]), back: Some(found), rest };
@@ -2879,6 +2893,56 @@ impl Engine {
             since = Some(stamp);
         }
         Err(KEPT_EDITING.into())
+    }
+
+    /// What the models in `found` refer to outside themselves, which they do not hold, as the Studio of
+    /// `bridge` tells, and whether it could tell of all of them.
+    fn references(&self, bridge: u64, found: &Unsaved) -> (Vec<Reference>, bool) {
+        #[derive(Deserialize)]
+        struct Results {
+            results: Vec<Shown>,
+            total: usize,
+            /// It looked under the first of several instances.
+            ambiguous: Option<Value>,
+        }
+        #[derive(Deserialize)]
+        struct Shown {
+            path: String,
+            value: String,
+        }
+        let (mut references, mut all) = (BTreeSet::new(), true);
+        let started = Instant::now();
+        for model in found.models.iter().filter(|model| !unsaved::studios_own(model)) {
+            let Some(outward) = Outward::of(model) else {
+                all = false;
+                continue;
+            };
+            for (property, class) in &outward.properties {
+                // Every instance with that property under `under`, or none when Studio does not say.
+                let look = |under: &str| -> Option<Results> {
+                    if started.elapsed() > REFERENCES {
+                        return None;
+                    }
+                    let args = json!({ "under": under, "class": class, "property": property, "limit": 200 });
+                    serde_json::from_value(self.server.look(bridge, "search", args).ok()?).ok()
+                };
+                let whole = |found: &Results| found.results.len() == found.total && found.ambiguous.is_none();
+                let looked = match look(outward.parent()) {
+                    Some(found) if !whole(&found) => outward.roots().map(|root| look(root)).collect(),
+                    found => vec![found],
+                };
+                for found in looked {
+                    all &= found.as_ref().is_some_and(whole) || !Outward::matters(property);
+                    for Shown { path, value } in found.into_iter().flat_map(|found| found.results) {
+                        // One to what was removed from the place is none once it opens again.
+                        if value != "nil" && !value.starts_with("(not in the place)") && outward.loses(&path, &value) {
+                            references.insert(Reference { from: path, property: property.clone(), to: value });
+                        }
+                    }
+                }
+            }
+        }
+        (references.into_iter().collect(), all)
     }
 
     /// Save a copy of the whole place in the Studio of `bridge` in `folder`, with its Terrain and
@@ -2889,11 +2953,22 @@ impl Engine {
         if let Some(first) = skipped.first() {
             return Err(format!("Studio cannot copy {first}, so a copy of its whole place would miss it."));
         }
+        // Attributes, tags and what has no form in a project file are in no model and not in the export.
+        let mut services = serde_json::Map::new();
+        for root in &roots {
+            let path = root.path.join("/");
+            let mut shown = self.server.look(bridge, "inspect", json!({ "path": path }))?;
+            if let Some(attributes) = shown.get_mut("attributes").and_then(Value::as_object_mut) {
+                attributes.retain(|name, _| !name.starts_with("Hangar"));
+            }
+            let kept = ["properties", "attributes", "tags"].map(|key| (key.to_string(), shown[key].take()));
+            services.insert(path, kept.into_iter().filter(|(_, value)| !value.is_null()).collect());
+        }
         let rest = if terrain { self.server.terrain_and_cameras(bridge)? } else { None };
-        let saved = unsaved::save_place(folder, &roots, rest.as_deref(), SystemTime::now())?;
+        let saved = unsaved::save_place(folder, &roots, &services, rest.as_deref(), SystemTime::now())?;
         Ok(format!(
-            "a copy of its whole place in {}: a model of each service's children{}, and the services' own properties \
-             in properties.json",
+            "a copy of its whole place in {}: a model of each service's children{}, and the services' own properties, \
+             attributes and tags in services.json",
             saved.display(),
             if rest.is_some() { ", Terrain as a TerrainRegion with Workspace's Cameras" } else { "" }
         ))
@@ -3795,6 +3870,13 @@ const CAPTURES: usize = 3;
 /// Why a Studio stays open: edits kept coming while Hangar saved what lives only there.
 const KEPT_EDITING: &str = "It kept being edited while Hangar saved what lives only there; close it again once nobody \
                             edits it.";
+
+/// What closing says when Hangar could not tell all its models refer to (see `Engine::references`).
+const UNSURE: &str =
+    "Hangar could not check all that those refer to elsewhere in the place, so some references may be lost.";
+
+/// How long looking for those may take in all.
+const REFERENCES: Duration = Duration::from_secs(20);
 
 /// What showing an `unseen` Studio did (see `Engine::open_studio`).
 const REOPENED: &str = "Its Studio ran on a hidden desktop, so Hangar opened it again to show it.";

@@ -384,6 +384,8 @@ pub struct Unsaved {
     pub terrain: Vec<Vec<u8>>,
     /// Its Terrain changed to no cells at all, which no TerrainRegion holds.
     pub cleared: bool,
+    /// What its models refer to outside themselves, when that was asked for (see `Server::look`).
+    pub references: Vec<Reference>,
     /// Its place file was built over the published place (a published lane), whose own instances
     /// were there when it opened, so they cannot be saved as models.
     pub published: bool,
@@ -396,6 +398,15 @@ pub struct Unsaved {
     /// How many edits the Studio had made when this capture began, to ask again with just before it
     /// ends (see `Server::studio_only`); None from an older build of bridge 21, which cannot say.
     pub stamp: Option<u64>,
+}
+
+/// A reference no model holds, as it leads out of its own: the property `property` of the instance at
+/// `from` is the one at `to`, each a path as the Studio tools write it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Reference {
+    pub from: String,
+    pub property: String,
+    pub to: String,
 }
 
 /// What an older build of bridge 21 cannot check as its lane closes (see `Unsaved::unchecked`): it
@@ -2949,6 +2960,13 @@ impl Server {
         model.map(Some).map_err(|e| format!("Studio sent a damaged Terrain: {e}"))
     }
 
+    /// Run `tool`, a Studio tool that only reads, in the Studio of `bridge` as it is, waiting for no sync.
+    pub fn look(&self, bridge: u64, tool: &str, mut args: Value) -> Result<Value, String> {
+        args["tool"] = json!(tool);
+        let reply = self.link.run(bridge, "tool", args, COMMAND_TIMEOUT);
+        reply.map_err(|error| self.unknown_to_old(bridge, error))
+    }
+
     /// Ask the Rojo in the target's Studio for something (see `actions` in HangarRojo.luau).
     pub fn ask_rojo(&self, id: &TargetId, ask: &str) -> Result<(), String> {
         let bridge = self.edit_bridge(id)?;
@@ -3165,7 +3183,7 @@ impl Server {
             workspace.cameras = self.cameras(bridge);
         }
         let stamp = reply.get("stamp").and_then(Value::as_u64);
-        let known = Unsaved { models, terrain, cleared, published, edited, unchecked, stamp };
+        let known = Unsaved { models, terrain, cleared, references: Vec::new(), published, edited, unchecked, stamp };
         Ok((StudioOnly::Known(known), any("groups") || any("terrain")))
     }
 

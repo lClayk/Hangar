@@ -4,7 +4,7 @@
 //! again in Studio, and a changed Terrain as TerrainRegions there, one per tile (see `terrain_files`),
 //! which `PASTE` puts back where they were, unless the newest save there holds that Terrain already.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -29,9 +29,16 @@ const PASTE: &str = "then run for _, r in workspace:GetChildren() do if r.Name =
 const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.Terrain:Clear() clears it again.";
 
 /// Save `roots`, a whole place as its Studio exported it, in `folder`'s `.hangar/unsaved/<time>/place`:
-/// each container's children as a model named after it, and the services' own properties in
-/// `properties.json`. Answers that folder.
-pub fn save_place(folder: &Path, roots: &[ImportRoot], rest: Option<&[u8]>, at: SystemTime) -> Result<PathBuf, String> {
+/// each container's children as a model named after it, the services' own properties in
+/// `properties.json`, and `services`, all Studio shows of each one itself, in `services.json`. Answers
+/// that folder.
+pub fn save_place(
+    folder: &Path,
+    roots: &[ImportRoot],
+    services: &serde_json::Map<String, serde_json::Value>,
+    rest: Option<&[u8]>,
+    at: SystemTime,
+) -> Result<PathBuf, String> {
     let saves = folder.join(".hangar").join("unsaved");
     let saved = new_save(&saves, at)?.join("place");
     let failed = |e: std::io::Error| format!("Could not save a copy of its place to {}: {e}", saved.display());
@@ -53,6 +60,8 @@ pub fn save_place(folder: &Path, roots: &[ImportRoot], rest: Option<&[u8]>, at: 
         .collect();
     let properties = serde_json::to_vec_pretty(&properties).map_err(|e| failed(e.into()))?;
     std::fs::write(saved.join("properties.json"), properties).map_err(failed)?;
+    let services = serde_json::to_vec_pretty(services).map_err(|e| failed(e.into()))?;
+    std::fs::write(saved.join("services.json"), services).map_err(failed)?;
     ignore(folder);
     Ok(saved)
 }
@@ -103,6 +112,10 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     for (tile, name) in unsaved.terrain.iter().zip(&tiles) {
         std::fs::write(saved.join(name), tile).map_err(failed)?;
     }
+    if !unsaved.references.is_empty() {
+        let references = serde_json::to_vec_pretty(&unsaved.references).map_err(|e| failed(e.into()))?;
+        std::fs::write(saved.join("references.json"), references).map_err(failed)?;
+    }
     ignore(folder);
     // Where its Terrain went, and how it goes back.
     let terrain = match tiles.as_slice() {
@@ -118,8 +131,12 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     let count: u64 = models.iter().map(|model| work(model)).sum();
     let said = format!(
         "Saved {count} instance(s) that lived only in its Studio, which no file holds, as models in {}: one per \
-         parent, named after it.",
-        saved.display()
+         parent, named after it.{}",
+        saved.display(),
+        match unsaved.references.is_empty() {
+            true => "",
+            false => " What they refer to outside themselves is in references.json there.",
+        }
     );
     Ok(Some(match (tiles.is_empty(), before, unsaved.cleared) {
         (false, _, _) => format!("{said} Its changed Terrain is there too, {terrain}."),
@@ -219,33 +236,26 @@ pub fn studios_own(model: &UnsavedModel) -> bool {
 }
 
 /// A model as what to load where in a Studio that opened anew.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Parts {
     /// Each parent's path, and the model to load there.
     pub models: Vec<(String, Vec<u8>)>,
     /// What of Studio's own has a changed property, which loading cannot put back: the new Studio has
     /// its own of these, one each.
     pub changed: Vec<String>,
-    /// What refers to an instance that loads apart from it, which loading cannot put back either.
-    pub apart: Vec<String>,
 }
 
 /// `model` as `Parts`: what someone put in one of Studio's own goes into the new Studio's.
 pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
     let dom = hangar_sync::read_binary(&model.model).map_err(|e| format!("A model for {}: {e}", model.parent))?;
-    let (mut work, mut parts) = (Vec::new(), Parts::default());
+    let (mut work, mut parts) = (Vec::new(), Parts { models: Vec::new(), changed: Vec::new() });
     let write = |parent: &str, roots: &[Ref]| {
         let mut data = Vec::new();
         rbx_binary::to_writer(&mut data, &dom, roots).map_err(|e| format!("A model for {parent}: {e}"))?;
         Ok::<_, String>((parent.to_string(), data))
     };
-    // Which model each instance loads in; one of Studio's own loads in none.
-    let mut loads: HashMap<Ref, usize> = HashMap::new();
-    for (index, root) in dom.root().children().iter().enumerate() {
+    for root in dom.root().children() {
         let kind = root_kind(&dom, model, *root);
-        let own = !matches!(kind, Root::Work);
-        let inside = dom.descendants_of(*root).map(Instance::referent).filter(|of| !own || of != root);
-        loads.extend(inside.map(|of| (of, if own { index + 1 } else { 0 })));
         let (Root::Own | Root::Moved | Root::Changed(_), Some(own)) = (&kind, dom.get_by_ref(*root)) else {
             work.push(*root);
             continue;
@@ -258,20 +268,98 @@ pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
             parts.changed.push(format!("{path}'s {property}"));
         }
     }
-    for (of, at) in &loads {
-        let Some(instance) = dom.get_by_ref(*of) else { continue };
-        let apart = instance.properties.iter().filter(|(_, value)| {
-            matches!(value, Variant::Ref(to) if dom.get_by_ref(*to).is_some() && loads.get(to) != Some(at))
-        });
-        parts.apart.extend(apart.map(|(name, _)| format!("{}/{}'s {name}", model.parent, instance.name)));
-    }
-    parts.apart.sort();
     if work.len() == dom.root().children().len() {
         parts.models.push((model.parent.clone(), model.model.clone()));
     } else if !work.is_empty() {
         parts.models.push(write(&model.parent, &work)?);
     }
     Ok(parts)
+}
+
+/// Gamepad and localization references every GuiObject has, hardly ever set: with too many to look
+/// through, nobody is told.
+const RARELY_SET: [&str; 6] = [
+    "NextSelectionDown",
+    "NextSelectionLeft",
+    "NextSelectionRight",
+    "NextSelectionUp",
+    "RootLocalizationTable",
+    "SelectionImageObject",
+];
+
+/// Where a model may refer to something outside itself, or outside the part of it that loads on its
+/// own (see `Parts`): Studio writes such a reference as none, so only Studio can say (see
+/// `Engine::references`).
+pub struct Outward {
+    parent: String,
+    /// Each property that may hold one, with the class that has it when only one here does.
+    pub properties: BTreeMap<String, Option<String>>,
+    /// Each root's path, which part it loads in, and whether only what is inside it does.
+    roots: HashMap<String, (usize, bool)>,
+}
+
+impl Outward {
+    /// Of `model`; None when it cannot be read.
+    pub fn of(model: &UnsavedModel) -> Option<Outward> {
+        let dom = hangar_sync::read_binary(&model.model).ok()?;
+        let (mut properties, mut roots) = (BTreeMap::new(), HashMap::new());
+        let own = |root: &Ref| !matches!(root_kind(&dom, model, *root), Root::Work);
+        let apart = dom.root().children().iter().any(own);
+        for (index, root) in dom.root().children().iter().enumerate() {
+            let own = own(root);
+            let name = dom.get_by_ref(*root)?.name.replace('\\', r"\\").replace('/', r"\/");
+            roots.insert(format!("{}/{name}", model.parent), (if own { index + 1 } else { 0 }, own));
+            for instance in dom.descendants_of(*root) {
+                let refers = |value: &Variant| {
+                    let Variant::Ref(to) = value else { return false };
+                    apart || dom.get_by_ref(*to).is_none()
+                };
+                // A PrimaryPart is always inside its Model.
+                let names =
+                    instance.properties.iter().filter(|(name, value)| name.as_str() != "PrimaryPart" && refers(value));
+                for (name, _) in names {
+                    let class = instance.class.to_string();
+                    let known = properties.entry(name.to_string()).or_insert_with(|| Some(class.clone()));
+                    if known.as_ref() != Some(&class) {
+                        *known = None;
+                    }
+                }
+            }
+        }
+        Some(Outward { parent: model.parent.clone(), properties, roots })
+    }
+
+    /// The path all of it is under.
+    pub fn parent(&self) -> &str {
+        &self.parent
+    }
+
+    /// The paths of what is right under `parent`.
+    pub fn roots(&self) -> impl Iterator<Item = &String> {
+        self.roots.keys()
+    }
+
+    /// Whether too many of `property` to look through is worth saying.
+    pub fn matters(property: &str) -> bool {
+        !RARELY_SET.contains(&property)
+    }
+
+    /// Whether the model loses a reference from the instance at `from` to the one at `to`.
+    pub fn loses(&self, from: &str, to: &str) -> bool {
+        let part = |path: &str| {
+            let inside = path.strip_prefix(&self.parent)?.strip_prefix('/')?;
+            let mut escaped = false;
+            let end = inside.find(|char: char| {
+                let ends = char == '/' && !escaped;
+                escaped = char == '\\' && !escaped;
+                ends
+            });
+            let root = self.parent.len() + 1 + end.unwrap_or(inside.len());
+            let (part, own) = self.roots.get(&path[..root])?;
+            (!own || end.is_some()).then_some(*part)
+        };
+        part(from).is_some_and(|from| part(to) != Some(from))
+    }
 }
 
 /// The newest save in `saves` (`.hangar/unsaved`) that holds a Terrain, when that Terrain is `tiles`
@@ -379,13 +467,18 @@ mod tests {
             root(&["Lighting"], b"", serde_json::json!({ "ClockTime": 3 })),
             root(&["StarterPlayer", "StarterPlayerScripts"], b"scripts", serde_json::json!({})),
         ];
-        let saved = save_place(dir.path(), &roots, Some(b"land"), SystemTime::UNIX_EPOCH).unwrap();
+        let workspace = serde_json::json!({ "attributes": { "Round": 3 } });
+        let services = serde_json::Map::from_iter([("Workspace".to_string(), workspace.clone())]);
+        let saved = save_place(dir.path(), &roots, &services, Some(b"land"), SystemTime::UNIX_EPOCH).unwrap();
         assert!(saved.starts_with(dir.path().join(".hangar").join("unsaved")));
         assert_eq!(std::fs::read(saved.join("StarterPlayer.StarterPlayerScripts.rbxm")).unwrap(), b"scripts");
         assert!(!saved.join("Lighting.rbxm").exists(), "it has no children");
         let properties: serde_json::Value =
             serde_json::from_slice(&std::fs::read(saved.join("properties.json")).unwrap()).unwrap();
         assert_eq!(properties, serde_json::json!({ "Lighting": { "ClockTime": 3 } }));
+        let services: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(saved.join("services.json")).unwrap()).unwrap();
+        assert_eq!(services, serde_json::json!({ "Workspace": workspace }), "an attribute is in nothing else");
     }
 
     #[test]
@@ -480,7 +573,7 @@ mod tests {
         let untouched = STUDIOS_OWN.map(|(parent, model)| of(parent, model.to_vec()));
         for model in &untouched {
             assert!(studios_own(model), "{}", model.parent);
-            assert_eq!(parts(model).unwrap(), Parts::default(), "{}", model.parent);
+            assert_eq!(parts(model).unwrap(), Parts { models: Vec::new(), changed: Vec::new() }, "{}", model.parent);
         }
         let changed = |from: &UnsavedModel, class: &str, property: &str, value: Variant| {
             let mut dom = hangar_sync::read_binary(&from.model).unwrap();
@@ -516,19 +609,31 @@ mod tests {
         let back = parts(&inside).unwrap().models;
         assert_eq!(back[0].0, "StarterPlayer/StarterPlayerScripts");
         assert_eq!(names(&back[0].1), ["Hud"]);
-        // What points to something that loads apart from it cannot keep that, which is said.
-        let mut dom = hangar_sync::read_binary(&mixed.model).unwrap();
-        let roots = dom.root().children().to_vec();
-        let pointer =
-            |to: Ref| rbx_dom_weak::InstanceBuilder::new("ObjectValue").with_name("Look").with_property("Value", to);
-        dom.insert(roots[0], pointer(roots[1]));
-        dom.insert(roots[1], pointer(roots[1]));
-        let mut pointing = model("Workspace", &[]);
-        pointing.model.clear();
-        rbx_binary::to_writer(&mut pointing.model, &dom, &roots).unwrap();
-        assert_eq!(parts(&pointing).unwrap().apart, ["Workspace/Look's Value"]);
         let only = model("Workspace", &[("Map", "Folder", None)]);
         assert_eq!(parts(&only).unwrap().models, [("Workspace".to_string(), only.model.clone())], "as Studio sent it");
+    }
+
+    #[test]
+    fn a_reference_out_of_what_loads_together_is_lost() {
+        use rbx_dom_weak::InstanceBuilder;
+        let look = |name: &str| {
+            InstanceBuilder::new("ObjectValue").with_name(name).with_property("Value", Variant::Ref(Ref::none()))
+        };
+        let map = InstanceBuilder::new("Folder").with_name("HP/MP").with_child(look("Look"));
+        let camera = InstanceBuilder::new("Camera").with_name("Camera").with_child(look("Inside"));
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_children([map, camera]));
+        let mut model = model("Workspace", &[("Map", "Folder", None)]);
+        model.model.clear();
+        rbx_binary::to_writer(&mut model.model, &dom, dom.root().children()).unwrap();
+        let outward = Outward::of(&model).unwrap();
+        assert_eq!(outward.properties.get("Value"), Some(&Some("ObjectValue".to_string())));
+        let from = r"Workspace/HP\/MP/Look";
+        assert!(outward.loses(from, "ReplicatedStorage/Door"), "under another parent");
+        assert!(outward.loses(from, "Workspace/Ground"), "a sibling the files hold");
+        assert!(outward.loses(from, "Workspace/Camera"), "Studio's own, which stays behind");
+        assert!(outward.loses("Workspace/Camera/Inside", from), "what loads apart");
+        assert!(!outward.loses(from, r"Workspace/HP\/MP"), "the model holds that");
+        assert!(!outward.loses("Workspace/Ground/Look", "ReplicatedStorage/Door"), "not in the model");
     }
 
     #[test]

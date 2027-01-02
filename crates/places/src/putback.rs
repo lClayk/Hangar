@@ -5,13 +5,17 @@
 //! is off, and this was there before. Any bridge that has those tools will do.
 
 use hangar_control::RunLuau;
-use hangar_server::{Context, Server, TargetId, Unsaved};
+use hangar_server::{Context, Reference, Server, TargetId, Unsaved};
 use serde_json::{Value, json};
 
 use crate::unsaved;
 
 const CAMERA: &str = "Workspace/Camera";
 const STAGE: &str = "CoreGui/HangarPutBack";
+
+/// As much of a value as a search shows (see `handlers.search` in Tools.luau), so a path this long may
+/// be cut.
+const SHOWN: usize = 200;
 
 const MAKE_STAGE: &str = r#"
 local gui = game:GetService("CoreGui")
@@ -119,10 +123,18 @@ pub fn put(
                         results.push(placed.map_err(|error| format!("{parent}: {error}")));
                     }
                     results.extend(parts.changed.into_iter().map(|what| Err(format!("{what} was changed there"))));
-                    results.extend(parts.apart.into_iter().map(|what| Err(format!("{what} lost its reference"))));
                 }
                 Err(error) => results.push(Err(error)),
             }
+        }
+        // Once all of it is there to refer to.
+        for Reference { from, property, to } in &found.references {
+            let args = json!({ "path": from, "properties": { (property.as_str()): to } });
+            let set = match to.len() < SHOWN {
+                true => server.studio(id, "set", args, Context::Edit).map(drop),
+                false => Err(String::new()),
+            };
+            results.push(set.map_err(|_| format!("{from}'s {property} no longer refers to {to}")));
         }
     }
     if let Some(camera) = camera {
