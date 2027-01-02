@@ -654,13 +654,22 @@ mod platform {
         for window in shown {
             // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
             unsafe {
-                let mark = if remember { REMEMBERED } else { ASKED };
-                let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(mark))));
-                let _ = match remember {
-                    true => ShowWindow(window, SW_HIDE),
-                    false => ShowWindowAsync(window, SW_HIDE),
-                };
+                if remember {
+                    let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(REMEMBERED))));
+                    let _ = ShowWindow(window, SW_HIDE);
+                } else {
+                    ask_to_hide(window);
+                }
             }
+        }
+    }
+
+    /// Ask a window of a starting Studio to hide, without waiting for it (see ASKED).
+    fn ask_to_hide(window: HWND) {
+        // SAFETY: plain calls; a window closed meanwhile is ignored. The mark is a number, not memory.
+        unsafe {
+            let _ = SetPropW(window, HIDDEN, Some(HANDLE(std::ptr::without_provenance_mut(ASKED))));
+            let _ = ShowWindowAsync(window, SW_HIDE);
         }
     }
 
@@ -926,8 +935,7 @@ mod platform {
         let pid = owner(window);
         let starting = starting();
         if starting.processes.iter().any(|(starting, until)| *starting == pid && *until > Instant::now()) {
-            // SAFETY: a plain call; a window closed meanwhile is ignored.
-            let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
+            ask_to_hide(window);
         }
     }
 }

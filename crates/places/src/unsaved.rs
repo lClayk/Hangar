@@ -30,23 +30,19 @@ const CLEARED: &str = "Its Terrain was cleared, which no file holds: workspace.T
 /// Save `roots`, a whole place as its Studio exported it, in `folder`'s `.hangar/unsaved/<time>/place`:
 /// each container's children as a model named after it, and the services' own properties in
 /// `properties.json`. Answers that folder.
-pub fn save_place(
-    folder: &Path,
-    roots: &[ImportRoot],
-    terrain: Option<&[u8]>,
-    at: SystemTime,
-) -> Result<PathBuf, String> {
-    let saved = folder.join(".hangar").join("unsaved").join(hangar_sync::stamp(at)).join("place");
+pub fn save_place(folder: &Path, roots: &[ImportRoot], rest: Option<&[u8]>, at: SystemTime) -> Result<PathBuf, String> {
+    let saves = folder.join(".hangar").join("unsaved");
+    let saved = new_save(&saves, at)?.join("place");
     let failed = |e: std::io::Error| format!("Could not save a copy of its place to {}: {e}", saved.display());
-    std::fs::create_dir_all(&saved).map_err(failed)?;
+    std::fs::create_dir(&saved).map_err(failed)?;
     let paths: Vec<String> = roots.iter().map(|root| root.path.join("/")).collect();
     for (root, name) in roots.iter().zip(file_names(paths.iter().map(String::as_str))) {
         if !root.children.is_empty() {
             std::fs::write(saved.join(name), &root.children).map_err(failed)?;
         }
     }
-    if let Some(terrain) = terrain {
-        std::fs::write(saved.join("Terrain.rbxm"), terrain).map_err(failed)?;
+    if let Some(rest) = rest {
+        std::fs::write(saved.join("Terrain and Cameras.rbxm"), rest).map_err(failed)?;
     }
     let properties: serde_json::Map<String, serde_json::Value> = paths
         .into_iter()
@@ -58,6 +54,23 @@ pub fn save_place(
     std::fs::write(saved.join("properties.json"), properties).map_err(failed)?;
     ignore(folder);
     Ok(saved)
+}
+
+/// A new folder in `saves` for what is saved `at`, named by then: lanes in one working copy that close
+/// at once each get their own ("<time>-2").
+fn new_save(saves: &Path, at: SystemTime) -> Result<PathBuf, String> {
+    let failed = |e: std::io::Error| format!("Could not make a folder in {}: {e}", saves.display());
+    std::fs::create_dir_all(saves).map_err(failed)?;
+    let stamp = hangar_sync::stamp(at);
+    for n in 1.. {
+        let saved = saves.join(if n == 1 { stamp.clone() } else { format!("{stamp}-{n}") });
+        match std::fs::create_dir(&saved) {
+            Ok(()) => return Ok(saved),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    unreachable!("one of them is free")
 }
 
 /// Keep what Hangar saves in `folder`'s `.hangar` out of the working copy's changes in Git.
@@ -81,9 +94,8 @@ pub fn save(folder: &Path, unsaved: &Unsaved, at: SystemTime) -> Result<Option<S
     if models.is_empty() && tiles.is_empty() {
         return Ok(before.or_else(|| unsaved.cleared.then(|| CLEARED.to_string())));
     }
-    let saved = saves.join(hangar_sync::stamp(at));
+    let saved = new_save(&saves, at)?;
     let failed = |e: std::io::Error| format!("Could not save what lives only in Studio to {}: {e}", saved.display());
-    std::fs::create_dir_all(&saved).map_err(failed)?;
     for (model, name) in models.iter().zip(file_names(models.iter().map(|m| m.parent.as_str()))) {
         std::fs::write(saved.join(name), &model.model).map_err(failed)?;
     }
@@ -161,11 +173,15 @@ enum Root {
     Work,
 }
 
-fn root_kind(dom: &WeakDom, parent: &str, root: Ref) -> Root {
+fn root_kind(dom: &WeakDom, model: &UnsavedModel, root: Ref) -> Root {
     let Some(instance) = dom.get_by_ref(root) else { return Root::Work };
-    let own = made_by_studio(parent, &instance.class).filter(|own| own.name == instance.name);
+    let own = made_by_studio(&model.parent, &instance.class).filter(|own| own.name == instance.name);
     let Some(own) = own else { return Root::Work };
-    // Studio makes one, so which of two it made is unknown.
+    // Studio makes one, so which of two it made is unknown. Its Camera may be one Hangar noted as the
+    // place opened, and this one someone's copy.
+    if instance.class.as_str() == "Camera" && model.cameras > 1 {
+        return Root::Work;
+    }
     let alike = dom.root().children().iter().filter_map(|other| dom.get_by_ref(*other));
     if alike.filter(|other| other.class == own.class).count() > 1 {
         return Root::Work;
@@ -185,7 +201,7 @@ fn root_kind(dom: &WeakDom, parent: &str, root: Ref) -> Root {
 fn work(model: &UnsavedModel) -> u64 {
     let Ok(dom) = hangar_sync::read_binary(&model.model) else { return model.count.max(1) };
     let bare = |root: &Ref| {
-        matches!(root_kind(&dom, &model.parent, *root), Root::Own)
+        matches!(root_kind(&dom, model, *root), Root::Own)
             && dom.get_by_ref(*root).is_some_and(|instance| instance.children().is_empty())
     };
     dom.root().children().iter().filter(|root| !bare(root)).count() as u64
@@ -216,7 +232,7 @@ pub fn parts(model: &UnsavedModel) -> Result<Parts, String> {
         Ok::<_, String>((parent.to_string(), data))
     };
     for root in dom.root().children() {
-        let kind = root_kind(&dom, &model.parent, *root);
+        let kind = root_kind(&dom, model, *root);
         let (Root::Own | Root::Changed(_), Some(own)) = (&kind, dom.get_by_ref(*root)) else {
             work.push(*root);
             continue;
@@ -363,6 +379,14 @@ mod tests {
         assert_eq!(std::fs::read(folder.join(TERRAIN)).unwrap(), [1, 2, 3]);
         let named = said.contains(&folder.display().to_string()) && said.contains(TERRAIN);
         assert!(named && said.contains("PasteRegion"), "{said}");
+        // Another lane in the same folder that closes at the same moment keeps its own.
+        let other = Unsaved { terrain: vec![vec![9]], ..Unsaved::default() };
+        save(dir.path(), &other, at).unwrap().unwrap();
+        assert_eq!(std::fs::read(folder.join(TERRAIN)).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            std::fs::read(folder.with_file_name(format!("{}-2", hangar_sync::stamp(at))).join(TERRAIN)).unwrap(),
+            [9]
+        );
         // A Terrain too large for one post comes in tiles, a file each.
         let later = at + std::time::Duration::from_secs(1);
         let tiled = Unsaved { terrain: vec![vec![1], vec![2], vec![3]], ..Unsaved::default() };
@@ -414,6 +438,9 @@ mod tests {
         assert!(!studios_own(&model("ReplicatedStorage/Cameras", &[("Camera", "Camera", None)])), "not Studio's place");
         let two = [("Camera", "Camera", None), ("Camera", "Camera", None)];
         assert!(!studios_own(&model("Workspace", &two)), "which one Studio made is unknown");
+        let mut copied = model("Workspace", &[("Camera", "Camera", None)]);
+        copied.cameras = 2;
+        assert!(!studios_own(&copied), "Studio's own was there as the place opened");
         assert!(!studios_own(&model(
             "StarterPlayer",
             &[("StarterPlayerScripts", "StarterPlayerScripts", Some("Hud"))]

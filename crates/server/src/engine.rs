@@ -446,6 +446,10 @@ pub struct UnsavedModel {
     /// The parent's path, as the Studio tools name it.
     pub parent: String,
     pub count: u64,
+    /// How many Cameras are right under the parent, for Workspace's: with one, a Camera here is the one
+    /// Studio makes by itself.
+    #[serde(default, skip_deserializing)]
+    pub cameras: usize,
     /// `model` as Studio sent it.
     #[serde(default)]
     data: String,
@@ -2926,18 +2930,19 @@ impl Server {
         Ok((export_roots(&export)?, skipped))
     }
 
-    /// All of Terrain in the Studio of `bridge`, as a model of one TerrainRegion with its Corner, as
-    /// `studio_only` saves a changed one; None when it is empty. Fails when that is over 22 MB.
-    pub fn terrain(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
+    /// What `export` leaves out of Workspace in the Studio of `bridge`, as a model of one Folder: all of
+    /// Terrain as a TerrainRegion with its Corner, as `studio_only` saves a changed one, and the Cameras
+    /// but Studio's own; None without any. Fails when that is over 22 MB.
+    pub fn terrain_and_cameras(&self, bridge: u64) -> Result<Option<Vec<u8>>, String> {
         use base64::Engine as _;
         let luau = |code: &str| self.link.run(bridge, "luau", json!({ "code": code }), LUAU_TIMEOUT);
-        let copied = luau(COPY_TERRAIN)?;
+        let copied = luau(COPY_REST)?;
         if copied.get("returnValue") != Some(&Value::Bool(true)) {
             return Ok(None);
         }
-        let args = json!({ "tool": "save", "paths": [format!("CoreGui/{COPIED_TERRAIN}/SavedTerrain")] });
+        let args = json!({ "tool": "save", "paths": [format!("CoreGui/{COPIED_REST}")] });
         let saved = self.run_for_upload(bridge, "tool", args);
-        let _ = luau(&format!("game.CoreGui.{COPIED_TERRAIN}:Destroy()"));
+        let _ = luau(&format!("game.CoreGui.{COPIED_REST}:Destroy()"));
         let saved = saved.map_err(|error| self.unknown_to_old(bridge, error))?;
         let data = saved.get("data").and_then(Value::as_str).ok_or("Studio did not send its Terrain")?;
         let model = base64::engine::general_purpose::STANDARD.decode(data);
@@ -3042,6 +3047,14 @@ impl Server {
         })
     }
 
+    /// How many Cameras are right under Workspace in the Studio of `bridge`; more than one when it
+    /// cannot say. Only reads, so it is no edit.
+    fn cameras(&self, bridge: u64) -> usize {
+        let args = json!({ "tool": "search", "class": "Camera", "under": "Workspace", "limit": 50 });
+        let found = self.link.run(bridge, "tool", args, COMMAND_TIMEOUT).ok();
+        cameras_of(found.as_ref()).unwrap_or(usize::MAX)
+    }
+
     /// `studio_only`, and whether the reply counted any model or Terrain. With `check`, a bridge of
     /// this build counts them and sends none; an older build ignores it and sends them all.
     fn ask_unsaved(
@@ -3143,6 +3156,14 @@ impl Server {
         }
         // A build before tiles said `terrain` as true or false.
         let any = |key: &str| counted(key).is_some_and(|n| n > 0) || reply.get(key) == Some(&Value::Bool(true));
+        let camera = |model: &UnsavedModel| {
+            let Ok(dom) = hangar_sync::read_binary(&model.model) else { return false };
+            let mut roots = dom.root().children().iter().filter_map(|root| dom.get_by_ref(*root));
+            roots.any(|root| root.class.as_str() == "Camera")
+        };
+        if let Some(workspace) = models.iter_mut().find(|model| model.parent == "Workspace" && camera(model)) {
+            workspace.cameras = self.cameras(bridge);
+        }
         let stamp = reply.get("stamp").and_then(Value::as_u64);
         let known = Unsaved { models, terrain, cleared, published, edited, unchecked, stamp };
         Ok((StudioOnly::Known(known), any("groups") || any("terrain")))
@@ -4131,25 +4152,47 @@ fn relative_to(folder: &Path, path: &Path) -> String {
 /// The containers an export holds: `{"roots": [{"path": ["ReplicatedStorage"], "className",
 /// "children": "<base64 rbxm>", "properties": {...}}]}`, `properties` a service's own (bridge 25).
 /// Untrusted: it came over the bridge port.
-/// Where `Server::terrain` keeps its copy meanwhile: in no service a place saves or Hangar syncs.
-const COPIED_TERRAIN: &str = "HangarCopiedTerrain";
-const COPY_TERRAIN: &str = r#"
+/// The direct children of Workspace among what search found; None when it did not list all it found.
+fn cameras_of(found: Option<&Value>) -> Option<usize> {
+    let found = found?;
+    let listed = found.get("results").and_then(Value::as_array)?;
+    if found.get("total").and_then(Value::as_u64)? > listed.len() as u64 {
+        return None;
+    }
+    // A "/" in a name is escaped.
+    let direct = |path: &str| path.replace(r"\\", "").replace(r"\/", "").matches('/').count() == 1;
+    let paths = listed.iter().filter_map(|each| each.get("path").and_then(Value::as_str));
+    Some(paths.filter(|path| direct(path)).count())
+}
+
+/// Where `Server::terrain_and_cameras` keeps its copy meanwhile: in no service a place saves or Hangar
+/// syncs.
+const COPIED_REST: &str = "HangarCopied";
+const COPY_REST: &str = r#"
 local gui = game:GetService("CoreGui")
-local old = gui:FindFirstChild("HangarCopiedTerrain")
+local old = gui:FindFirstChild("HangarCopied")
 if old then
 	old:Destroy()
 end
+local folder = Instance.new("Folder")
+folder.Name = "HangarCopied"
 local land = workspace.Terrain
-if land:CountCells() == 0 then
+if land:CountCells() > 0 then
+	local extents = land.MaxExtents
+	local region = land:CopyRegion(extents)
+	region.Name = "SavedTerrain"
+	region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
+	region.Parent = folder
+end
+for _, camera in workspace:GetChildren() do
+	if camera:IsA("Camera") and (camera ~= workspace.CurrentCamera or #camera:GetChildren() > 0) then
+		local copy = assert(camera:Clone(), `{camera:GetFullName()} cannot be copied`)
+		copy.Parent = folder
+	end
+end
+if #folder:GetChildren() == 0 then
 	return false
 end
-local extents = land.MaxExtents
-local region = land:CopyRegion(extents)
-region.Name = "SavedTerrain"
-region:SetAttribute("Corner", Vector3.new(extents.Min.X, extents.Min.Y, extents.Min.Z))
-local folder = Instance.new("Folder")
-folder.Name = "HangarCopiedTerrain"
-region.Parent = folder
 folder.Parent = gui
 return true
 "#;

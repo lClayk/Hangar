@@ -1065,7 +1065,8 @@ on a timer; a notice and that row say once it went in.
   Studio stays open, unless the agent's `lane close` passed `discard` (which still saves the rest). No answer from a Studio that never
   reported closes it only when Hangar opened it hidden since it last started; studios.json keeps
   each lane's sync mode, so a lane a custom command syncs, whose files Hangar cannot read, says it
-  cannot tell and closes saving nothing, after a restart too. A hidden
+  cannot tell and closes with a copy of the whole place (`place/`, below), or saving nothing where its
+  bridge does not answer, after a restart too. A hidden
   Studio kept open that no session holds is shown.
 - **Studios on Hangar's own desktop.** With Open hidden Studios on their own desktop on (Settings >
   Labs, Windows), one opened hidden runs on a desktop called `HangarStudios`, which nothing can
